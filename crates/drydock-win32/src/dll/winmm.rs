@@ -35,6 +35,8 @@ pub struct MmState {
     pub acm: std::collections::BTreeMap<u32, crate::dll::msacm32::AcmStream>,
     #[serde(default)]
     pub next_acm: u32,
+    #[serde(default)]
+    pub wave: crate::dll::waveout::WaveState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +58,7 @@ impl Default for MmState {
             next_mci: 1,
             acm: Default::default(),
             next_acm: 1,
+            wave: Default::default(),
         }
     }
 }
@@ -217,11 +220,17 @@ pub fn timer_due(s: &Session) -> bool {
 }
 
 pub fn next_event(s: &Session) -> Option<u64> {
-    s.winmm.timers.iter().map(|t| t.due).min()
+    let t = s.winmm.timers.iter().map(|t| t.due).min();
+    let w = crate::dll::waveout::next_event(s);
+    match (t, w) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Event-signalling timers fire without a guest thread.
 pub fn service(s: &mut Session) {
+    crate::dll::waveout::service(s);
     let now = s.clock.now_ns();
     let mut i = 0;
     while i < s.winmm.timers.len() {

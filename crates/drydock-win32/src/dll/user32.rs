@@ -297,6 +297,9 @@ pub struct UserState {
     pub defer: BTreeMap<u32, Vec<DeferredPos>>,
     #[serde(default)]
     pub menus: BTreeMap<u32, crate::dll::menu::Menu>,
+    /// Resource (module, name) behind the icon handles LoadIcon returned.
+    #[serde(default)]
+    pub icons: BTreeMap<u32, (u32, drydock_core::pe::ResId)>,
     /// System menus by window.
     #[serde(default)]
     pub system_menus: BTreeMap<u32, u32>,
@@ -338,6 +341,7 @@ impl Default for UserState {
             hooks: Vec::new(),
             next_hook: 0,
             defer: BTreeMap::new(),
+            icons: BTreeMap::new(),
             menus: BTreeMap::new(),
             system_menus: BTreeMap::new(),
         }
@@ -433,6 +437,10 @@ fn get_system_metrics(s: &mut Session) -> ApiResult {
         16 => m.width as i32, // SM_CXFULLSCREEN
         17 => m.height as i32 - CYCAPTION,
         19 => 1,            // SM_MOUSEPRESENT
+        20 => 16,           // SM_CYVSCROLL
+        21 => 16,           // SM_CXHSCROLL
+        9 => 16,            // SM_CYVTHUMB
+        10 => 16,           // SM_CXHTHUMB
         23 => 0,            // SM_SWAPBUTTON
         28 | 29 => 112,     // SM_CXMIN / SM_CYMIN
         30 | 31 => 18,      // SM_CXSIZE
@@ -1002,7 +1010,7 @@ impl Session {
     pub fn window(&self, h: u32) -> Option<&Window> {
         self.user.windows.get(&h)
     }
-    fn queue(&mut self, tid: u32) -> &mut Queue {
+    pub(crate) fn queue(&mut self, tid: u32) -> &mut Queue {
         self.user.queues.entry(tid).or_default()
     }
     pub fn msg_time(&self) -> u32 {
@@ -2701,7 +2709,12 @@ fn load_icon_cursor(s: &mut Session) -> ApiResult {
             h & 0xffff
         }
     };
-    Ok(ApiRet::Ret(0x0002_0000 | (hinst & 0xff0000) >> 8 | id))
+    let h = 0x0002_0000 | (hinst & 0xff0000) >> 8 | id;
+    if hinst != 0 {
+        let rid = crate::dll::kernel32::res_id(s, name)?;
+        s.user.icons.insert(h, (hinst, rid));
+    }
+    Ok(ApiRet::Ret(h))
 }
 
 fn load_string_a(s: &mut Session) -> ApiResult {
@@ -3184,7 +3197,7 @@ pub fn has_input(s: &Session, tid: u32, _mask: u32) -> bool {
             .user
             .windows
             .values()
-            .any(|w| w.tid == tid && w.visible && w.invalid.is_some());
+            .any(|w| w.tid == tid && w.invalid.is_some() && s.really_visible(w.hwnd));
     };
     if !q.posted.is_empty() || !q.input.is_empty() || q.quit.is_some() {
         return true;
@@ -3194,7 +3207,7 @@ pub fn has_input(s: &Session, tid: u32, _mask: u32) -> bool {
         || s.user
             .windows
             .values()
-            .any(|w| w.tid == tid && w.visible && w.invalid.is_some())
+            .any(|w| w.tid == tid && w.invalid.is_some() && s.really_visible(w.hwnd))
 }
 
 pub fn next_event(s: &Session) -> Option<u64> {

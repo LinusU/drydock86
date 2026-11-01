@@ -607,6 +607,19 @@ fn message_box_ex_a(s: &mut Session) -> ApiResult {
 
 /// DrawTextExA: DrawText with DRAWTEXTPARAMS (margins; the characters processed are
 /// reported back). Tab stops use the DT_EXPANDTABS default of eight characters.
+fn draw_icon(s: &mut Session) -> ApiResult {
+    let [hdc, x, y, hicon] = s.args::<4>()?;
+    let ok = crate::dll::gdi32_bitmap::draw_icon(s, hdc, x as i32, y as i32, hicon, None)?;
+    Ok(ApiRet::Ret(ok as u32))
+}
+
+fn draw_icon_ex(s: &mut Session) -> ApiResult {
+    let [hdc, x, y, hicon, cx, cy, _step, _brush, _flags] = s.args::<9>()?;
+    let size = (cx != 0 && cy != 0).then_some((cx as i32, cy as i32));
+    let ok = crate::dll::gdi32_bitmap::draw_icon(s, hdc, x as i32, y as i32, hicon, size)?;
+    Ok(ApiRet::Ret(ok as u32))
+}
+
 fn draw_text_ex_a(s: &mut Session) -> ApiResult {
     let [hdc, p, n, prc, fmt, params] = s.args::<6>()?;
     crate::dll::gdi32::draw_text(s, hdc, p, n, prc, fmt, params)
@@ -622,6 +635,8 @@ fn open_icon(s: &mut Session) -> ApiResult {
 }
 
 pub static USER32_MISC_EXPORTS: &[ExportDef] = &[
+    export!("DrawIcon", 4, draw_icon),
+    export!("DrawIconEx", 9, draw_icon_ex),
     export!("DrawTextExA", 6, draw_text_ex_a),
     export!("LoadBitmapA", 2, crate::dll::gdi32_bitmap::load_bitmap_a),
     export!("MessageBoxExA", 5, message_box_ex_a),

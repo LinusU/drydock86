@@ -59,3 +59,17 @@ pub static COMDLG32_EXPORTS: &[ExportDef] = &[
     export!("CommDlgExtendedError", 0, comm_dlg_extended_error),
     export!("PrintDlgA", 1, print_dlg_a),
 ];
+
+// comctl32: the common control classes are not implemented as window classes yet;
+// initialisation succeeds.
+fn init_common_controls(_s: &mut Session) -> ApiResult {
+    Ok(ApiRet::Ret(0))
+}
+fn init_common_controls_ex(_s: &mut Session) -> ApiResult {
+    Ok(ApiRet::Ret(1))
+}
+
+pub static COMCTL32_EXPORTS: &[ExportDef] = &[
+    export!("InitCommonControls" @ 17, 0, init_common_controls),
+    export!("InitCommonControlsEx", 1, init_common_controls_ex),
+];

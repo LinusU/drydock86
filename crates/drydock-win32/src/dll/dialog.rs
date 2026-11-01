@@ -66,6 +66,13 @@ pub struct CtlState {
     /// Drop-down combo box: height including the list, from the creation size.
     #[serde(default)]
     pub drop_h: i32,
+    /// Progress bar: range, position and step.
+    #[serde(default)]
+    pub range: (i32, i32),
+    #[serde(default)]
+    pub pos: i32,
+    #[serde(default)]
+    pub step: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2050,6 +2057,134 @@ pub fn paint_dialog_frame(s: &mut Session, hwnd: u32) -> Result<(), ApiError> {
     super::gdi32::release_dc_handle(s, hdc);
     Ok(())
 }
+
+// ---------------------------------------------------------------- progress bar
+
+fn progress_range(s: &mut Session, hwnd: u32) -> (i32, i32) {
+    let st = ctl_state(s, hwnd);
+    if st.range == (0, 0) { (0, 100) } else { st.range }
+}
+
+fn progress_set_pos(s: &mut Session, hwnd: u32, pos: i32) -> u32 {
+    let (lo, hi) = progress_range(s, hwnd);
+    let st = ctl_state(s, hwnd);
+    let old = st.pos;
+    st.pos = pos.clamp(lo, hi);
+    invalidate(s, hwnd);
+    old as u32
+}
+
+fn paint_progress(s: &mut Session, w: &Window) -> Result<(), ApiError> {
+    let (lo, hi) = progress_range(s, w.hwnd);
+    let pos = ctl_state(s, w.hwnd).pos;
+    let hdc = super::gdi32::window_dc(s, w.hwnd, false);
+    let (cw, ch) = (w.client.w(), w.client.h());
+    super::gdi32::fill_solid(s, hdc, &Rect::new(0, 0, cw, ch), 0xc8d0d4)?;
+    let span = (hi - lo).max(1) as i64;
+    let fill = ((cw - 4).max(0) as i64 * (pos - lo) as i64 / span) as i32;
+    if fill > 0 {
+        super::gdi32::fill_solid(s, hdc, &Rect::new(2, 2, 2 + fill, (ch - 2).max(2)), 0x800000)?;
+    }
+    draw_edge(s, hdc, cw, ch, 0x808080, 0xffffff)?;
+    super::gdi32::release_dc_handle(s, hdc);
+    Ok(())
+}
+
+/// msctls_progress32 window procedure.
+fn progress_wnd_proc(s: &mut Session) -> ApiResult {
+    let [hwnd, msg, wp, lp] = s.args::<4>()?;
+    const PBM_SETRANGE: u32 = 0x401;
+    const PBM_SETPOS: u32 = 0x402;
+    const PBM_DELTAPOS: u32 = 0x403;
+    const PBM_SETSTEP: u32 = 0x404;
+    const PBM_STEPIT: u32 = 0x405;
+    const PBM_SETRANGE32: u32 = 0x406;
+    const PBM_GETRANGE: u32 = 0x407;
+    const PBM_GETPOS: u32 = 0x408;
+    match msg {
+        PBM_SETRANGE | PBM_SETRANGE32 => {
+            let (lo, hi) = if msg == PBM_SETRANGE {
+                ((lp & 0xffff) as i32, (lp >> 16) as i32)
+            } else {
+                (wp as i32, lp as i32)
+            };
+            let old = progress_range(s, hwnd);
+            let st = ctl_state(s, hwnd);
+            st.range = (lo, hi);
+            st.pos = st.pos.clamp(lo, hi.max(lo));
+            invalidate(s, hwnd);
+            Ok(ApiRet::Ret((old.0 as u32 & 0xffff) | ((old.1 as u32) << 16)))
+        }
+        PBM_SETPOS => Ok(ApiRet::Ret(progress_set_pos(s, hwnd, wp as i32))),
+        PBM_DELTAPOS => {
+            let pos = ctl_state(s, hwnd).pos.wrapping_add(wp as i32);
+            Ok(ApiRet::Ret(progress_set_pos(s, hwnd, pos)))
+        }
+        PBM_SETSTEP => {
+            let st = ctl_state(s, hwnd);
+            let old = st.step;
+            st.step = wp as i32;
+            Ok(ApiRet::Ret(old as u32))
+        }
+        PBM_STEPIT => {
+            let (lo, hi) = progress_range(s, hwnd);
+            let st = ctl_state(s, hwnd);
+            let step = if st.step == 0 { 10 } else { st.step };
+            let mut pos = st.pos + step;
+            if pos > hi {
+                pos = lo;
+            }
+            Ok(ApiRet::Ret(progress_set_pos(s, hwnd, pos)))
+        }
+        PBM_GETRANGE => {
+            let (lo, hi) = progress_range(s, hwnd);
+            if lp != 0 {
+                s.mem.write_u32(lp, lo as u32)?;
+                s.mem.write_u32(lp + 4, hi as u32)?;
+            }
+            Ok(ApiRet::Ret(if wp != 0 { lo } else { hi } as u32))
+        }
+        PBM_GETPOS => Ok(ApiRet::Ret(ctl_state(s, hwnd).pos as u32)),
+        WM_PAINT => {
+            if let Some(w) = s.window(hwnd).cloned() {
+                paint_progress(s, &w)?;
+            }
+            if let Some(wm) = s.user.windows.get_mut(&hwnd) {
+                wm.invalid = None;
+            }
+            Ok(ApiRet::Ret(0))
+        }
+        _ => def_window_proc(s, hwnd, msg, wp, lp),
+    }
+}
+
+/// Called when COMCTL32.DLL is loaded: registers the common control classes.
+pub fn register_common_controls(s: &mut Session) {
+    if s.user.classes.contains_key("MSCTLS_PROGRESS32") {
+        return;
+    }
+    let wndproc = s.thunks.find("COMCTL32.DLL", "ProgressWndProc").unwrap_or(0);
+    let atom = s.user.next_atom;
+    s.user.next_atom += 1;
+    s.user.classes.insert(
+        "MSCTLS_PROGRESS32".into(),
+        WndClass {
+            name: "msctls_progress32".into(),
+            style: 0x8,
+            wndproc,
+            cls_extra: 0,
+            wnd_extra: 0,
+            hinst: 0,
+            icon: 0,
+            cursor: 0,
+            brush: 0,
+            menu: 0,
+            atom,
+        },
+    );
+}
+
+pub static COMCTL32_CLASS_EXPORTS: &[ExportDef] = &[export!("ProgressWndProc", 4, progress_wnd_proc)];
 
 /// RICHED32.DLL exports.
 pub static RICHED32_EXPORTS: &[ExportDef] = &[export!("RichEditWndProc", 4, rich_edit_wnd_proc)];

@@ -129,7 +129,14 @@ shown.
   virtual time, looping, notifications, volume/pan/frequency, 3D listener and buffers
   (distance attenuation, panning and Doppler are mixed; cone parameters are stored but not applied), software mixing to device, WAV or discard.
 - **winmm:** timeGetTime, timer resolution, multimedia timers with callbacks,
-  joystick, MCI command dispatch (CD audio reports no device).
+  joystick, MCI command dispatch (CD audio reports no device), waveOut (PCM buffers
+  timed on virtual time and mixed with the other sources; window, event and thread
+  completion callbacks, not function callbacks).
+- **wsock32:** the stack starts, byte-order and name functions work, and the machine
+  has no network: names do not resolve and no socket can be created (WSAENETDOWN).
+  `InetIsOffline` reports offline.
+- **comctl32:** `InitCommonControls` and the progress bar class; other common controls
+  are not implemented.
 - **msvfw32:** MCIWnd windows playing AVI files on the virtual clock (Indeo 5 video,
   PCM audio): MCIWndCreate, play, pause, resume, stop, mode, length and position
   queries.

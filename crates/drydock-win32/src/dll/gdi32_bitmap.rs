@@ -217,6 +217,36 @@ fn create_dib_section(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(h))
 }
 
+/// CreateDIBitmap: a bitmap in the DIB's own pixel format (blits convert between
+/// formats), or a device-compatible one of the header's size when not initialised.
+fn create_di_bitmap(s: &mut Session) -> ApiResult {
+    const CBM_INIT: u32 = 4;
+    let [hdc, pbmih, init, bits, pbmi, usage] = s.args::<6>()?;
+    if init & CBM_INIT != 0 && bits != 0 && pbmi != 0 {
+        let Some(d) = parse_bitmap_info(s, pbmi, usage, hdc)? else {
+            let desc = describe_bitmap_info(s, pbmi)?;
+            s.missing("CreateDIBitmap", format!("DIB format not supported: {desc}"));
+            return Ok(ApiRet::Ret(0));
+        };
+        let Some(id) = surface_from_dib(s, &d, bits)? else {
+            s.set_last_error(8);
+            return Ok(ApiRet::Ret(0));
+        };
+        return Ok(ApiRet::Ret(new_bitmap(s, id)));
+    }
+    if pbmih == 0 {
+        return Ok(ApiRet::Ret(0));
+    }
+    let w = s.mem.read_u32(pbmih + 4)?;
+    let h = (s.mem.read_u32(pbmih + 8)? as i32).unsigned_abs();
+    let fmt = dc_format(s, hdc).unwrap_or(Fmt::Xrgb8888);
+    let Ok(id) = s.alloc_surface(w.max(1), h.max(1), fmt, false, 0) else {
+        s.set_last_error(8);
+        return Ok(ApiRet::Ret(0));
+    };
+    Ok(ApiRet::Ret(new_bitmap(s, id)))
+}
+
 /// Format of bitmaps compatible with a DC.
 fn dc_format(s: &mut Session, hdc: u32) -> Option<Fmt> {
     let (id, _, _) = dc_target(s, hdc)?;
@@ -719,6 +749,81 @@ fn draw_dib(
     Ok(if r { sh.unsigned_abs() } else { 0 })
 }
 
+/// Draw the icon behind handle `hicon` (a LoadIcon token) with its top-left corner at
+/// (`x`, `y`), scaled to `size` when given. Icons the program did not load from its own
+/// resources are not drawn.
+pub fn draw_icon(s: &mut Session, hdc: u32, x: i32, y: i32, hicon: u32, size: Option<(i32, i32)>) -> Result<bool, ApiError> {
+    use drydock_core::pe::{RT_GROUP_ICON, RT_ICON, ResId};
+    const SRCINVERT: u32 = 0x0066_0046;
+    const SRCAND: u32 = 0x0088_00c6;
+    let Some((hinst, name)) = s.user.icons.get(&hicon).cloned() else {
+        return Ok(false);
+    };
+    let Some((gp, gsize)) = crate::dll::kernel32::find_resource(s, hinst, ResId::Id(RT_GROUP_ICON), name) else {
+        return Ok(false);
+    };
+    let dir = s.mem.read_vec(gp, gsize)?;
+    let count = u16::from_le_bytes([dir[4], dir[5]]) as usize;
+    // Prefer the 32x32 image with the most colours.
+    let mut best: Option<(u32, u16, u16)> = None;
+    for i in 0..count {
+        let e = &dir[6 + i * 14..6 + i * 14 + 14];
+        let w = if e[0] == 0 { 256 } else { e[0] as u32 };
+        let bits = u16::from_le_bytes([e[6], e[7]]);
+        let id = u16::from_le_bytes([e[12], e[13]]);
+        let score = (w == 32) as u32 * 1000 + bits as u32;
+        if best.is_none_or(|(sc, _, _)| score > sc) {
+            best = Some((score, id, bits));
+        }
+    }
+    let Some((_, img_id, _)) = best else {
+        return Ok(false);
+    };
+    let Some((ip, isize)) = crate::dll::kernel32::find_resource(s, hinst, ResId::Id(RT_ICON), ResId::Id(img_id as u32)) else {
+        return Ok(false);
+    };
+    let img = s.mem.read_vec(ip, isize)?;
+    let w = u32::from_le_bytes(img[4..8].try_into().unwrap());
+    let h2 = u32::from_le_bytes(img[8..12].try_into().unwrap());
+    let h = h2 / 2;
+    let bpp = u16::from_le_bytes([img[14], img[15]]) as u32;
+    let used = u32::from_le_bytes(img[32..36].try_into().unwrap());
+    let colors = if bpp <= 8 { if used != 0 { used } else { 1 << bpp } } else { 0 };
+    let xor_off = 40 + colors * 4;
+    let xor_len = (w * bpp).div_ceil(32) * 4 * h;
+    let and_off = xor_off + xor_len;
+    // The colour image as a packed DIB of height h, and the mask as a 1-bit DIB.
+    let mut colour = img[..(and_off as usize).min(img.len())].to_vec();
+    colour[8..12].copy_from_slice(&h.to_le_bytes());
+    let mut mask = img[..40].to_vec();
+    mask[8..12].copy_from_slice(&h.to_le_bytes());
+    mask[14..16].copy_from_slice(&1u16.to_le_bytes());
+    mask[32..36].copy_from_slice(&2u32.to_le_bytes());
+    mask.extend_from_slice(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0]);
+    if let Some(m) = img.get(and_off as usize..) {
+        mask.extend_from_slice(m);
+    }
+    let heap = s.process.sys_heap;
+    let (cl, ml) = (colour.len() as u32, mask.len() as u32);
+    let (Some(cp), Some(mp)) = (s.heaps.alloc(&mut s.mem, heap, cl, false), s.heaps.alloc(&mut s.mem, heap, ml, false)) else {
+        return Ok(false);
+    };
+    s.mem.write(cp, &colour)?;
+    s.mem.write(mp, &mask)?;
+    let (dw, dh) = size.unwrap_or((w as i32, h as i32));
+    let dr = Rect::new(x, y, x + dw, y + dh);
+    let (hw, hh) = (w as i32, h as i32);
+    let r = (|| -> Result<(), ApiError> {
+        draw_dib(s, hdc, dr, 0, 0, hw, hh, mp + 48, mp, 0, SRCAND)?;
+        draw_dib(s, hdc, dr, 0, 0, hw, hh, cp + xor_off, cp, 0, SRCINVERT)?;
+        Ok(())
+    })();
+    s.heaps.free(heap, cp);
+    s.heaps.free(heap, mp);
+    r?;
+    Ok(true)
+}
+
 fn stretch_di_bits(s: &mut Session) -> ApiResult {
     let [hdc, x, y, w, h, sx, sy, sw, sh, bits, pbmi, usage, rop] = s.args::<13>()?;
     let i = |v: u32| v as i32;
@@ -870,6 +975,7 @@ pub static GDI32_BITMAP_EXPORTS: &[ExportDef] = &[
     export!("CreateCompatibleBitmap", 3, create_compatible_bitmap),
     export!("CreateCompatibleDC", 1, create_compatible_dc),
     export!("CreateDIBSection", 6, create_dib_section),
+    export!("CreateDIBitmap", 6, create_di_bitmap),
     export!("CreatePalette", 1, create_palette),
     export!("DeleteDC", 1, delete_dc),
     export!("GetObjectA", 3, get_object_a),

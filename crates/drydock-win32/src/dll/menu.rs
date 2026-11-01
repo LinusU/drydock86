@@ -379,6 +379,114 @@ fn new_item(s: &Session, flags: u32, id: u32, data: u32) -> Result<MenuItem, Api
     Ok(it)
 }
 
+// MENUITEMINFO: cbSize, fMask, fType, fState, wID, hSubMenu, hbmpChecked, hbmpUnchecked,
+// dwItemData, dwTypeData, cch.
+const MIIM_STATE: u32 = 0x1;
+const MIIM_ID: u32 = 0x2;
+const MIIM_SUBMENU: u32 = 0x4;
+const MIIM_TYPE: u32 = 0x10;
+const MIIM_STRING: u32 = 0x40;
+const MIIM_FTYPE: u32 = 0x100;
+/// fType and fState bits that share their values with the MF_* flags.
+const MFT_FLAGS: u32 = MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR | 0x60 | 0x200 | 0x2000 | 0x4000;
+const MFS_FLAGS: u32 = MF_GRAYED | MF_DISABLED | MF_CHECKED | 0x80 | 0x1000;
+
+fn apply_item_info(s: &Session, it: &mut MenuItem, mii: u32) -> Result<(), ApiError> {
+    let mask = s.mem.read_u32(mii + 4)?;
+    if mask & (MIIM_TYPE | MIIM_FTYPE) != 0 {
+        let ty = s.mem.read_u32(mii + 8)?;
+        it.flags = (it.flags & !MFT_FLAGS) | (ty & MFT_FLAGS);
+    }
+    if mask & MIIM_STATE != 0 {
+        let st = s.mem.read_u32(mii + 12)?;
+        it.flags = (it.flags & !MFS_FLAGS) | (st & MFS_FLAGS);
+    }
+    if mask & MIIM_ID != 0 {
+        it.id = s.mem.read_u32(mii + 16)? & 0xffff;
+    }
+    if mask & MIIM_SUBMENU != 0 {
+        it.sub = s.mem.read_u32(mii + 20)?;
+        if it.sub != 0 {
+            it.flags |= MF_POPUP;
+        } else {
+            it.flags &= !MF_POPUP;
+        }
+    }
+    if mask & (MIIM_TYPE | MIIM_STRING) != 0 && it.flags & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR) == 0 {
+        let text = s.mem.read_u32(mii + 36)?;
+        if text != 0 {
+            it.text = s.read_str(text)?;
+        }
+    }
+    Ok(())
+}
+
+fn set_menu_item_info_a(s: &mut Session) -> ApiResult {
+    let [h, item, by_pos, mii] = s.args::<4>()?;
+    let flags = if by_pos != 0 { MF_BYPOSITION } else { 0 };
+    let Some((m, i)) = s.find_item(h, item, flags) else {
+        s.set_last_error(1456); // ERROR_MENU_ITEM_NOT_FOUND
+        return Ok(ApiRet::Ret(0));
+    };
+    let mut it = s.user.menus[&m].items[i].clone();
+    apply_item_info(s, &mut it, mii)?;
+    s.user.menus.get_mut(&m).unwrap().items[i] = it;
+    Ok(ApiRet::Ret(1))
+}
+
+fn insert_menu_item_a(s: &mut Session) -> ApiResult {
+    let [h, item, by_pos, mii] = s.args::<4>()?;
+    if !s.user.menus.contains_key(&h) {
+        s.set_last_error(1401);
+        return Ok(ApiRet::Ret(0));
+    }
+    let mut it = MenuItem::default();
+    apply_item_info(s, &mut it, mii)?;
+    let flags = if by_pos != 0 { MF_BYPOSITION } else { 0 };
+    let (m, i) = if item == 0xffff_ffff {
+        (h, s.user.menus[&h].items.len())
+    } else {
+        s.find_item(h, item, flags).unwrap_or((h, s.user.menus[&h].items.len()))
+    };
+    s.user.menus.get_mut(&m).unwrap().items.insert(i, it);
+    Ok(ApiRet::Ret(1))
+}
+
+fn get_menu_item_info_a(s: &mut Session) -> ApiResult {
+    let [h, item, by_pos, mii] = s.args::<4>()?;
+    let flags = if by_pos != 0 { MF_BYPOSITION } else { 0 };
+    let Some((m, i)) = s.find_item(h, item, flags) else {
+        s.set_last_error(1456);
+        return Ok(ApiRet::Ret(0));
+    };
+    let it = s.user.menus[&m].items[i].clone();
+    let mask = s.mem.read_u32(mii + 4)?;
+    if mask & (MIIM_TYPE | MIIM_FTYPE) != 0 {
+        s.mem.write_u32(mii + 8, it.flags & MFT_FLAGS)?;
+    }
+    if mask & MIIM_STATE != 0 {
+        s.mem.write_u32(mii + 12, it.flags & MFS_FLAGS)?;
+    }
+    if mask & MIIM_ID != 0 {
+        s.mem.write_u32(mii + 16, it.id)?;
+    }
+    if mask & MIIM_SUBMENU != 0 {
+        s.mem.write_u32(mii + 20, if it.flags & MF_POPUP != 0 { it.sub } else { 0 })?;
+    }
+    if mask & (MIIM_TYPE | MIIM_STRING) != 0 {
+        let buf = s.mem.read_u32(mii + 36)?;
+        let cch = s.mem.read_u32(mii + 40)?;
+        let len = crate::strings::encode_ansi(&it.text).len() as u32;
+        if buf != 0 && cch != 0 {
+            let n = s.write_str_trunc(buf, cch, &it.text)?;
+            s.mem.write_u32(mii + 40, n)?;
+        } else {
+            s.mem.write_u32(mii + 40, len)?;
+        }
+    }
+    Ok(ApiRet::Ret(1))
+}
+
 fn append_menu_a(s: &mut Session) -> ApiResult {
     let [h, flags, id, data] = s.args::<4>()?;
     let it = new_item(s, flags, id, data)?;
@@ -473,11 +581,13 @@ pub static MENU_EXPORTS: &[ExportDef] = &[
     export!("GetMenuCheckMarkDimensions", 0, get_menu_check_mark_dimensions),
     export!("GetMenuItemCount", 1, get_menu_item_count),
     export!("GetMenuItemID", 2, get_menu_item_id),
+    export!("GetMenuItemInfoA", 4, get_menu_item_info_a),
     export!("GetMenuState", 3, get_menu_state),
     export!("GetMenuStringA", 5, get_menu_string_a),
     export!("GetSubMenu", 2, get_sub_menu),
     export!("GetSystemMenu", 2, get_system_menu),
     export!("InsertMenuA", 5, insert_menu_a),
+    export!("InsertMenuItemA", 4, insert_menu_item_a),
     export!("IsMenu", 1, is_menu),
     export!("LoadMenuA", 2, load_menu_a),
     export!("LoadMenuIndirectA", 1, load_menu_indirect_a),
@@ -485,6 +595,7 @@ pub static MENU_EXPORTS: &[ExportDef] = &[
     export!("RemoveMenu", 3, remove_menu),
     export!("SetMenu", 2, set_menu),
     export!("SetMenuItemBitmaps", 5, set_menu_item_bitmaps),
+    export!("SetMenuItemInfoA", 4, set_menu_item_info_a),
     export!("TrackPopupMenu", 7, track_popup_menu),
 ];
 

@@ -536,7 +536,7 @@ pub fn service(s: &mut Session) {
 pub use ddraw::DDRAW_EXPORTS;
 pub use dinput::DINPUT_EXPORTS;
 pub use dsound::DSOUND_EXPORTS;
-pub use ole::{DPLAYX_EXPORTS, OLE32_EXPORTS};
+pub use ole::{DPLAYX_EXPORTS, OLE32_EXPORTS, OLEAUT32_EXPORTS};
 
 #[cfg(test)]
 mod tests {

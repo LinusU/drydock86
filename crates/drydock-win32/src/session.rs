@@ -165,6 +165,8 @@ pub struct ProcessState {
     pub startup_pending: Option<crate::loader::StartupCont>,
     pub std_handles: [u32; 3],
     pub comdlg_error: u32,
+    #[serde(default)]
+    pub wsa_error: u32,
     pub env: Vec<(String, String)>,
 }
 

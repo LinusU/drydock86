@@ -187,6 +187,8 @@ pub static OLE32_EXPORTS: &[ExportDef] = &[
     export!("CoTaskMemFree", 1, co_task_mem_free),
     export!("CoTaskMemRealloc", 2, co_task_mem_realloc),
     export!("CoUninitialize", 0, co_uninitialize),
+    export!("OleInitialize", 1, co_initialize),
+    export!("OleUninitialize", 0, co_uninitialize),
     export!("StringFromCLSID", 2, string_from_clsid),
 ];
 
@@ -216,3 +218,55 @@ mod tests {
         assert_eq!(parse_guid("{DD56A202+F1F5-11D3-91E0-005004D1445F}"), None);
     }
 }
+
+// oleaut32: BSTRs are a 32-bit byte length, the UTF-16 data and a terminating NUL, with
+// the pointer referring to the data.
+fn bstr_alloc(s: &mut Session, data: &[u8]) -> u32 {
+    let h = s.process.sys_heap;
+    let Some(p) = s.heaps.alloc(&mut s.mem, h, data.len() as u32 + 6, true) else {
+        return 0;
+    };
+    let _ = s.mem.write_u32(p, data.len() as u32);
+    let _ = s.mem.write(p + 4, data);
+    p + 4
+}
+
+fn sys_alloc_string(s: &mut Session) -> ApiResult {
+    let [p] = s.args::<1>()?;
+    if p == 0 {
+        return Ok(ApiRet::Ret(0));
+    }
+    let mut data = Vec::new();
+    loop {
+        let c = s.mem.read_u16(p + data.len() as u32)?;
+        if c == 0 {
+            break;
+        }
+        data.extend_from_slice(&c.to_le_bytes());
+    }
+    Ok(ApiRet::Ret(bstr_alloc(s, &data)))
+}
+
+fn sys_alloc_string_len(s: &mut Session) -> ApiResult {
+    let [p, chars] = s.args::<2>()?;
+    let mut data = vec![0u8; chars as usize * 2];
+    if p != 0 {
+        s.mem.read(p, &mut data)?;
+    }
+    Ok(ApiRet::Ret(bstr_alloc(s, &data)))
+}
+
+fn sys_free_string(s: &mut Session) -> ApiResult {
+    let [p] = s.args::<1>()?;
+    if p != 0 {
+        let h = s.process.sys_heap;
+        s.heaps.free(h, p - 4);
+    }
+    Ok(ApiRet::Ret(0))
+}
+
+pub static OLEAUT32_EXPORTS: &[ExportDef] = &[
+    export!("SysAllocString" @ 2, 1, sys_alloc_string),
+    export!("SysAllocStringLen" @ 4, 2, sys_alloc_string_len),
+    export!("SysFreeString" @ 6, 1, sys_free_string),
+];

@@ -16,7 +16,9 @@ pub mod msvfw32;
 pub mod user32;
 pub mod user32_misc;
 pub mod version;
+pub mod waveout;
 pub mod winmm;
+pub mod winsock;
 
 use crate::api::ExportDef;
 
@@ -51,7 +53,7 @@ pub static BUILTINS: &[BuiltinDll] = &[
     ),
     dll!("GDI32.DLL", gdi32::GDI32_EXPORTS, gdi32_bitmap::GDI32_BITMAP_EXPORTS),
     dll!("ADVAPI32.DLL", advapi32::ADVAPI32_EXPORTS),
-    dll!("WINMM.DLL", winmm::WINMM_EXPORTS),
+    dll!("WINMM.DLL", winmm::WINMM_EXPORTS, waveout::WAVEOUT_EXPORTS),
     dll!("SHELL32.DLL", misc::SHELL32_EXPORTS),
     dll!("IMM32.DLL", misc::IMM32_EXPORTS),
     dll!("COMDLG32.DLL", misc::COMDLG32_EXPORTS),
@@ -79,4 +81,12 @@ pub static BUILTINS: &[BuiltinDll] = &[
     dll!("AVIFIL32.DLL", &[]),
     dll!("MSACM32.DLL", msacm32::MSACM32_EXPORTS),
     dll!("AMSTREAM.DLL", &[]),
+    dll!("WSOCK32.DLL", winsock::WSOCK32_EXPORTS),
+    dll!("URL.DLL", winsock::URL_EXPORTS),
+    BuiltinDll {
+        name: "COMCTL32.DLL",
+        parts: &[misc::COMCTL32_EXPORTS, dialog::COMCTL32_CLASS_EXPORTS],
+        on_load: Some(dialog::register_common_controls),
+    },
+    dll!("OLEAUT32.DLL", crate::com::OLEAUT32_EXPORTS),
 ];
