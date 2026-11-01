@@ -1857,7 +1857,10 @@ pub fn def_window_proc(s: &mut Session, hwnd: u32, msg: u32, wp: u32, lp: u32) -
         WM_MOUSEACTIVATE => Ok(ApiRet::Ret(1)),
         WM_NCACTIVATE => Ok(ApiRet::Ret(1)),
         WM_ACTIVATE => {
-            if wp & 0xffff != 0 && wp >> 16 == 0 {
+            // A focus already inside the window (a dialog's control) is kept, as the
+            // window restores its own last-focused child.
+            let inside = s.top_level_of(s.user.focus) == hwnd && s.user.focus != hwnd;
+            if wp & 0xffff != 0 && wp >> 16 == 0 && !inside {
                 let steps = VecDeque::from(vec![Step::Act(Act::Focus(hwnd))]);
                 return run_seq(s, steps, 0);
             }
