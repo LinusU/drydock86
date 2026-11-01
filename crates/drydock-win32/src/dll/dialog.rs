@@ -33,7 +33,10 @@ const EM_SETEVENTMASK: u32 = WM_USER + 69;
 const EM_EXLIMITTEXT: u32 = WM_USER + 53;
 const EM_SETBKGNDCOLOR: u32 = WM_USER + 67;
 const EM_SETREADONLY: u32 = 0x00cf;
+const EM_GETSEL: u32 = 0x00b0;
 const EM_SETSEL: u32 = 0x00b1;
+const EM_REPLACESEL: u32 = 0x00c2;
+const EM_LIMITTEXT: u32 = 0x00c5;
 const EM_GETLINECOUNT: u32 = 0x00ba;
 const EM_LINESCROLL: u32 = 0x00b6;
 
@@ -73,6 +76,11 @@ pub struct CtlState {
     pub pos: i32,
     #[serde(default)]
     pub step: i32,
+    /// Edit control: selection as (anchor, caret) in characters, and the text limit.
+    #[serde(default)]
+    pub sel: (u32, u32),
+    #[serde(default)]
+    pub limit: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1687,7 +1695,223 @@ fn edit_wnd_proc_a(s: &mut Session) -> ApiResult {
     if let Some(r) = control_common(s, hwnd, msg, wp, lp) {
         return r;
     }
-    text_box_proc(s, hwnd, msg, wp, lp)
+    edit_proc(s, hwnd, msg, wp, lp)
+}
+
+const ES_UPPERCASE: u32 = 0x08;
+const ES_LOWERCASE: u32 = 0x10;
+const ES_PASSWORD: u32 = 0x20;
+const ES_MULTILINE: u32 = 0x04;
+const ES_NUMBER: u32 = 0x2000;
+const EN_CHANGE: u32 = 0x300;
+
+/// The selection of an edit control, clamped to its text, as (start, end) with the
+/// caret at the end the user last moved.
+fn edit_sel(s: &mut Session, hwnd: u32) -> (usize, usize) {
+    let n = ctl_text(s, hwnd).chars().count() as u32;
+    let (a, c) = ctl_state(s, hwnd).sel;
+    (a.min(n) as usize, c.min(n) as usize)
+}
+
+/// Replace the selection with `ins`, subject to the control's limits, and tell the
+/// parent about the change.
+fn edit_replace(s: &mut Session, hwnd: u32, ins: &str) -> ApiResult {
+    let Some(w) = s.window(hwnd).cloned() else {
+        return Ok(ApiRet::Ret(0));
+    };
+    let (a, c) = edit_sel(s, hwnd);
+    let (lo, hi) = (a.min(c), a.max(c));
+    let chars: Vec<char> = ctl_text(s, hwnd).chars().collect();
+    let limit = match ctl_state(s, hwnd).limit {
+        0 => 0x7ffe,
+        n => n as usize,
+    };
+    let room = limit.saturating_sub(chars.len() - (hi - lo));
+    let ins: String = ins
+        .chars()
+        .filter(|ch| w.style & ES_NUMBER == 0 || ch.is_ascii_digit())
+        .map(|ch| match ch {
+            _ if w.style & ES_UPPERCASE != 0 => ch.to_ascii_uppercase(),
+            _ if w.style & ES_LOWERCASE != 0 => ch.to_ascii_lowercase(),
+            _ => ch,
+        })
+        .take(room)
+        .collect();
+    if ins.is_empty() && lo == hi {
+        return Ok(ApiRet::Ret(0));
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push_str(&ins);
+    out.extend(&chars[hi..]);
+    let caret = (lo + ins.chars().count()) as u32;
+    if let Some(wm) = s.user.windows.get_mut(&hwnd) {
+        wm.title = out;
+    }
+    let st = ctl_state(s, hwnd);
+    st.text_lines.clear();
+    st.sel = (caret, caret);
+    invalidate(s, hwnd);
+    let steps = VecDeque::from(vec![Step::Send {
+        hwnd: w.parent,
+        msg: WM_COMMAND,
+        wp: (EN_CHANGE << 16) | (w.id & 0xffff),
+        lp: LParam::Val(hwnd),
+        check: Check::None,
+    }]);
+    run_seq(s, steps, 0)
+}
+
+fn edit_proc(s: &mut Session, hwnd: u32, msg: u32, wp: u32, lp: u32) -> ApiResult {
+    let Some(w) = s.window(hwnd).cloned() else {
+        return Ok(ApiRet::Ret(0));
+    };
+    let editable = w.style & 0x0800 == 0 && !ctl_state(s, hwnd).readonly;
+    let len = ctl_text(s, hwnd).chars().count() as u32;
+    match msg {
+        WM_PAINT => {
+            paint_edit(s, &w)?;
+            if let Some(wm) = s.user.windows.get_mut(&hwnd) {
+                wm.invalid = None;
+            }
+            Ok(ApiRet::Ret(0))
+        }
+        WM_SETFOCUS => {
+            // Focus arriving by dialog navigation selects the whole text.
+            ctl_state(s, hwnd).sel = (0, len);
+            invalidate(s, hwnd);
+            Ok(ApiRet::Ret(0))
+        }
+        WM_KILLFOCUS => {
+            invalidate(s, hwnd);
+            Ok(ApiRet::Ret(0))
+        }
+        WM_SETTEXT => Ok(ApiRet::Ret(0)),
+        0x0102 if editable => {
+            // WM_CHAR
+            match wp {
+                0x08 => {
+                    let (a, c) = edit_sel(s, hwnd);
+                    if a == c && c > 0 {
+                        ctl_state(s, hwnd).sel = (c as u32 - 1, c as u32);
+                    }
+                    edit_replace(s, hwnd, "")
+                }
+                0x0d if w.style & ES_MULTILINE != 0 => edit_replace(s, hwnd, "\r\n"),
+                0x09 | 0x0a | 0x0d | 0x1b => Ok(ApiRet::Ret(0)),
+                ch if ch >= 0x20 => match char::from_u32(ch) {
+                    Some(c) => edit_replace(s, hwnd, &c.to_string()),
+                    None => Ok(ApiRet::Ret(0)),
+                },
+                _ => Ok(ApiRet::Ret(0)),
+            }
+        }
+        WM_KEYDOWN => {
+            let shift = s.user.input.keys[0x10];
+            let ctrl = s.user.input.keys[0x11];
+            let (a, c) = edit_sel(s, hwnd);
+            let n = len as usize;
+            let moved = match wp {
+                0x25 if !shift && a != c => Some(a.min(c)),
+                0x27 if !shift && a != c => Some(a.max(c)),
+                0x25 => Some(c.saturating_sub(1)),
+                0x27 => Some((c + 1).min(n)),
+                0x24 => Some(0),
+                0x23 => Some(n),
+                _ => None,
+            };
+            if let Some(m) = moved {
+                ctl_state(s, hwnd).sel = (if shift { a as u32 } else { m as u32 }, m as u32);
+                invalidate(s, hwnd);
+                return Ok(ApiRet::Ret(0));
+            }
+            if wp == 0x41 && ctrl {
+                ctl_state(s, hwnd).sel = (0, len);
+                invalidate(s, hwnd);
+                return Ok(ApiRet::Ret(0));
+            }
+            if wp == 0x2e && editable {
+                if a == c && c < n {
+                    ctl_state(s, hwnd).sel = (c as u32, c as u32 + 1);
+                }
+                return edit_replace(s, hwnd, "");
+            }
+            text_box_proc(s, hwnd, msg, wp, lp)
+        }
+        WM_LBUTTONDOWN => {
+            ctl_state(s, hwnd).sel = (len, len);
+            run_seq(s, VecDeque::from(vec![Step::Act(Act::Focus(hwnd))]), 0)
+        }
+        EM_SETSEL => {
+            let end = if lp == u32::MAX { len } else { lp.min(len) };
+            ctl_state(s, hwnd).sel = if wp == u32::MAX { (end, end) } else { (wp.min(len), end) };
+            invalidate(s, hwnd);
+            Ok(ApiRet::Ret(1))
+        }
+        EM_GETSEL => {
+            let (a, c) = edit_sel(s, hwnd);
+            let (lo, hi) = (a.min(c) as u32, a.max(c) as u32);
+            if wp != 0 {
+                s.mem.write_u32(wp, lo)?;
+            }
+            if lp != 0 {
+                s.mem.write_u32(lp, hi)?;
+            }
+            Ok(ApiRet::Ret((hi << 16) | (lo & 0xffff)))
+        }
+        EM_LIMITTEXT => {
+            ctl_state(s, hwnd).limit = wp;
+            Ok(ApiRet::Ret(0))
+        }
+        EM_REPLACESEL if editable => {
+            let t = s.read_str(lp).unwrap_or_default();
+            edit_replace(s, hwnd, &t)
+        }
+        WM_GETDLGCODE => Ok(ApiRet::Ret(0x80 | 0x1 | 0x4)),
+        _ => text_box_proc(s, hwnd, msg, wp, lp),
+    }
+}
+
+fn paint_edit(s: &mut Session, w: &Window) -> Result<(), ApiError> {
+    if w.style & ES_MULTILINE != 0 {
+        return paint_text_box(s, w);
+    }
+    let hdc = super::gdi32::window_dc(s, w.hwnd, false);
+    let (cw, ch) = (w.client.w(), w.client.h());
+    super::gdi32::fill_solid(s, hdc, &Rect::new(0, 0, cw, ch), 0xffffff)?;
+    draw_edge(s, hdc, cw, ch, 0x808080, 0xffffff)?;
+    let font = ctl_font_lf(s, w.hwnd);
+    let text = if w.style & ES_PASSWORD != 0 {
+        "*".repeat(w.title.chars().count())
+    } else {
+        w.title.clone()
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let (a, c) = edit_sel(s, w.hwnd);
+    let (lo, hi) = (a.min(c), a.max(c));
+    let focused = s.user.focus == w.hwnd;
+    let x_at = |s: &mut Session, n: usize| {
+        let prefix: String = chars[..n].iter().collect();
+        if prefix.is_empty() {
+            0
+        } else {
+            super::gdi32::measure_label(s, font, &prefix, 10_000, 0x20).0
+        }
+    };
+    let rc = Rect::new(3, 0, cw - 3, ch);
+    super::gdi32::draw_label(s, hdc, font, &text, &rc, 0x20 | 0x4, 0)?;
+    if focused {
+        let (x0, x1) = (3 + x_at(s, lo), 3 + x_at(s, hi));
+        if lo == hi {
+            super::gdi32::fill_solid(s, hdc, &Rect::new(x0, 2, x0 + 1, ch - 2), 0)?;
+        } else {
+            super::gdi32::fill_solid(s, hdc, &Rect::new(x0, 2, x1, ch - 2), 0x6a240a)?;
+            let sel: String = chars[lo..hi].iter().collect();
+            let r = Rect::new(x0, 0, cw - 3, ch);
+            super::gdi32::draw_label(s, hdc, font, &sel, &r, 0x20 | 0x4, 0xffffff)?;
+        }
+    }
+    super::gdi32::release_dc_handle(s, hdc);
+    Ok(())
 }
 
 fn rich_edit_wnd_proc(s: &mut Session) -> ApiResult {
