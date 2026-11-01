@@ -271,7 +271,8 @@ impl PeImage {
                 n = n.min(s.virtual_size as usize);
             }
             let off = s.raw_offset as usize;
-            if off >= file.len() {
+            // PointerToRawData of zero marks uninitialised data, whatever SizeOfRawData says.
+            if off == 0 || off >= file.len() {
                 continue;
             }
             let n = n.min(file.len() - off).min(img.len() - va);
