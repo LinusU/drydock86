@@ -71,6 +71,17 @@ fn reg_close_key(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(if s.registry.close(h) { 0 } else { ERROR_INVALID_HANDLE }))
 }
 
+/// The registry is written to the overlay when the session ends; flushing only
+/// checks the key.
+fn reg_flush_key(s: &mut Session) -> ApiResult {
+    let [h] = s.args::<1>()?;
+    Ok(ApiRet::Ret(if s.registry.resolve(h, "").is_some() {
+        0
+    } else {
+        ERROR_INVALID_HANDLE
+    }))
+}
+
 fn reg_query_value_ex_a(s: &mut Session) -> ApiResult {
     let [hkey, name, _r, ptype, data, pcb] = s.args::<6>()?;
     let name = s.read_str_opt(name)?.unwrap_or_default();
@@ -159,6 +170,7 @@ pub static ADVAPI32_EXPORTS: &[ExportDef] = &[
     export!("RegCreateKeyExA", 9, reg_create_key_ex_a),
     export!("RegDeleteValueA", 2, reg_delete_value_a),
     export!("RegEnumKeyExA", 8, reg_enum_key_ex_a),
+    export!("RegFlushKey", 1, reg_flush_key),
     export!("RegOpenKeyA", 3, reg_open_key_a),
     export!("RegOpenKeyExA", 5, reg_open_key_ex_a),
     export!("RegQueryValueExA", 6, reg_query_value_ex_a),
