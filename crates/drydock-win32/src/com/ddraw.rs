@@ -882,7 +882,10 @@ fn dd_create_surface(s: &mut Session) -> ApiResult {
     if w == 0 || h == 0 || w > 4096 || h > 4096 {
         return Ok(ApiRet::Ret(DDERR_INVALIDPARAMS));
     }
-    if primary && s.com.ddraw.primary.is_some() {
+    // Each DirectDraw object can have one primary surface.
+    if primary
+        && s.com.objs.values().any(|o| matches!(&o.kind, ComKind::Surface(x) if x.primary && x.ddraw == dd))
+    {
         return Ok(ApiRet::Ret(DDERR_PRIMARYSURFACEALREADYEXISTS));
     }
     let fmt = if primary {
@@ -964,9 +967,44 @@ fn dd_create_surface(s: &mut Session) -> ApiResult {
     } else {
         caps
     };
-    let root = match mk(s, w, h, front_caps, caps2, primary, 0) {
-        Ok(r) => r,
-        Err(e) => return Ok(ApiRet::Ret(e)),
+    // The primary surfaces of other DirectDraw objects show the same screen: a simple
+    // primary shares the pixels of the one already visible.
+    let shared_screen = if primary && backbuffers == 0 {
+        s.com
+            .ddraw
+            .primary
+            .and_then(|p| s.surf(p))
+            .filter(|p| p.chain.is_empty())
+            .map(|p| p.surface)
+    } else {
+        None
+    };
+    let root = match shared_screen {
+        Some(surface) => s.com_new(ComKind::Surface(SurfObj {
+            surface,
+            caps: front_caps,
+            caps2,
+            ddraw: dd,
+            primary,
+            chain: Vec::new(),
+            attached: Vec::new(),
+            parent: 0,
+            clipper: 0,
+            palette: 0,
+            lost: false,
+            epoch,
+            priority: 0,
+            lod: 0,
+            dc: 0,
+            lock_rect: None,
+            texture_stage: 0,
+            private: Vec::new(),
+            uniqueness: 1,
+        })),
+        None => match mk(s, w, h, front_caps, caps2, primary, 0) {
+            Ok(r) => r,
+            Err(e) => return Ok(ApiRet::Ret(e)),
+        },
     };
     let mut chain = vec![root];
     for i in 0..backbuffers {
@@ -999,7 +1037,7 @@ fn dd_create_surface(s: &mut Session) -> ApiResult {
         }
         prev = lvl;
     }
-    if primary {
+    if primary && shared_screen.is_none() {
         s.com.ddraw.primary = Some(root);
         s.display.front = s.surface_of_obj(root).unwrap();
     }
@@ -1025,11 +1063,29 @@ pub fn surface_destroyed(s: &mut Session, id: u32, sf: SurfObj) {
             s.com_release(*a);
         }
     }
+    // Another DirectDraw object's primary may share the pixels and become the
+    // visible primary.
+    let sharers: Vec<(u32, bool)> = s
+        .com
+        .objs
+        .iter()
+        .filter_map(|(oid, o)| match &o.kind {
+            ComKind::Surface(x) if *oid != id && x.surface == sf.surface => Some((*oid, x.primary)),
+            _ => None,
+        })
+        .collect();
     if s.com.ddraw.primary == Some(id) {
-        s.com.ddraw.primary = None;
-        s.display.front = 0;
+        match sharers.iter().find(|(_, p)| *p) {
+            Some(&(next, _)) => s.com.ddraw.primary = Some(next),
+            None => {
+                s.com.ddraw.primary = None;
+                s.display.front = 0;
+            }
+        }
     }
-    s.free_surface(sf.surface);
+    if sharers.is_empty() {
+        s.free_surface(sf.surface);
+    }
 }
 
 pub fn ddraw_destroyed(s: &mut Session, id: u32, _d: DDrawObj) {
