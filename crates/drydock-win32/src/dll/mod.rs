@@ -18,6 +18,7 @@ pub mod menu;
 pub mod misc;
 pub mod msacm32;
 pub mod msvfw32;
+pub mod shell32_folders;
 pub mod user32;
 pub mod user32_clip;
 pub mod user32_misc;
@@ -73,7 +74,11 @@ pub static BUILTINS: &[BuiltinDll] = &[
         advapi32_crypt::ADVAPI32_CRYPT_EXPORTS
     ),
     dll!("WINMM.DLL", winmm::WINMM_EXPORTS, waveout::WAVEOUT_EXPORTS),
-    dll!("SHELL32.DLL", misc::SHELL32_EXPORTS),
+    dll!(
+        "SHELL32.DLL",
+        misc::SHELL32_EXPORTS,
+        shell32_folders::SHELL32_FOLDER_EXPORTS
+    ),
     dll!("IMM32.DLL", misc::IMM32_EXPORTS),
     dll!("COMDLG32.DLL", misc::COMDLG32_EXPORTS),
     BuiltinDll {

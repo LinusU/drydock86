@@ -673,6 +673,7 @@ pub fn init_process(s: &mut Session) -> Result<(), String> {
             }
         }
     }
+    crate::dll::shell32_folders::create_skeleton(s);
 
     // Executable.
     let exe_path = vfs::normalize(&s.config.exe, &root).ok_or("bad exe path")?;
@@ -725,6 +726,7 @@ pub fn init_process(s: &mut Session) -> Result<(), String> {
         ("USERNAME".into(), w.user_name.clone()),
         ("windir".into(), w.windows_dir.clone()),
     ];
+    env.extend(crate::dll::shell32_folders::profile_env(s));
     for (k, v) in s.config.env.clone() {
         env.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&k));
         env.push((k, v));
