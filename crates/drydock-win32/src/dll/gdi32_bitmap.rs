@@ -193,15 +193,17 @@ fn create_dib_section(s: &mut Session) -> ApiResult {
         s.missing("CreateDIBSection", format!("DIB format not supported: {desc}"));
         return Ok(ApiRet::Ret(0));
     };
-    if d.bpp < 8 {
-        s.missing("CreateDIBSection", format!("{}-bit DIB sections", d.bpp));
-        return Ok(ApiRet::Ret(0));
-    }
     if section != 0 {
         s.missing("CreateDIBSection", "DIB sections in file mappings".into());
         return Ok(ApiRet::Ret(0));
     }
-    let Ok(id) = s.alloc_surface(d.w, d.h, d.fmt, false, 0) else {
+    // The application writes the pixels itself, so they keep the DIB's packing.
+    let fmt = match d.bpp {
+        1 => Fmt::P1,
+        4 => Fmt::P4,
+        _ => d.fmt,
+    };
+    let Ok(id) = s.alloc_surface(d.w, d.h, fmt, false, 0) else {
         s.set_last_error(8);
         return Ok(ApiRet::Ret(0));
     };
@@ -573,15 +575,14 @@ fn pattern_op(s: &mut Session, hdc: u32, r: Rect, rop: u32) -> Result<bool, ApiE
             return Ok(false);
         }
     };
-    let bpp = sf.fmt.bytes_pp();
+    let (off, len) = sf.fmt.span(r.left as u32, r.w() as u32);
+    let first = r.left as u32 - off as u32 * 8 / sf.fmt.bits();
     for y in r.top..r.bottom {
-        let a = sf.row_addr(y as u32) + r.left as u32 * bpp;
-        let mut row = s.mem.read_vec(a, r.w() as u32 * bpp)?;
-        for px in row.chunks_mut(bpp as usize) {
-            let mut v = [0u8; 4];
-            v[..px.len()].copy_from_slice(px);
-            let x = u32::from_le_bytes(v) ^ mask;
-            px.copy_from_slice(&x.to_le_bytes()[..px.len()]);
+        let a = sf.row_addr(y as u32) + off as u32;
+        let mut row = s.mem.read_vec(a, len as u32)?;
+        for x in first..first + r.w() as u32 {
+            let v = sf.fmt.get_raw(&row, x) ^ mask;
+            sf.fmt.set_raw(&mut row, x, v);
         }
         s.mem.write(a, &row)?;
     }
@@ -642,35 +643,34 @@ fn transfer(
     let sp = s.display.surfaces[&sid].clone();
     let dp = s.display.surfaces[&did].clone();
     let spal = s.palette_of(sid);
-    let (sb, db) = (sp.fmt.bytes_pp(), dp.fmt.bytes_pp());
     let (dw, dh) = (dfinal.w(), dfinal.h());
+    let (off, len) = dp.fmt.span(dfinal.left as u32, dw as u32);
+    let first = dfinal.left as u32 - off as u32 * 8 / dp.fmt.bits();
     for y in 0..dh {
         let mut sy = sfinal.top + (y as i64 * sfinal.h() as i64 / dh as i64) as i32;
         if mirror_ud {
             sy = sfinal.bottom - 1 - (sy - sfinal.top);
         }
         let srow = s.mem.read_vec(sp.row_addr(sy as u32), sp.pitch)?;
-        let a = dp.row_addr((dfinal.top + y) as u32) + dfinal.left as u32 * db;
-        let mut row = s.mem.read_vec(a, dw as u32 * db)?;
+        let a = dp.row_addr((dfinal.top + y) as u32) + off as u32;
+        let mut row = s.mem.read_vec(a, len as u32)?;
         for x in 0..dw {
             let mut sx = sfinal.left + (x as i64 * sfinal.w() as i64 / dw as i64) as i32;
             if mirror_lr {
                 sx = sfinal.right - 1 - (sx - sfinal.left);
             }
-            let so = (sx as u32 * sb) as usize;
-            let argb = sp.fmt.decode(&srow[so..so + sb as usize], spal.as_ref());
-            let raw_src = if dp.fmt == Fmt::P8 {
+            let argb = sp.fmt.decode_raw(sp.fmt.get_raw(&srow, sx as u32), spal.as_ref());
+            let raw_src = if dp.fmt.is_indexed() {
                 raw_color(s, did, ((argb & 0xff) << 16) | (argb & 0xff00) | ((argb >> 16) & 0xff))
             } else {
                 let mut e = [0u8; 4];
                 dp.fmt.encode(argb, &mut e);
                 u32::from_le_bytes(e)
             };
-            let o = (x as u32 * db) as usize;
-            let mut cur = [0u8; 4];
-            cur[..db as usize].copy_from_slice(&row[o..o + db as usize]);
-            let v = rop_combine(rop, raw_src, u32::from_le_bytes(cur)).unwrap();
-            row[o..o + db as usize].copy_from_slice(&v.to_le_bytes()[..db as usize]);
+            let dx = first + x as u32;
+            let cur = dp.fmt.get_raw(&row, dx);
+            let v = rop_combine(rop, raw_src, cur).unwrap() & crate::surface::mask_bits(dp.fmt.bits());
+            dp.fmt.set_raw(&mut row, dx, v);
         }
         s.mem.write(a, &row)?;
     }
@@ -873,10 +873,9 @@ fn get_pixel(s: &mut Session) -> ApiResult {
     }
     s.surface_cpu_access(id, false);
     let sf = s.display.surfaces[&id].clone();
-    let bpp = sf.fmt.bytes_pp();
-    let raw = s.mem.read_vec(sf.row_addr(py as u32) + px as u32 * bpp, bpp)?;
+    let raw = crate::dll::gdi32::read_raw_px(s, &sf, px as u32, py as u32)?;
     let pal = s.palette_of(id);
-    let c = sf.fmt.decode(&raw, pal.as_ref());
+    let c = sf.fmt.decode_raw(raw, pal.as_ref());
     Ok(ApiRet::Ret(((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff)))
 }
 

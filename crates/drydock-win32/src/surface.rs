@@ -14,6 +14,9 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Fmt {
+    /// 1- and 4-bit palette indices, packed from the most significant bit (GDI DIBs).
+    P1,
+    P4,
     P8,
     Rgb565,
     Xrgb1555,
@@ -35,6 +38,8 @@ pub enum Fmt {
 impl Fmt {
     pub fn bits(self) -> u32 {
         match self {
+            Fmt::P1 => 1,
+            Fmt::P4 => 4,
             Fmt::P8 => 8,
             Fmt::Rgb565 | Fmt::Xrgb1555 | Fmt::Argb1555 | Fmt::Argb4444 | Fmt::D16 => 16,
             Fmt::Rgb888 => 24,
@@ -62,8 +67,67 @@ impl Fmt {
         if self.is_compressed() {
             w.div_ceil(4) * if self == Fmt::Dxt1 { 8 } else { 16 }
         } else {
-            (w * self.bytes_pp()).div_ceil(4) * 4
+            (w * self.bits()).div_ceil(32) * 4
         }
+    }
+    /// Pixels are palette indices.
+    pub fn is_indexed(self) -> bool {
+        matches!(self, Fmt::P1 | Fmt::P4 | Fmt::P8)
+    }
+    /// Several pixels share a byte.
+    pub fn is_packed(self) -> bool {
+        matches!(self, Fmt::P1 | Fmt::P4)
+    }
+    /// Byte offset and length of the `w` pixels from `x` in a row.
+    pub fn span(self, x: u32, w: u32) -> (usize, usize) {
+        let b = self.bits();
+        let start = x * b / 8;
+        let end = ((x + w) * b).div_ceil(8);
+        (start as usize, (end - start) as usize)
+    }
+    /// The raw value of pixel `x` of a row (bytes from the row start).
+    pub fn get_raw(self, row: &[u8], x: u32) -> u32 {
+        match self {
+            Fmt::P1 => ((row[(x / 8) as usize] >> (7 - x % 8)) & 1) as u32,
+            Fmt::P4 => {
+                let b = row[(x / 2) as usize];
+                (if x.is_multiple_of(2) { b >> 4 } else { b & 15 }) as u32
+            }
+            _ => {
+                let n = self.bytes_pp() as usize;
+                let o = x as usize * n;
+                let mut v = [0u8; 4];
+                v[..n].copy_from_slice(&row[o..o + n]);
+                u32::from_le_bytes(v)
+            }
+        }
+    }
+    /// Set pixel `x` of a row (bytes from the row start) to a raw value.
+    pub fn set_raw(self, row: &mut [u8], x: u32, v: u32) {
+        match self {
+            Fmt::P1 => {
+                let (i, sh) = ((x / 8) as usize, 7 - x % 8);
+                row[i] = (row[i] & !(1 << sh)) | (((v & 1) as u8) << sh);
+            }
+            Fmt::P4 => {
+                let (i, sh) = ((x / 2) as usize, if x.is_multiple_of(2) { 4 } else { 0 });
+                row[i] = (row[i] & !(15 << sh)) | (((v & 15) as u8) << sh);
+            }
+            _ => {
+                let n = self.bytes_pp() as usize;
+                let o = x as usize * n;
+                row[o..o + n].copy_from_slice(&v.to_le_bytes()[..n]);
+            }
+        }
+    }
+    /// Decode a raw pixel value to 0xAARRGGBB.
+    pub fn decode_raw(self, raw: u32, pal: Option<&[u32; 256]>) -> u32 {
+        if self.is_indexed() {
+            return pal
+                .map(|p| p[(raw & 0xff) as usize] | 0xff00_0000)
+                .unwrap_or(0xff00_0000);
+        }
+        self.decode(&raw.to_le_bytes()[..self.bytes_pp() as usize], pal)
     }
     pub fn rows_for(self, h: u32) -> u32 {
         if self.is_compressed() { h.div_ceil(4) } else { h }
@@ -72,6 +136,8 @@ impl Fmt {
     /// DDPIXELFORMAT (32 bytes).
     pub fn ddpf(self) -> [u8; 32] {
         let (flags, fourcc, bits, r, g, b, a): (u32, u32, u32, u32, u32, u32, u32) = match self {
+            Fmt::P1 => (0x800 | 0x40, 0, 1, 0, 0, 0, 0),
+            Fmt::P4 => (0x8 | 0x40, 0, 4, 0, 0, 0, 0),
             Fmt::P8 => (0x20 | 0x40, 0, 8, 0, 0, 0, 0),
             Fmt::Rgb565 => (0x40, 0, 16, 0xf800, 0x07e0, 0x001f, 0),
             Fmt::Xrgb1555 => (0x40, 0, 16, 0x7c00, 0x03e0, 0x001f, 0),
@@ -198,6 +264,22 @@ impl Fmt {
         self.encode(c | 0xff00_0000, &mut b);
         u32::from_le_bytes(b) & mask_bits(self.bits())
     }
+}
+
+/// The index of the palette entry nearest to an RGB colour, among the entries an
+/// indexed format can address.
+pub fn nearest_index(fmt: Fmt, pal: &[u32; 256], argb: u32) -> u32 {
+    let n = 1usize << fmt.bits().min(8);
+    let (r, g, b) = ((argb >> 16) & 0xff, (argb >> 8) & 0xff, argb & 0xff);
+    let mut best = (u32::MAX, 0u32);
+    for (i, p) in pal.iter().take(n).enumerate() {
+        let (pr, pg, pb) = ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
+        let d = (pr.abs_diff(r)).pow(2) + (pg.abs_diff(g)).pow(2) + (pb.abs_diff(b)).pow(2);
+        if d < best.0 {
+            best = (d, i as u32);
+        }
+    }
+    best.1
 }
 
 pub fn mask_bits(bits: u32) -> u32 {
@@ -384,12 +466,11 @@ impl Session {
         }
         let pal = self.palette_of(id);
         let data = self.mem.slice(sf.mem, sf.pitch * sf.h).ok()?;
-        let bpp = sf.fmt.bytes_pp() as usize;
         let mut out = Vec::with_capacity((sf.w * sf.h) as usize);
-        for y in 0..sf.h as usize {
-            let row = &data[(sf.row_addr(y as u32) - sf.mem) as usize..];
-            for x in 0..sf.w as usize {
-                out.push(sf.fmt.decode(&row[x * bpp..x * bpp + bpp], pal.as_ref()));
+        for y in 0..sf.h {
+            let row = &data[(sf.row_addr(y) - sf.mem) as usize..];
+            for x in 0..sf.w {
+                out.push(sf.fmt.decode_raw(sf.fmt.get_raw(row, x), pal.as_ref()));
             }
         }
         Some((sf.w, sf.h, out))
@@ -457,22 +538,84 @@ impl PixelTarget {
         if r.is_empty() {
             return Ok(());
         }
-        let bpp = self.fmt.bytes_pp() as usize;
-        let bytes = raw.to_le_bytes();
-        let row_len = r.w() as usize * bpp;
-        let mut row = vec![0u8; row_len];
-        for x in 0..r.w() as usize {
-            row[x * bpp..x * bpp + bpp].copy_from_slice(&bytes[..bpp]);
-        }
-        for y in r.top..r.bottom {
+        let (off, len) = self.fmt.span(r.left as u32, r.w() as u32);
+        let row_of = |y: i32| {
             let ry = if self.bottom_up {
                 self.h - 1 - y as u32
             } else {
                 y as u32
             };
-            let a = self.mem + ry * self.pitch + r.left as u32 * bpp as u32;
-            m.write(a, &row)?;
+            self.mem + ry * self.pitch + off as u32
+        };
+        if self.fmt.is_packed() {
+            // Pixels share bytes with their neighbours: merge into each row.
+            let first = r.left as u32 - off as u32 * 8 / self.fmt.bits();
+            for y in r.top..r.bottom {
+                let a = row_of(y);
+                let mut row = m.read_vec(a, len as u32)?;
+                for x in 0..r.w() as u32 {
+                    self.fmt.set_raw(&mut row, first + x, raw);
+                }
+                m.write(a, &row)?;
+            }
+            return Ok(());
+        }
+        let bpp = self.fmt.bytes_pp() as usize;
+        let bytes = raw.to_le_bytes();
+        let mut row = vec![0u8; len];
+        for x in 0..r.w() as usize {
+            row[x * bpp..x * bpp + bpp].copy_from_slice(&bytes[..bpp]);
+        }
+        for y in r.top..r.bottom {
+            m.write(row_of(y), &row)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_pixels() {
+        let mut row = vec![0u8; 2];
+        Fmt::P1.set_raw(&mut row, 0, 1);
+        Fmt::P1.set_raw(&mut row, 9, 1);
+        assert_eq!(row, [0x80, 0x40]);
+        assert_eq!(Fmt::P1.get_raw(&row, 9), 1);
+        assert_eq!(Fmt::P1.get_raw(&row, 8), 0);
+        let mut row = vec![0u8; 2];
+        Fmt::P4.set_raw(&mut row, 1, 0xa);
+        Fmt::P4.set_raw(&mut row, 2, 0x5);
+        assert_eq!(row, [0x0a, 0x50]);
+        assert_eq!(Fmt::P1.span(7, 2), (0, 2));
+        assert_eq!(Fmt::P4.span(3, 2), (1, 2));
+        assert_eq!(Fmt::Rgb565.span(3, 2), (6, 4));
+        assert_eq!(Fmt::P1.pitch_for(33), 8);
+        assert_eq!(Fmt::P4.pitch_for(9), 8);
+        assert_eq!(Fmt::Rgb888.pitch_for(3), 12);
+    }
+
+    #[test]
+    fn fill_packed() {
+        let mut m = AddressSpace::new();
+        let base = m
+            .alloc(Some(0x10000), 0x1000, drydock_core::mem::RegionKind::Private, 4, "t")
+            .unwrap();
+        let t = PixelTarget {
+            mem: base,
+            w: 16,
+            h: 1,
+            pitch: 4,
+            fmt: Fmt::P1,
+            bottom_up: false,
+        };
+        t.fill_raw(&mut m, &Rect::new(3, 0, 11, 1), 1).unwrap();
+        assert_eq!(m.read_vec(base, 2).unwrap(), [0x1f, 0xe0]);
+        let mut pal = [0u32; 256];
+        pal[1] = 0xffffff;
+        assert_eq!(nearest_index(Fmt::P1, &pal, 0xff_f0f0f0), 1);
+        assert_eq!(nearest_index(Fmt::P1, &pal, 0xff_101010), 0);
     }
 }

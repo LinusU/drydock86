@@ -884,7 +884,10 @@ fn dd_create_surface(s: &mut Session) -> ApiResult {
     }
     // Each DirectDraw object can have one primary surface.
     if primary
-        && s.com.objs.values().any(|o| matches!(&o.kind, ComKind::Surface(x) if x.primary && x.ddraw == dd))
+        && s.com
+            .objs
+            .values()
+            .any(|o| matches!(&o.kind, ComKind::Surface(x) if x.primary && x.ddraw == dd))
     {
         return Ok(ApiRet::Ret(DDERR_PRIMARYSURFACEALREADYEXISTS));
     }
@@ -1729,13 +1732,6 @@ fn sf_free_private_data(s: &mut Session) -> ApiResult {
 // ---------------------------------------------------------------- blits
 
 /// Raw value of a pixel at (x, y).
-fn get_px(data: &[u8], pitch: u32, bpp: u32, x: u32, y: u32) -> u32 {
-    let o = (y * pitch + x * bpp) as usize;
-    let mut b = [0u8; 4];
-    b[..bpp as usize].copy_from_slice(&data[o..o + bpp as usize]);
-    u32::from_le_bytes(b)
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BltOpts {
     pub src_key: Option<ColorKey>,
@@ -1790,13 +1786,17 @@ pub(crate) fn blit(s: &mut Session, dst: u32, dr: Rect, src: u32, sr: Rect, o: B
     let src_data = s.mem.read_vec(sp.mem, sp.pitch * sp.h)?;
     let convert = sp.fmt != dp.fmt;
     let spal = s.palette_of(src);
-    let (sb, db) = (sp.fmt.bytes_pp(), dp.fmt.bytes_pp());
+    // Converting into an indexed format picks the nearest entry of its palette.
+    let dpal = if convert && dp.fmt.is_indexed() {
+        Some(s.palette_of(dst).unwrap_or([0; 256]))
+    } else {
+        None
+    };
     let dw = dr.w();
     let dh = dr.h();
     if dw <= 0 || dh <= 0 {
         return Ok(());
     }
-    let mut row = vec![0u8; (dw as u32 * db) as usize];
     for y in 0..dh {
         let dy = dr.top + y;
         if dy < 0 || dy >= dp.h as i32 {
@@ -1806,51 +1806,58 @@ pub(crate) fn blit(s: &mut Session, dst: u32, dr: Rect, src: u32, sr: Rect, o: B
         if o.mirror_ud {
             sy = sr.bottom - 1 - (sy - sr.top);
         }
-        let row_addr = dp.row_addr(dy as u32) + dr.left.max(0) as u32 * db;
         let x0 = (-dr.left).max(0);
         let x1 = dw.min(dp.w as i32 - dr.left);
         if x1 <= x0 {
             continue;
         }
-        let need_dst = o.src_key.is_some() || o.dst_key.is_some();
-        let span = ((x1 - x0) as u32 * db) as usize;
-        if need_dst {
-            s.mem.read(row_addr, &mut row[..span])?;
-        }
+        let dx0 = (dr.left + x0) as u32;
+        let (off, len) = dp.fmt.span(dx0, (x1 - x0) as u32);
+        let first = dx0 - off as u32 * 8 / dp.fmt.bits();
+        let row_addr = dp.row_addr(dy as u32) + off as u32;
+        // Rows of packed formats share bytes with pixels outside the span.
+        let mut row = if o.src_key.is_some() || o.dst_key.is_some() || dp.fmt.is_packed() {
+            s.mem.read_vec(row_addr, len as u32)?
+        } else {
+            vec![0u8; len]
+        };
+        let srow_y = if sp.bottom_up { sp.h - 1 - sy as u32 } else { sy as u32 };
+        let srow = &src_data[(srow_y * sp.pitch) as usize..];
         for x in x0..x1 {
             let mut sx = sr.left + (x as i64 * sr.w() as i64 / dw as i64) as i32;
             if o.mirror_lr {
                 sx = sr.right - 1 - (sx - sr.left);
             }
-            let srow = if sp.bottom_up { sp.h - 1 - sy as u32 } else { sy as u32 };
-            let v = get_px(&src_data, sp.pitch, sb, sx as u32, srow);
+            let v = sp.fmt.get_raw(srow, sx as u32);
             if let Some(k) = o.src_key
                 && v >= k.low
                 && v <= k.high
             {
                 continue;
             }
-            let di = ((x - x0) as u32 * db) as usize;
+            let di = first + (x - x0) as u32;
             if let Some(k) = o.dst_key {
-                let mut cur = [0u8; 4];
-                cur[..db as usize].copy_from_slice(&row[di..di + db as usize]);
-                let c = u32::from_le_bytes(cur);
+                let c = dp.fmt.get_raw(&row, di);
                 if c < k.low || c > k.high {
                     continue;
                 }
             }
-            if convert {
-                let mut px = [0u8; 4];
-                px[..sb as usize].copy_from_slice(&v.to_le_bytes()[..sb as usize]);
-                let argb = sp.fmt.decode(&px[..sb as usize], spal.as_ref());
-                let mut out = [0u8; 4];
-                dp.fmt.encode(argb, &mut out);
-                row[di..di + db as usize].copy_from_slice(&out[..db as usize]);
+            let out = if convert {
+                let argb = sp.fmt.decode_raw(v, spal.as_ref());
+                match &dpal {
+                    Some(p) => crate::surface::nearest_index(dp.fmt, p, argb),
+                    None => {
+                        let mut e = [0u8; 4];
+                        dp.fmt.encode(argb, &mut e);
+                        u32::from_le_bytes(e)
+                    }
+                }
             } else {
-                row[di..di + db as usize].copy_from_slice(&v.to_le_bytes()[..db as usize]);
-            }
+                v
+            };
+            dp.fmt.set_raw(&mut row, di, out);
         }
-        s.mem.write(row_addr, &row[..span])?;
+        s.mem.write(row_addr, &row)?;
     }
     Ok(())
 }

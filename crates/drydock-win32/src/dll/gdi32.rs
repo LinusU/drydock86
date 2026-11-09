@@ -9,7 +9,7 @@ use crate::api::*;
 use crate::dll::user32::Rect;
 use crate::export;
 use crate::session::Session;
-use crate::surface::{Fmt, PixelTarget};
+use crate::surface::PixelTarget;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -322,26 +322,39 @@ fn colorref_to_argb(c: u32) -> u32 {
     0xff00_0000 | (c & 0xff) << 16 | (c & 0xff00) | (c >> 16) & 0xff
 }
 
-/// Raw pixel value for a COLORREF on a surface (nearest palette entry for P8).
+/// Raw pixel value for a COLORREF on a surface (the nearest palette entry for
+/// indexed formats).
 pub(crate) fn raw_color(s: &Session, id: u32, colorref: u32) -> u32 {
     let sf = &s.display.surfaces[&id];
     let argb = colorref_to_argb(colorref);
-    if sf.fmt == Fmt::P8 {
+    if sf.fmt.is_indexed() {
         let pal = s.palette_of(id).unwrap_or([0; 256]);
-        let (r, g, b) = ((argb >> 16) & 0xff, (argb >> 8) & 0xff, argb & 0xff);
-        let mut best = (u32::MAX, 0u32);
-        for (i, p) in pal.iter().enumerate() {
-            let (pr, pg, pb) = ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
-            let d = (pr.abs_diff(r)).pow(2) + (pg.abs_diff(g)).pow(2) + (pb.abs_diff(b)).pow(2);
-            if d < best.0 {
-                best = (d, i as u32);
-            }
-        }
-        return best.1;
+        return crate::surface::nearest_index(sf.fmt, &pal, argb);
     }
     let mut b = [0u8; 4];
     sf.fmt.encode(argb, &mut b);
     u32::from_le_bytes(b)
+}
+
+/// Read and write single pixels of a surface in its raw format.
+pub(crate) fn read_raw_px(s: &Session, sf: &crate::surface::Surface, x: u32, y: u32) -> Result<u32, ApiError> {
+    let (off, len) = sf.fmt.span(x, 1);
+    let b = s.mem.read_vec(sf.row_addr(y) + off as u32, len as u32)?;
+    Ok(sf.fmt.get_raw(&b, x - off as u32 * 8 / sf.fmt.bits()))
+}
+pub(crate) fn write_raw_px(
+    s: &mut Session,
+    sf: &crate::surface::Surface,
+    x: u32,
+    y: u32,
+    v: u32,
+) -> Result<(), ApiError> {
+    let (off, len) = sf.fmt.span(x, 1);
+    let a = sf.row_addr(y) + off as u32;
+    let mut b = s.mem.read_vec(a, len as u32)?;
+    sf.fmt.set_raw(&mut b, x - off as u32 * 8 / sf.fmt.bits(), v);
+    s.mem.write(a, &b)?;
+    Ok(())
 }
 
 fn fill_on(s: &mut Session, id: u32, clip: &Rect, r: &Rect, colorref: u32) -> Result<(), ApiError> {
@@ -849,8 +862,14 @@ fn draw_text_run(
                     continue;
                 }
                 let cov = bitmap[row * m.width + col] as u32;
+                if sf.fmt.is_packed() {
+                    if cov >= 128 {
+                        write_raw_px(s, &sf, px_ as u32, py as u32, raw)?;
+                    }
+                    continue;
+                }
                 let addr = sf.row_addr(py as u32) + px_ as u32 * bpp as u32;
-                if aa && sf.fmt != Fmt::P8 {
+                if aa && !sf.fmt.is_indexed() {
                     if cov == 0 {
                         continue;
                     }
