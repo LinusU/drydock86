@@ -23,10 +23,12 @@ const CALLBACK_THREAD: u32 = 0x2_0000;
 const CALLBACK_FUNCTION: u32 = 0x3_0000;
 const CALLBACK_EVENT: u32 = 0x5_0000;
 const WAVE_FORMAT_QUERY: u32 = 1;
+const WAVECAPS_SAMPLEACCURATE: u32 = 0x20;
 
 const WAVERR_BADFORMAT: u32 = 32;
 const WAVERR_STILLPLAYING: u32 = 33;
 const WAVERR_UNPREPARED: u32 = 34;
+const MMSYSERR_BADDEVICEID: u32 = 2;
 const MMSYSERR_INVALHANDLE: u32 = 5;
 const MMSYSERR_NODRIVER: u32 = 6;
 const MMSYSERR_INVALPARAM: u32 = 11;
@@ -115,6 +117,53 @@ fn mark_done(s: &mut Session, hdr: u32) {
 
 fn wave_out_get_num_devs(_s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(1))
+}
+
+/// WAVEOUTCAPS of the one output device: every standard PCM format, stereo,
+/// positions accurate to the sample. Volume control is not offered.
+fn wave_out_caps(s: &mut Session, id: u32, out: u32, cb: u32, wide: bool) -> ApiResult {
+    // The device is named by its index, WAVE_MAPPER, or an open handle.
+    if id != 0 && id != 0xffff_ffff && !s.winmm.wave.devs.contains_key(&id) {
+        return Ok(ApiRet::Ret(if id < HWAVEOUT_BASE {
+            MMSYSERR_BADDEVICEID
+        } else {
+            MMSYSERR_INVALHANDLE
+        }));
+    }
+    if out == 0 {
+        return Ok(ApiRet::Ret(MMSYSERR_INVALPARAM));
+    }
+    let name = "Drydock Audio";
+    let mut caps = Vec::new();
+    caps.extend(1u16.to_le_bytes()); // MM_MICROSOFT
+    caps.extend(2u16.to_le_bytes()); // MM_WAVE_MAPPER
+    caps.extend(0x0500u32.to_le_bytes());
+    if wide {
+        let mut n: Vec<u16> = name.encode_utf16().collect();
+        n.resize(32, 0);
+        caps.extend(n.iter().flat_map(|c| c.to_le_bytes()));
+    } else {
+        let mut n = name.as_bytes().to_vec();
+        n.resize(32, 0);
+        caps.extend(n);
+    }
+    caps.extend(0x0fffu32.to_le_bytes()); // WAVE_FORMAT_1M08 … WAVE_FORMAT_4S16
+    caps.extend(2u16.to_le_bytes());
+    caps.extend(0u16.to_le_bytes());
+    caps.extend(WAVECAPS_SAMPLEACCURATE.to_le_bytes());
+    caps.truncate(cb as usize);
+    s.mem.write(out, &caps)?;
+    Ok(ApiRet::Ret(0))
+}
+
+fn wave_out_get_dev_caps_a(s: &mut Session) -> ApiResult {
+    let [id, out, cb] = s.args::<3>()?;
+    wave_out_caps(s, id, out, cb, false)
+}
+
+fn wave_out_get_dev_caps_w(s: &mut Session) -> ApiResult {
+    let [id, out, cb] = s.args::<3>()?;
+    wave_out_caps(s, id, out, cb, true)
 }
 
 fn wave_out_open(s: &mut Session) -> ApiResult {
@@ -393,6 +442,8 @@ pub fn mix_into(s: &mut Session, t0: u64, out_rate: u32, out: &mut [f32]) {
 
 pub static WAVEOUT_EXPORTS: &[ExportDef] = &[
     export!("waveOutClose", 1, wave_out_close),
+    export!("waveOutGetDevCapsA", 3, wave_out_get_dev_caps_a),
+    export!("waveOutGetDevCapsW", 3, wave_out_get_dev_caps_w),
     export!("waveOutGetNumDevs", 0, wave_out_get_num_devs),
     export!("waveOutGetPosition", 3, wave_out_get_position),
     export!("waveOutGetVolume", 2, wave_out_get_volume),
