@@ -338,6 +338,54 @@ fn siblings(s: &Session, parent: u32, child: bool) -> Vec<u32> {
         .collect()
 }
 
+/// Every descendant of `parent`, depth first, as EnumChildWindows visits them.
+fn descendants(s: &Session, parent: u32, out: &mut Vec<u32>) {
+    for c in siblings(s, parent, true) {
+        out.push(c);
+        descendants(s, c, out);
+    }
+}
+
+fn enum_windows(s: &mut Session) -> ApiResult {
+    let [cb, lparam] = s.args::<2>()?;
+    let items = siblings(s, 0, false)
+        .into_iter()
+        .map(|h| vec![CallArg::Val(h), CallArg::Val(lparam)])
+        .collect();
+    crate::com::enum_callbacks_stoppable(cb, items, 0, 1, 0)
+}
+
+fn enum_child_windows(s: &mut Session) -> ApiResult {
+    let [parent, cb, lparam] = s.args::<3>()?;
+    let mut all = Vec::new();
+    if parent == 0 || parent == HWND_DESKTOP {
+        // Children of the desktop are the top-level windows and their children.
+        for top in siblings(s, 0, false) {
+            all.push(top);
+            descendants(s, top, &mut all);
+        }
+    } else {
+        descendants(s, parent, &mut all);
+    }
+    let items = all
+        .into_iter()
+        .map(|h| vec![CallArg::Val(h), CallArg::Val(lparam)])
+        .collect();
+    crate::com::enum_callbacks(cb, items, 0, 1)
+}
+
+fn enum_thread_windows(s: &mut Session) -> ApiResult {
+    let [tid, cb, lparam] = s.args::<3>()?;
+    let items: Vec<Vec<CallArg>> = siblings(s, 0, false)
+        .into_iter()
+        .filter(|h| s.window(*h).is_some_and(|w| w.tid == tid))
+        .map(|h| vec![CallArg::Val(h), CallArg::Val(lparam)])
+        .collect();
+    // FALSE when the thread has no windows or the callback stops early.
+    let done = !items.is_empty() as u32;
+    crate::com::enum_callbacks_stoppable(cb, items, 0, done, 0)
+}
+
 fn get_window(s: &mut Session) -> ApiResult {
     let [h, cmd] = s.args::<2>()?;
     let r = if h == HWND_DESKTOP {
@@ -640,6 +688,9 @@ fn open_icon(s: &mut Session) -> ApiResult {
 
 pub static USER32_MISC_EXPORTS: &[ExportDef] = &[
     export!("DrawIcon", 4, draw_icon),
+    export!("EnumChildWindows", 3, enum_child_windows),
+    export!("EnumThreadWindows", 3, enum_thread_windows),
+    export!("EnumWindows", 2, enum_windows),
     export!("DrawIconEx", 9, draw_icon_ex),
     export!("DrawTextExA", 6, draw_text_ex_a),
     export!("LoadBitmapA", 2, crate::dll::gdi32_bitmap::load_bitmap_a),

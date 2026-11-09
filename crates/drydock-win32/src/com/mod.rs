@@ -470,6 +470,9 @@ pub enum ComCont {
         idx: usize,
         stop: u32,
         ret: u32,
+        /// Return value when the callback stops the enumeration (default `ret`).
+        #[serde(default)]
+        stopped_ret: Option<u32>,
     },
     Ddraw(ddraw::DdCont),
     Dsound(dsound::DsCont),
@@ -477,10 +480,22 @@ pub enum ComCont {
 }
 
 pub fn enum_callbacks(cb: u32, items: Vec<Vec<CallArg>>, stop: u32, ret: u32) -> ApiResult {
-    next_enum(cb, items, 0, stop, ret)
+    next_enum(cb, items, 0, stop, ret, None)
 }
 
-fn next_enum(cb: u32, items: Vec<Vec<CallArg>>, idx: usize, stop: u32, ret: u32) -> ApiResult {
+/// Like [`enum_callbacks`], returning `stopped_ret` when the callback stops early.
+pub fn enum_callbacks_stoppable(cb: u32, items: Vec<Vec<CallArg>>, stop: u32, ret: u32, stopped_ret: u32) -> ApiResult {
+    next_enum(cb, items, 0, stop, ret, Some(stopped_ret))
+}
+
+fn next_enum(
+    cb: u32,
+    items: Vec<Vec<CallArg>>,
+    idx: usize,
+    stop: u32,
+    ret: u32,
+    stopped_ret: Option<u32>,
+) -> ApiResult {
     if idx >= items.len() {
         return Ok(ApiRet::Ret(ret));
     }
@@ -494,6 +509,7 @@ fn next_enum(cb: u32, items: Vec<Vec<CallArg>>, idx: usize, stop: u32, ret: u32)
             idx: idx + 1,
             stop,
             ret,
+            stopped_ret,
         }),
     ))
 }
@@ -506,11 +522,12 @@ pub fn resume(s: &mut Session, c: ComCont, v: Resume) -> ApiResult {
             idx,
             stop,
             ret,
+            stopped_ret,
         } => {
             if v.eax() == stop {
-                return Ok(ApiRet::Ret(ret));
+                return Ok(ApiRet::Ret(stopped_ret.unwrap_or(ret)));
             }
-            next_enum(cb, items, idx, stop, ret)
+            next_enum(cb, items, idx, stop, ret, stopped_ret)
         }
         ComCont::Ddraw(c) => ddraw::resume(s, c, v),
         ComCont::Dsound(c) => dsound::resume(s, c, v),
