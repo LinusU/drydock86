@@ -80,6 +80,7 @@ pub enum GdiObj {
         surface: u32,
     },
     Palette,
+    Region(super::gdi32_region::Region),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

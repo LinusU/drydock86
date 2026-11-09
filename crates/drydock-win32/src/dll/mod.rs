@@ -6,6 +6,7 @@ pub mod dialog;
 pub mod fonts;
 pub mod gdi32;
 pub mod gdi32_bitmap;
+pub mod gdi32_region;
 pub mod kernel32;
 pub mod kernel32_file;
 pub mod kernel32_mapping;
@@ -54,7 +55,12 @@ pub static BUILTINS: &[BuiltinDll] = &[
         user32_misc::USER32_MISC_EXPORTS,
         menu::MENU_EXPORTS
     ),
-    dll!("GDI32.DLL", gdi32::GDI32_EXPORTS, gdi32_bitmap::GDI32_BITMAP_EXPORTS),
+    dll!(
+        "GDI32.DLL",
+        gdi32::GDI32_EXPORTS,
+        gdi32_bitmap::GDI32_BITMAP_EXPORTS,
+        gdi32_region::GDI32_REGION_EXPORTS
+    ),
     dll!(
         "ADVAPI32.DLL",
         advapi32::ADVAPI32_EXPORTS,

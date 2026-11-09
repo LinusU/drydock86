@@ -22,6 +22,7 @@ const OBJ_DC: u32 = 3;
 const OBJ_PAL: u32 = 5;
 const OBJ_FONT: u32 = 6;
 const OBJ_BITMAP: u32 = 7;
+const OBJ_REGION: u32 = 8;
 const OBJ_MEMDC: u32 = 10;
 
 // ---------------------------------------------------------------- DIB descriptions
@@ -425,6 +426,7 @@ fn get_object_type(s: &mut Session) -> ApiResult {
         Some(GdiObj::Palette) => OBJ_PAL,
         Some(GdiObj::Font(_)) => OBJ_FONT,
         Some(GdiObj::Bitmap { .. }) => OBJ_BITMAP,
+        Some(GdiObj::Region(_)) => OBJ_REGION,
         None => 0,
     }))
 }
