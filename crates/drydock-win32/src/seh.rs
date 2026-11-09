@@ -177,7 +177,21 @@ pub fn raise_fault(s: &mut Session, f: Fault) {
     );
     let api = s.thunks.find("DRYDOCK.DLL", "ExceptionDispatcher").unwrap();
     let r = dispatch_exception(s, code, 0, &params, addr, &regs);
-    s.finish_api(api, r);
+    finish_dispatch(s, api, code, r);
+}
+
+/// Continue with the first handler, unless the exception could not even be put on
+/// the stack: then, as on Windows, the process cannot continue (raising another
+/// exception for that would fail the same way).
+fn finish_dispatch(s: &mut Session, api: u32, code: u32, r: ApiResult) {
+    match r {
+        Err(ApiError::Mem(e)) => s.halt(
+            "fatal",
+            format!("exception {code:#010x} cannot be delivered: the thread's stack is unusable ({e})"),
+            None,
+        ),
+        r => s.finish_api(api, r),
+    }
 }
 
 /// Raise an access violation for an invalid pointer passed to API `api`.
@@ -188,7 +202,7 @@ pub fn raise_access_violation_in_api(s: &mut Session, api: u32, e: &MemError) {
     let disp = s.thunks.find("DRYDOCK.DLL", "ExceptionDispatcher").unwrap();
     let rw = matches!(e, MemError::Protection { what: "writable", .. }) as u32;
     let r = dispatch_exception(s, STATUS_ACCESS_VIOLATION, 0, &[rw, addr], api, &regs);
-    s.finish_api(disp, r);
+    finish_dispatch(s, disp, STATUS_ACCESS_VIOLATION, r);
 }
 
 /// Build EXCEPTION_RECORD + CONTEXT below `ctx_regs.esp` and call the first handler.
