@@ -430,6 +430,32 @@ pub fn load_dll_by_name(s: &mut Session, name: &str, inits: &mut Vec<u32>) -> Re
     load_pe(s, &path, &data, false, inits)
 }
 
+/// Load a DLL as [`load_dll_by_name`] does, but undo a failed load: guest images
+/// mapped during the attempt are unmapped again, as the Windows loader does, so a
+/// later load of the same name starts afresh instead of finding a half-bound image.
+/// Builtin system DLLs loaded on the way stay loaded.
+pub fn load_dll_atomic(s: &mut Session, name: &str, inits: &mut Vec<u32>) -> Result<u32, String> {
+    let before = s.modules.order.len();
+    let r = load_dll_by_name(s, name, inits);
+    if r.is_err() {
+        let added: Vec<u32> = s.modules.order.drain(before..).collect();
+        for base in added {
+            let Some(m) = s.modules.list.get(&base) else { continue };
+            if m.builtin {
+                s.modules.order.push(base);
+                continue;
+            }
+            let m = s.modules.list.remove(&base).unwrap();
+            if let Some(idx) = m.tls_index {
+                s.process.tls_used &= !(1u64 << idx);
+            }
+            let _ = s.mem.release(base);
+            inits.retain(|&b| b != base);
+        }
+    }
+    r
+}
+
 /// Map and bind a guest PE image. `inits` receives the bases of DLLs whose
 /// initialisation (TLS callbacks + DllMain) must run, in dependency order.
 pub fn load_pe(

@@ -1238,7 +1238,7 @@ fn get_module_file_name_a(s: &mut Session) -> ApiResult {
 fn load_library_common(s: &mut Session, name: &str) -> ApiResult {
     let mut inits = Vec::new();
     let already = s.modules.by_name(name).map(|m| m.base);
-    match loader::load_dll_by_name(s, name, &mut inits) {
+    match loader::load_dll_atomic(s, name, &mut inits) {
         Ok(base) => {
             if already.is_some()
                 && let Some(m) = s.modules.list.get_mut(&base)
