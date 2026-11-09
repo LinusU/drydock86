@@ -752,7 +752,14 @@ fn draw_dib(
 /// Draw the icon behind handle `hicon` (a LoadIcon token) with its top-left corner at
 /// (`x`, `y`), scaled to `size` when given. Icons the program did not load from its own
 /// resources are not drawn.
-pub fn draw_icon(s: &mut Session, hdc: u32, x: i32, y: i32, hicon: u32, size: Option<(i32, i32)>) -> Result<bool, ApiError> {
+pub fn draw_icon(
+    s: &mut Session,
+    hdc: u32,
+    x: i32,
+    y: i32,
+    hicon: u32,
+    size: Option<(i32, i32)>,
+) -> Result<bool, ApiError> {
     use drydock_core::pe::{RT_GROUP_ICON, RT_ICON, ResId};
     const SRCINVERT: u32 = 0x0066_0046;
     const SRCAND: u32 = 0x0088_00c6;
@@ -779,7 +786,8 @@ pub fn draw_icon(s: &mut Session, hdc: u32, x: i32, y: i32, hicon: u32, size: Op
     let Some((_, img_id, _)) = best else {
         return Ok(false);
     };
-    let Some((ip, isize)) = crate::dll::kernel32::find_resource(s, hinst, ResId::Id(RT_ICON), ResId::Id(img_id as u32)) else {
+    let Some((ip, isize)) = crate::dll::kernel32::find_resource(s, hinst, ResId::Id(RT_ICON), ResId::Id(img_id as u32))
+    else {
         return Ok(false);
     };
     let img = s.mem.read_vec(ip, isize)?;
@@ -788,7 +796,11 @@ pub fn draw_icon(s: &mut Session, hdc: u32, x: i32, y: i32, hicon: u32, size: Op
     let h = h2 / 2;
     let bpp = u16::from_le_bytes([img[14], img[15]]) as u32;
     let used = u32::from_le_bytes(img[32..36].try_into().unwrap());
-    let colors = if bpp <= 8 { if used != 0 { used } else { 1 << bpp } } else { 0 };
+    let colors = if bpp <= 8 {
+        if used != 0 { used } else { 1 << bpp }
+    } else {
+        0
+    };
     let xor_off = 40 + colors * 4;
     let xor_len = (w * bpp).div_ceil(32) * 4 * h;
     let and_off = xor_off + xor_len;
@@ -805,7 +817,10 @@ pub fn draw_icon(s: &mut Session, hdc: u32, x: i32, y: i32, hicon: u32, size: Op
     }
     let heap = s.process.sys_heap;
     let (cl, ml) = (colour.len() as u32, mask.len() as u32);
-    let (Some(cp), Some(mp)) = (s.heaps.alloc(&mut s.mem, heap, cl, false), s.heaps.alloc(&mut s.mem, heap, ml, false)) else {
+    let (Some(cp), Some(mp)) = (
+        s.heaps.alloc(&mut s.mem, heap, cl, false),
+        s.heaps.alloc(&mut s.mem, heap, ml, false),
+    ) else {
         return Ok(false);
     };
     s.mem.write(cp, &colour)?;

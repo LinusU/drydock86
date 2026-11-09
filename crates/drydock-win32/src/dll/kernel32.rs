@@ -681,13 +681,11 @@ fn close_handle(s: &mut Session) -> ApiResult {
         return Ok(ApiRet::Ret(1));
     }
     match s.objects.close(h) {
-        Ok(Some(KObj::File(f))) => {
-            if f.delete_on_close {
-                let _ = s.vfs.delete(&f.path);
-            }
+        Ok(Some(obj)) => {
+            destroy_object(s, obj);
             Ok(ApiRet::Ret(1))
         }
-        Ok(_) => Ok(ApiRet::Ret(1)),
+        Ok(None) => Ok(ApiRet::Ret(1)),
         Err(crate::objects::InvalidHandle) => {
             if s.registry.close(h) {
                 return Ok(ApiRet::Ret(1));
@@ -695,6 +693,24 @@ fn close_handle(s: &mut Session) -> ApiResult {
             s.set_last_error(ERROR_INVALID_HANDLE);
             Ok(ApiRet::Ret(0))
         }
+    }
+}
+
+/// Run the side effects of destroying an object whose last reference went away.
+fn destroy_object(s: &mut Session, obj: KObj) {
+    match obj {
+        KObj::File(f) => {
+            if f.delete_on_close {
+                let _ = s.vfs.delete(&f.path);
+            }
+        }
+        // A section holds a reference to the file it maps.
+        KObj::FileMapping { file: Some(id), .. } => {
+            if let Some(obj) = s.objects.release(id) {
+                destroy_object(s, obj);
+            }
+        }
+        _ => {}
     }
 }
 

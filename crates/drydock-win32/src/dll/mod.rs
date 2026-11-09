@@ -7,6 +7,7 @@ pub mod gdi32;
 pub mod gdi32_bitmap;
 pub mod kernel32;
 pub mod kernel32_file;
+pub mod kernel32_mapping;
 pub mod kernel32_misc;
 pub mod kernel32_nls;
 pub mod menu;
@@ -41,7 +42,8 @@ pub static BUILTINS: &[BuiltinDll] = &[
     dll!(
         "KERNEL32.DLL",
         kernel32::KERNEL32_EXPORTS,
-        kernel32_misc::KERNEL32_MISC_EXPORTS
+        kernel32_misc::KERNEL32_MISC_EXPORTS,
+        kernel32_mapping::KERNEL32_MAPPING_EXPORTS
     ),
     dll!("NTDLL.DLL", misc::NTDLL_EXPORTS),
     dll!(

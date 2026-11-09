@@ -471,7 +471,8 @@ fn get_menu_item_info_a(s: &mut Session) -> ApiResult {
         s.mem.write_u32(mii + 16, it.id)?;
     }
     if mask & MIIM_SUBMENU != 0 {
-        s.mem.write_u32(mii + 20, if it.flags & MF_POPUP != 0 { it.sub } else { 0 })?;
+        s.mem
+            .write_u32(mii + 20, if it.flags & MF_POPUP != 0 { it.sub } else { 0 })?;
     }
     if mask & (MIIM_TYPE | MIIM_STRING) != 0 {
         let buf = s.mem.read_u32(mii + 36)?;

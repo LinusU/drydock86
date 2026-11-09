@@ -224,7 +224,9 @@ fn wave_out_write(s: &mut Session) -> ApiResult {
     let now = s.clock.now_ns();
     let dev = s.winmm.wave.devs.get_mut(&hwo).unwrap();
     let start = dev.queue.back().map_or(now, |b| b.end_ns.max(now));
-    let dur = (len as u64 * 1_000_000_000).checked_div(dev.bytes_per_sec()).unwrap_or(0);
+    let dur = (len as u64 * 1_000_000_000)
+        .checked_div(dev.bytes_per_sec())
+        .unwrap_or(0);
     dev.queue.push_back(WaveBuf {
         hdr,
         pcm,
