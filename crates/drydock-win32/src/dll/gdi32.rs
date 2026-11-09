@@ -93,6 +93,9 @@ pub struct GdiState {
     /// Entries (0x00RRGGBB) of logical palettes.
     #[serde(default)]
     pub palettes: BTreeMap<u32, Vec<u32>>,
+    /// Font files added with AddFontResource, in the order they were added.
+    #[serde(default)]
+    pub private_fonts: Vec<super::gdi32_fontres::PrivateFont>,
 }
 
 impl Default for GdiState {
@@ -180,6 +183,7 @@ impl Default for GdiState {
             next: 0x0101_0000,
             dibs: BTreeMap::new(),
             palettes: BTreeMap::new(),
+            private_fonts: Vec::new(),
         }
     }
 }

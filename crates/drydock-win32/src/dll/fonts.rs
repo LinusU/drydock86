@@ -3,7 +3,8 @@
 //! GDI uses an installed font when a LOGFONT names its family or full name, with the
 //! font's own glyphs and Windows metrics (usWinAscent/usWinDescent); other faces are
 //! drawn with the bundled Liberation fonts. The folder is read once per session, on
-//! the first text operation. Parsed fonts are shared host-side by content.
+//! the first text operation; fonts added with AddFontResource join it. Parsed fonts
+//! are shared host-side by content.
 
 use crate::session::Session;
 use sha2::Digest;
@@ -111,6 +112,24 @@ impl Session {
         self.host.guest_fonts.as_deref().unwrap()
     }
 
+    /// The fonts added with AddFontResource that are still present.
+    fn added_fonts(&mut self) -> Vec<GuestFont> {
+        let files: Vec<String> = self.gdi.private_fonts.iter().map(|f| f.file.clone()).collect();
+        let mut out = Vec::new();
+        for file in files {
+            if !self.host.private_fonts.contains_key(&file) {
+                let f = crate::dll::msvfw32::read_guest_file(self, &file)
+                    .ok()
+                    .and_then(|d| describe(&d));
+                self.host.private_fonts.insert(file.clone(), f);
+            }
+            if let Some(Some(f)) = self.host.private_fonts.get(&file) {
+                out.push(f.clone());
+            }
+        }
+        out
+    }
+
     /// The installed font for a LOGFONT face name, weight and slant, as the GDI font
     /// mapper picks it: an exact full-name match, else the closest style of the family.
     pub fn find_guest_font(&mut self, face: &str, weight: i32, italic: bool) -> Option<GuestFont> {
@@ -118,7 +137,8 @@ impl Session {
         if face.is_empty() {
             return None;
         }
-        let fonts = self.guest_fonts();
+        let mut fonts = self.guest_fonts().to_vec();
+        fonts.extend(self.added_fonts());
         if let Some(f) = fonts.iter().find(|f| f.fulls.contains(&face)) {
             return Some(f.clone());
         }

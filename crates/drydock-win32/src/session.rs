@@ -188,6 +188,8 @@ pub struct Host {
     pub ff: Option<Box<dyn drydock_joystick::ff::ForceSink>>,
     /// Fonts found in the guest's Fonts folder (read on first use).
     pub guest_fonts: Option<Vec<crate::dll::fonts::GuestFont>>,
+    /// Parsed fonts of AddFontResource files, by guest path.
+    pub private_fonts: std::collections::HashMap<String, Option<crate::dll::fonts::GuestFont>>,
 }
 
 pub struct Session {

@@ -120,7 +120,7 @@ fn get_short_path_name_a(s: &mut Session) -> ApiResult {
 
 // ---------------------------------------------------------------- profile files
 
-fn read_guest_file(s: &mut Session, p: &GuestPath) -> Option<Vec<u8>> {
+pub(crate) fn read_guest_file(s: &mut Session, p: &GuestPath) -> Option<Vec<u8>> {
     let now = s.filetime_now();
     let (mut f, _) = s.vfs.open(p, true, false, Disposition::OpenExisting, now).ok()?;
     let mut out = vec![0u8; s.vfs.file_size(&f) as usize];
