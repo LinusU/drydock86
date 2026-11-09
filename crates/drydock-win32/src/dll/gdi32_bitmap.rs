@@ -475,7 +475,12 @@ fn get_object_a(s: &mut Session) -> ApiResult {
                 && n >= 84
             {
                 // DIBSECTION: BITMAP, BITMAPINFOHEADER, dsBitfields, dshSection, dsOffset.
-                b.extend_from_slice(&hdr[..40]);
+                // The header reports a positive height and the image size even when
+                // the DIB was created top-down or without biSizeImage.
+                let mut bih = hdr[..40].to_vec();
+                bih[8..12].copy_from_slice(&sf.h.to_le_bytes());
+                bih[20..24].copy_from_slice(&(sf.pitch * sf.h).to_le_bytes());
+                b.extend_from_slice(&bih);
                 let masks = if hdr.len() >= 52 {
                     hdr[40..52].to_vec()
                 } else {
