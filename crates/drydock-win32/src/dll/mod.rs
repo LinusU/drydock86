@@ -93,4 +93,5 @@ pub static BUILTINS: &[BuiltinDll] = &[
         on_load: Some(dialog::register_common_controls),
     },
     dll!("OLEAUT32.DLL", crate::com::OLEAUT32_EXPORTS),
+    dll!("OLEPRO32.DLL", crate::com::OLEPRO32_EXPORTS),
 ];

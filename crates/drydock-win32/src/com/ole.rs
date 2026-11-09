@@ -265,8 +265,71 @@ fn sys_free_string(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(0))
 }
 
+const E_INVALIDARG: u32 = 0x8007_0057;
+
+/// Translate an OLE_COLOR to a COLORREF: RGB values and palette references pass
+/// through (an RGB value becomes a PALETTERGB when a palette is given), palette
+/// indices are checked against the palette, and system colours are looked up.
+pub fn translate_ole_color(s: &Session, clr: u32, hpal: u32) -> Result<u32, u32> {
+    match clr >> 24 {
+        0x00 if hpal != 0 => Ok(clr | 0x0200_0000),
+        0x00 | 0x02 => Ok(clr),
+        0x01 => {
+            if hpal != 0 {
+                let n = s.gdi.palettes.get(&hpal).ok_or(E_INVALIDARG)?.len() as u32;
+                if clr & 0xffff >= n {
+                    return Err(E_INVALIDARG);
+                }
+            }
+            Ok(clr)
+        }
+        0x80 => {
+            let i = clr & 0x00ff_ffff;
+            // COLOR_MENUBAR (30) is the highest system colour index.
+            if i > 30 {
+                return Err(E_INVALIDARG);
+            }
+            Ok(crate::dll::user32::sys_color(i))
+        }
+        _ => Err(E_INVALIDARG),
+    }
+}
+
+fn ole_translate_color(s: &mut Session) -> ApiResult {
+    let [clr, hpal, out] = s.args::<3>()?;
+    match translate_ole_color(s, clr, hpal) {
+        Ok(c) => {
+            if out != 0 {
+                s.mem.write_u32(out, c)?;
+            }
+            Ok(ApiRet::Ret(0))
+        }
+        Err(e) => Ok(ApiRet::Ret(e)),
+    }
+}
+
+/// olepro32 forwards its OLE Automation picture and font helpers to oleaut32.
+pub static OLEPRO32_EXPORTS: &[ExportDef] = &[export!("OleTranslateColor" @ 254, 3, ole_translate_color)];
+
 pub static OLEAUT32_EXPORTS: &[ExportDef] = &[
     export!("SysAllocString" @ 2, 1, sys_alloc_string),
     export!("SysAllocStringLen" @ 4, 2, sys_alloc_string_len),
     export!("SysFreeString" @ 6, 1, sys_free_string),
+    export!("OleTranslateColor" @ 421, 3, ole_translate_color),
 ];
+
+#[cfg(test)]
+mod translate_color_tests {
+    use super::*;
+
+    #[test]
+    fn ole_colors() {
+        let s = crate::testutil::session_with(&drydock_fixtures::exit_with(0));
+        assert_eq!(translate_ole_color(&s, 0x0012_3456, 0), Ok(0x0012_3456));
+        assert_eq!(translate_ole_color(&s, 0x0212_3456, 0), Ok(0x0212_3456));
+        assert_eq!(translate_ole_color(&s, 0x0100_0007, 0), Ok(0x0100_0007));
+        assert_eq!(translate_ole_color(&s, 0x8000_0005, 0), Ok(0xffffff)); // COLOR_WINDOW
+        assert_eq!(translate_ole_color(&s, 0x8000_001f, 0), Err(E_INVALIDARG));
+        assert_eq!(translate_ole_color(&s, 0x0400_0000, 0), Err(E_INVALIDARG));
+    }
+}
