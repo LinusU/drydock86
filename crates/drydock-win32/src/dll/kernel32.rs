@@ -972,6 +972,59 @@ fn virtual_protect(s: &mut Session) -> ApiResult {
     }
 }
 
+/// Pages `[addr, addr + size)` touches, or None when one is not committed and
+/// accessible (pages must be resident to be locked).
+fn lockable_pages(s: &Session, addr: u32, size: u32) -> Option<Vec<u32>> {
+    if size == 0 {
+        return Some(Vec::new());
+    }
+    let first = addr & !(PAGE_SIZE - 1);
+    let end = (addr as u64 + size as u64).div_ceil(PAGE_SIZE as u64) * PAGE_SIZE as u64;
+    let mut pages = Vec::new();
+    let mut p = first as u64;
+    while p < end {
+        let (_, pg, _) = s.mem.query(p as u32)?;
+        if pg.state != PageState::Committed || pg.protect & 0xff == PAGE_NOACCESS || pg.protect & PAGE_GUARD != 0 {
+            return None;
+        }
+        pages.push(p as u32);
+        p += PAGE_SIZE as u64;
+    }
+    Some(pages)
+}
+
+/// Pages stay resident anyway; locking checks the range and records the pages so
+/// VirtualUnlock can report pages that were never locked.
+fn virtual_lock(s: &mut Session) -> ApiResult {
+    let [addr, size] = s.args::<2>()?;
+    match lockable_pages(s, addr, size) {
+        Some(pages) => {
+            s.process.locked_pages.extend(pages);
+            Ok(ApiRet::Ret(1))
+        }
+        None => {
+            s.set_last_error(998); // ERROR_NOACCESS
+            Ok(ApiRet::Ret(0))
+        }
+    }
+}
+
+fn virtual_unlock(s: &mut Session) -> ApiResult {
+    let [addr, size] = s.args::<2>()?;
+    let Some(pages) = lockable_pages(s, addr, size) else {
+        s.set_last_error(998); // ERROR_NOACCESS
+        return Ok(ApiRet::Ret(0));
+    };
+    if !pages.iter().all(|p| s.process.locked_pages.contains(p)) {
+        s.set_last_error(158); // ERROR_NOT_LOCKED
+        return Ok(ApiRet::Ret(0));
+    }
+    for p in pages {
+        s.process.locked_pages.remove(&p);
+    }
+    Ok(ApiRet::Ret(1))
+}
+
 fn virtual_query(s: &mut Session) -> ApiResult {
     let [addr, p, len] = s.args::<3>()?;
     if len < 28 {
@@ -1830,7 +1883,9 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("VirtualAlloc", 4, virtual_alloc),
     export!("VirtualFree", 3, virtual_free),
     export!("VirtualProtect", 4, virtual_protect),
+    export!("VirtualLock", 2, virtual_lock),
     export!("VirtualQuery", 3, virtual_query),
+    export!("VirtualUnlock", 2, virtual_unlock),
     export!("WaitForMultipleObjects", 4, wait_for_multiple_objects),
     export!("WaitForSingleObject", 2, wait_for_single_object),
     export!("WideCharToMultiByte", 8, wide_char_to_multi_byte),

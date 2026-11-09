@@ -169,6 +169,9 @@ pub struct ProcessState {
     pub wsa_error: u32,
     #[serde(default)]
     pub crypt: crate::dll::advapi32_crypt::CryptState,
+    /// Pages locked with VirtualLock.
+    #[serde(default)]
+    pub locked_pages: std::collections::BTreeSet<u32>,
     pub env: Vec<(String, String)>,
 }
 
