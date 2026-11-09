@@ -83,6 +83,7 @@ pub static BUILTINS: &[BuiltinDll] = &[
     dll!("AVIFIL32.DLL", &[]),
     dll!("MSACM32.DLL", msacm32::MSACM32_EXPORTS),
     dll!("AMSTREAM.DLL", &[]),
+    dll!("OPENGL32.DLL", &[]),
     dll!("WSOCK32.DLL", winsock::WSOCK32_EXPORTS),
     dll!("URL.DLL", winsock::URL_EXPORTS),
     BuiltinDll {
