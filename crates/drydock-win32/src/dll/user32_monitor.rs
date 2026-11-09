@@ -136,7 +136,85 @@ fn enum_display_monitors(s: &mut Session) -> ApiResult {
     crate::com::enum_callbacks(cb, items, 0, 1)
 }
 
+const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x1;
+const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x4;
+const DISPLAY_DEVICE_ACTIVE: u32 = 0x1;
+const DISPLAY_DEVICE_ATTACHED: u32 = 0x2;
+
+/// DISPLAY_DEVICE fields: device name, description, state flags, device id and
+/// registry key; the adapter when `device` is None, else its monitor.
+fn display_device(device: Option<&str>, n: u32) -> Option<(String, String, u32, String, String)> {
+    match device {
+        None if n == 0 => Some((
+            DEVICE_NAME.into(),
+            "Drydock Virtual Display Adapter".into(),
+            DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE,
+            String::new(),
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\drydock\\Device0".into(),
+        )),
+        Some(d) if d.eq_ignore_ascii_case(DEVICE_NAME) && n == 0 => Some((
+            format!("{DEVICE_NAME}\\Monitor0"),
+            "Default Monitor".into(),
+            DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED,
+            "Monitor\\Default_Monitor".into(),
+            String::new(),
+        )),
+        _ => None,
+    }
+}
+
+fn enum_display_devices(s: &mut Session, wide: bool) -> ApiResult {
+    let [pdev, n, out, _flags] = s.args::<4>()?;
+    let device = if pdev == 0 {
+        None
+    } else if wide {
+        Some(s.read_wstr(pdev)?)
+    } else {
+        Some(s.read_str(pdev)?)
+    };
+    let Some((name, desc, state, id, key)) = display_device(device.as_deref(), n) else {
+        return Ok(ApiRet::Ret(0));
+    };
+    let cb = s.mem.read_u32(out)?;
+    let unit = if wide { 2 } else { 1 };
+    let full = 4 + (32 + 128) * unit + 4 + (128 + 128) * unit;
+    if cb < 4 + (32 + 128) * unit + 4 {
+        s.set_last_error(87);
+        return Ok(ApiRet::Ret(0));
+    }
+    let field = |t: &str, chars: usize| -> Vec<u8> {
+        let mut v: Vec<u8> = if wide {
+            t.encode_utf16().flat_map(|c| c.to_le_bytes()).collect()
+        } else {
+            crate::strings::encode_ansi(t)
+        };
+        v.resize(chars * unit as usize, 0);
+        v
+    };
+    let mut b = Vec::with_capacity(full as usize);
+    b.extend(cb.to_le_bytes());
+    b.extend(field(&name, 32));
+    b.extend(field(&desc, 128));
+    b.extend(state.to_le_bytes());
+    b.extend(field(&id, 128));
+    b.extend(field(&key, 128));
+    // Older callers pass the smaller structure without DeviceID and DeviceKey.
+    b.truncate(cb.min(full) as usize);
+    s.mem.write(out, &b)?;
+    Ok(ApiRet::Ret(1))
+}
+
+fn enum_display_devices_a(s: &mut Session) -> ApiResult {
+    enum_display_devices(s, false)
+}
+
+fn enum_display_devices_w(s: &mut Session) -> ApiResult {
+    enum_display_devices(s, true)
+}
+
 pub static USER32_MONITOR_EXPORTS: &[ExportDef] = &[
+    export!("EnumDisplayDevicesA", 4, enum_display_devices_a),
+    export!("EnumDisplayDevicesW", 4, enum_display_devices_w),
     export!("EnumDisplayMonitors", 4, enum_display_monitors),
     export!("GetMonitorInfoA", 2, get_monitor_info_a),
     export!("GetMonitorInfoW", 2, get_monitor_info_w),
@@ -144,3 +222,19 @@ pub static USER32_MONITOR_EXPORTS: &[ExportDef] = &[
     export!("MonitorFromRect", 2, monitor_from_rect),
     export!("MonitorFromWindow", 2, monitor_from_window),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices() {
+        let a = display_device(None, 0).unwrap();
+        assert_eq!(a.0, "\\\\.\\DISPLAY1");
+        assert_eq!(a.2, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
+        assert!(display_device(None, 1).is_none());
+        let m = display_device(Some("\\\\.\\display1"), 0).unwrap();
+        assert_eq!(m.0, "\\\\.\\DISPLAY1\\Monitor0");
+        assert!(display_device(Some("\\\\.\\DISPLAY2"), 0).is_none());
+    }
+}
