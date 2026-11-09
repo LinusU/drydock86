@@ -14,6 +14,11 @@ use std::sync::{Mutex, OnceLock};
 /// One installed font face.
 #[derive(Clone)]
 pub struct GuestFont {
+    /// The family name as the font spells it (US English when it has one).
+    pub family: String,
+    /// Style (subfamily) and full name as the font spells them.
+    pub style: String,
+    pub full: String,
     /// Family and full names in every language the font names them in, upper case
     /// (US English first).
     pub families: Vec<String>,
@@ -60,6 +65,16 @@ fn describe(data: &[u8]) -> Option<GuestFont> {
     if families.is_empty() {
         return None;
     }
+    let first = |id: u16| {
+        face.names()
+            .into_iter()
+            .filter(|n| n.name_id == id && n.is_unicode())
+            .min_by_key(|n| n.language_id != 0x409)
+            .and_then(|n| n.to_string())
+    };
+    let family = first(ttf_parser::name_id::FAMILY)?;
+    let style = first(ttf_parser::name_id::SUBFAMILY).unwrap_or_else(|| "Regular".into());
+    let full = first(ttf_parser::name_id::FULL_NAME).unwrap_or_else(|| family.clone());
     let mut fulls = names(ttf_parser::name_id::FULL_NAME);
     if fulls.is_empty() {
         fulls = families.clone();
@@ -70,6 +85,9 @@ fn describe(data: &[u8]) -> Option<GuestFont> {
         None => (face.ascender() as f32, -(face.descender() as f32)),
     };
     Some(GuestFont {
+        family,
+        style,
+        full,
         families,
         fulls,
         weight: face.weight().to_number(),
@@ -113,7 +131,7 @@ impl Session {
     }
 
     /// The fonts added with AddFontResource that are still present.
-    fn added_fonts(&mut self) -> Vec<GuestFont> {
+    pub fn added_fonts(&mut self) -> Vec<GuestFont> {
         let files: Vec<String> = self.gdi.private_fonts.iter().map(|f| f.file.clone()).collect();
         let mut out = Vec::new();
         for file in files {

@@ -725,7 +725,7 @@ struct FontInst {
 /// Vertical metrics (usWinAscent, usWinDescent per 2048 units/em) of the TrueType fonts
 /// installed with Windows 2000. Text in these faces is drawn with the bundled
 /// Liberation fonts but laid out with the line height Windows gives the real face.
-const WINDOWS_FACES: &[(&str, u32, u32)] = &[
+pub(crate) const WINDOWS_FACES: &[(&str, u32, u32)] = &[
     ("ARIAL BLACK", 2254, 634),
     ("ARIAL", 1854, 434),
     ("COMIC SANS MS", 2257, 597),
@@ -934,14 +934,21 @@ fn get_text_extent_point32_a(s: &mut Session) -> ApiResult {
 fn get_text_metrics_a(s: &mut Session) -> ApiResult {
     let [hdc, p] = s.args::<2>()?;
     let lf = dc_font(s, hdc);
-    let fi = font_inst(s, &lf);
+    let b = text_metrics(s, &lf);
+    s.mem.write(p, &b)?;
+    Ok(ApiRet::Ret(1))
+}
+
+/// TEXTMETRICA of the font a LOGFONT selects.
+pub(crate) fn text_metrics(s: &mut Session, lf: &LogFont) -> [u8; 56] {
+    let fi = font_inst(s, lf);
     let avg = char_advance(&fi, 'x');
     let max = ('A'..='Z')
         .map(|c| char_advance(&fi, c))
         .max()
         .unwrap_or(avg)
         .max(char_advance(&fi, 'W'));
-    let mut b = vec![0u8; 56];
+    let mut b = [0u8; 56];
     let vals: [i32; 11] = [
         fi.ascent + fi.descent,
         fi.ascent,
@@ -967,8 +974,7 @@ fn get_text_metrics_a(s: &mut Session) -> ApiResult {
     b[50] = lf.strikeout as u8;
     b[51] = 0x26; // TMPF_VECTOR | TMPF_TRUETYPE | variable pitch, FF_SWISS
     b[52] = lf.charset;
-    s.mem.write(p, &b)?;
-    Ok(ApiRet::Ret(1))
+    b
 }
 
 /// Lines of `text` as DrawText lays them out, each with the number of characters of

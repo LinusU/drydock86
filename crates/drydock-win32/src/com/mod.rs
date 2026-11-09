@@ -473,6 +473,9 @@ pub enum ComCont {
         /// Return value when the callback stops the enumeration (default `ret`).
         #[serde(default)]
         stopped_ret: Option<u32>,
+        /// Return the callback's last result instead of `ret` when it ran at least once.
+        #[serde(default)]
+        ret_last: bool,
     },
     Ddraw(ddraw::DdCont),
     Dsound(dsound::DsCont),
@@ -480,12 +483,18 @@ pub enum ComCont {
 }
 
 pub fn enum_callbacks(cb: u32, items: Vec<Vec<CallArg>>, stop: u32, ret: u32) -> ApiResult {
-    next_enum(cb, items, 0, stop, ret, None)
+    next_enum(cb, items, 0, stop, ret, None, false)
+}
+
+/// Call `cb` per item until it returns `stop`; the result is the callback's last
+/// result, or `empty` when there are no items (EnumFontFamilies and friends).
+pub fn enum_callbacks_last(cb: u32, items: Vec<Vec<CallArg>>, stop: u32, empty: u32) -> ApiResult {
+    next_enum(cb, items, 0, stop, empty, None, true)
 }
 
 /// Like [`enum_callbacks`], returning `stopped_ret` when the callback stops early.
 pub fn enum_callbacks_stoppable(cb: u32, items: Vec<Vec<CallArg>>, stop: u32, ret: u32, stopped_ret: u32) -> ApiResult {
-    next_enum(cb, items, 0, stop, ret, Some(stopped_ret))
+    next_enum(cb, items, 0, stop, ret, Some(stopped_ret), false)
 }
 
 fn next_enum(
@@ -495,6 +504,7 @@ fn next_enum(
     stop: u32,
     ret: u32,
     stopped_ret: Option<u32>,
+    ret_last: bool,
 ) -> ApiResult {
     if idx >= items.len() {
         return Ok(ApiRet::Ret(ret));
@@ -510,6 +520,7 @@ fn next_enum(
             stop,
             ret,
             stopped_ret,
+            ret_last,
         }),
     ))
 }
@@ -523,11 +534,15 @@ pub fn resume(s: &mut Session, c: ComCont, v: Resume) -> ApiResult {
             stop,
             ret,
             stopped_ret,
+            ret_last,
         } => {
+            if ret_last && (v.eax() == stop || idx >= items.len()) {
+                return Ok(ApiRet::Ret(v.eax()));
+            }
             if v.eax() == stop {
                 return Ok(ApiRet::Ret(stopped_ret.unwrap_or(ret)));
             }
-            next_enum(cb, items, idx, stop, ret, stopped_ret)
+            next_enum(cb, items, idx, stop, ret, stopped_ret, ret_last)
         }
         ComCont::Ddraw(c) => ddraw::resume(s, c, v),
         ComCont::Dsound(c) => dsound::resume(s, c, v),

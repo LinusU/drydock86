@@ -6,6 +6,7 @@ pub mod dialog;
 pub mod fonts;
 pub mod gdi32;
 pub mod gdi32_bitmap;
+pub mod gdi32_fontenum;
 pub mod gdi32_fontres;
 pub mod gdi32_region;
 pub mod kernel32;
@@ -63,7 +64,8 @@ pub static BUILTINS: &[BuiltinDll] = &[
         gdi32::GDI32_EXPORTS,
         gdi32_bitmap::GDI32_BITMAP_EXPORTS,
         gdi32_region::GDI32_REGION_EXPORTS,
-        gdi32_fontres::GDI32_FONTRES_EXPORTS
+        gdi32_fontres::GDI32_FONTRES_EXPORTS,
+        gdi32_fontenum::GDI32_FONTENUM_EXPORTS
     ),
     dll!(
         "ADVAPI32.DLL",
