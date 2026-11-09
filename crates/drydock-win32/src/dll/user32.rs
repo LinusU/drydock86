@@ -843,13 +843,20 @@ fn run_act(s: &mut Session, a: Act, steps: &mut VecDeque<Step>, ret: &mut u32) -
                     expose(s, old, hwnd);
                     invalidate_tree(s, hwnd);
                 }
-                steps.push_front(Step::Send {
-                    hwnd,
-                    msg: WM_WINDOWPOSCHANGED,
-                    wp: 0,
-                    lp: LParam::Buf(windowpos(hwnd, &rect, flags).to_vec()),
-                    check: Check::None,
-                });
+                // Nothing changed (same rectangle, no Z-order, frame or visibility
+                // change): Windows sends no WM_WINDOWPOSCHANGED.
+                const SWP_NOZORDER: u32 = 0x4;
+                const SWP_FRAMECHANGED_SHOW_HIDE: u32 = 0x20 | 0x40 | 0x80;
+                let unchanged = old == rect && flags & SWP_NOZORDER != 0 && flags & SWP_FRAMECHANGED_SHOW_HIDE == 0;
+                if !unchanged {
+                    steps.push_front(Step::Send {
+                        hwnd,
+                        msg: WM_WINDOWPOSCHANGED,
+                        wp: 0,
+                        lp: LParam::Buf(windowpos(hwnd, &rect, flags).to_vec()),
+                        check: Check::None,
+                    });
+                }
             }
         }
     }
@@ -1592,6 +1599,15 @@ pub(crate) fn window_pos_steps(
         // !SWP_NOSIZE
         r.right = r.left + cx;
         r.bottom = r.top + cy;
+    }
+    // As Windows does, a position or size that does not change counts as not moving
+    // or sizing the window.
+    let mut flags = flags;
+    if (r.left, r.top) == (w.rect.left, w.rect.top) {
+        flags |= 0x2;
+    }
+    if (r.w(), r.h()) == (w.rect.w(), w.rect.h()) {
+        flags |= 0x1;
     }
     let mut steps = VecDeque::new();
     steps.push_back(Step::Send {
