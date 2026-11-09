@@ -580,15 +580,20 @@ fn delete_object(s: &mut Session) -> ApiResult {
     if (STOCK_BASE..STOCK_BASE + 32).contains(&h) || (SYS_BRUSH_BASE..SYS_BRUSH_BASE + 32).contains(&h) {
         return Ok(ApiRet::Ret(1));
     }
+    Ok(ApiRet::Ret(delete_gdi_object(s, h) as u32))
+}
+
+/// Destroy a GDI object and the resources behind it.
+pub(crate) fn delete_gdi_object(s: &mut Session, h: u32) -> bool {
     s.gdi.dibs.remove(&h);
     s.gdi.palettes.remove(&h);
     match s.gdi.objs.remove(&h) {
         Some(GdiObj::Bitmap { surface }) => {
             s.free_surface(surface);
-            Ok(ApiRet::Ret(1))
+            true
         }
-        Some(_) => Ok(ApiRet::Ret(1)),
-        None => Ok(ApiRet::Ret(0)),
+        Some(_) => true,
+        None => false,
     }
 }
 

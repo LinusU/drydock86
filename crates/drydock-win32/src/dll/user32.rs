@@ -303,6 +303,8 @@ pub struct UserState {
     /// System menus by window.
     #[serde(default)]
     pub system_menus: BTreeMap<u32, u32>,
+    #[serde(default)]
+    pub clipboard: crate::dll::user32_clip::Clipboard,
 }
 
 impl Default for UserState {
@@ -344,6 +346,7 @@ impl Default for UserState {
             icons: BTreeMap::new(),
             menus: BTreeMap::new(),
             system_menus: BTreeMap::new(),
+            clipboard: Default::default(),
         }
     }
 }

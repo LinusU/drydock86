@@ -17,6 +17,7 @@ pub mod misc;
 pub mod msacm32;
 pub mod msvfw32;
 pub mod user32;
+pub mod user32_clip;
 pub mod user32_misc;
 pub mod version;
 pub mod waveout;
@@ -53,7 +54,8 @@ pub static BUILTINS: &[BuiltinDll] = &[
         user32::USER32_EXPORTS,
         dialog::DIALOG_EXPORTS,
         user32_misc::USER32_MISC_EXPORTS,
-        menu::MENU_EXPORTS
+        menu::MENU_EXPORTS,
+        user32_clip::USER32_CLIP_EXPORTS
     ),
     dll!(
         "GDI32.DLL",

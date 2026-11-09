@@ -19,7 +19,7 @@ pub struct Atom {
 
 /// Find or add a string atom; integer atoms (`#123` or values below 0xC000) map to
 /// themselves.
-fn add_atom(s: &mut Session, name: &str) -> u32 {
+pub(crate) fn add_atom(s: &mut Session, name: &str) -> u32 {
     if let Some(n) = name.strip_prefix('#')
         && let Ok(v) = n.parse::<u32>()
         && (1..0xc000).contains(&v)
