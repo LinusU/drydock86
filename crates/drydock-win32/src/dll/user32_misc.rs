@@ -279,6 +279,10 @@ fn translate_accelerator_a(s: &mut Session) -> ApiResult {
 
 fn get_class_name_a(s: &mut Session) -> ApiResult {
     let [h, buf, n] = s.args::<3>()?;
+    if h == super::user32::HWND_DESKTOP {
+        // The desktop window belongs to the system class "#32769".
+        return Ok(ApiRet::Ret(s.write_str_trunc(buf, n, "#32769")?));
+    }
     let Some(w) = s.window(h) else {
         s.set_last_error(1400);
         return Ok(ApiRet::Ret(0));
