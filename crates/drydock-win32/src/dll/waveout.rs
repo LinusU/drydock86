@@ -1,4 +1,4 @@
-//! winmm: waveOut. Buffers are timed on the virtual clock, mixed into the shared
+//! winmm: waveOut, and waveIn for a machine without a recording device. Buffers are timed on the virtual clock, mixed into the shared
 //! output timeline, and reported back through the device's callback when they finish.
 
 use crate::api::*;
@@ -164,6 +164,29 @@ fn wave_out_get_dev_caps_a(s: &mut Session) -> ApiResult {
 fn wave_out_get_dev_caps_w(s: &mut Session) -> ApiResult {
     let [id, out, cb] = s.args::<3>()?;
     wave_out_caps(s, id, out, cb, true)
+}
+
+// The machine has no recording device: waveIn reports none and opens nothing.
+
+fn wave_in_get_num_devs(_s: &mut Session) -> ApiResult {
+    Ok(ApiRet::Ret(0))
+}
+
+fn wave_in_get_dev_caps(s: &mut Session) -> ApiResult {
+    let [_id, _out, _cb] = s.args::<3>()?;
+    Ok(ApiRet::Ret(MMSYSERR_BADDEVICEID))
+}
+
+fn wave_in_open(s: &mut Session) -> ApiResult {
+    let [phwi, id, _pwfx, _cb, _inst, _flags] = s.args::<6>()?;
+    if phwi != 0 {
+        s.mem.write_u32(phwi, 0)?;
+    }
+    Ok(ApiRet::Ret(if id == 0xffff_ffff {
+        MMSYSERR_NODRIVER
+    } else {
+        MMSYSERR_BADDEVICEID
+    }))
 }
 
 fn wave_out_open(s: &mut Session) -> ApiResult {
@@ -441,6 +464,10 @@ pub fn mix_into(s: &mut Session, t0: u64, out_rate: u32, out: &mut [f32]) {
 }
 
 pub static WAVEOUT_EXPORTS: &[ExportDef] = &[
+    export!("waveInGetDevCapsA", 3, wave_in_get_dev_caps),
+    export!("waveInGetDevCapsW", 3, wave_in_get_dev_caps),
+    export!("waveInGetNumDevs", 0, wave_in_get_num_devs),
+    export!("waveInOpen", 6, wave_in_open),
     export!("waveOutClose", 1, wave_out_close),
     export!("waveOutGetDevCapsA", 3, wave_out_get_dev_caps_a),
     export!("waveOutGetDevCapsW", 3, wave_out_get_dev_caps_w),
