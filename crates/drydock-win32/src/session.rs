@@ -167,6 +167,8 @@ pub struct ProcessState {
     pub comdlg_error: u32,
     #[serde(default)]
     pub wsa_error: u32,
+    #[serde(default)]
+    pub crypt: crate::dll::advapi32_crypt::CryptState,
     pub env: Vec<(String, String)>,
 }
 

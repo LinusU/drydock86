@@ -24,6 +24,9 @@ ttf-parser = "0.25"
 png = "0.17"
 rmp-serde = "1.3"
 flate2 = "1"
+md-5 = "0.10"
+sha1 = "0.10"
+num-bigint = "0.4"
 
 [dev-dependencies]
 drydock-fixtures.workspace = true

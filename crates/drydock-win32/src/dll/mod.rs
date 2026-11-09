@@ -1,6 +1,7 @@
 //! Rust-provided system DLLs.
 
 pub mod advapi32;
+pub mod advapi32_crypt;
 pub mod dialog;
 pub mod fonts;
 pub mod gdi32;
@@ -54,7 +55,11 @@ pub static BUILTINS: &[BuiltinDll] = &[
         menu::MENU_EXPORTS
     ),
     dll!("GDI32.DLL", gdi32::GDI32_EXPORTS, gdi32_bitmap::GDI32_BITMAP_EXPORTS),
-    dll!("ADVAPI32.DLL", advapi32::ADVAPI32_EXPORTS),
+    dll!(
+        "ADVAPI32.DLL",
+        advapi32::ADVAPI32_EXPORTS,
+        advapi32_crypt::ADVAPI32_CRYPT_EXPORTS
+    ),
     dll!("WINMM.DLL", winmm::WINMM_EXPORTS, waveout::WAVEOUT_EXPORTS),
     dll!("SHELL32.DLL", misc::SHELL32_EXPORTS),
     dll!("IMM32.DLL", misc::IMM32_EXPORTS),
