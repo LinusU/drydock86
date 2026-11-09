@@ -75,6 +75,26 @@ is unavailable), mouse flight, saving and loading campaign progress across runs.
 game wraps (such as "Danger Zones Completed") is drawn into the text bitmap but not
 shown.
 
+### Third workload: Deimos Rising
+
+Retail *Deimos Rising* 1.0.2 (Ambrosia Software, 2003; Burgerlib, DirectDraw in a
+window, QuickTime 6.5.2 for images through its bundled `QuickTime.qts`), started from
+its installation directory. The game needs QuickTime's "Still Image" components, which
+it does not ship: they come from a QuickTime 6.5.2 installation, mapped read-only as the
+`QuickTime` folder next to the bundled `QuickTime.qts` (where QuickTime looks for its
+components). Verified headless on the same host:
+
+| Path | Result |
+| --- | --- |
+| Start-up | QuickTime initialises (component signatures verified with the CryptoAPI, fonts added from a .fot file, clipboard viewer, regions); the start-up sequence and loading screens play |
+| Menus | Main menu with mouse hover and selection, level selection |
+| Gameplay | Level 1 (Mariner Valley): scrolling terrain, enemies, HUD, player ship; keyboard controls move the ship; sound effects are present in a WAV capture (checked by level) |
+| Desktop player | Start-up and main menu in `--mode play` |
+
+The game polls the mouse button once per frame, so a click must last longer than a
+frame; it ignores clicks during the start-up sequence (about 15 s of guest time). Not
+verified: completing a level, two-player mode, preferences, saved scores, music.
+
 ## Implemented platform
 
 - **Execution:** Unicorn 2.1.5 (pinned), Pentium III CPU model, flat segments,
@@ -87,7 +107,8 @@ shown.
 - **kernel32:** memory (Virtual*, heaps, Global/Local), files and directories through
   the VFS with share modes and enumeration, threads, events, mutexes, semaphores,
   critical sections, waits with timeouts, TLS, time and performance counters, NLS and
-  code pages (cp1252), environment, module and process queries, debug output.
+  code pages (cp1252), environment, module and process queries, debug output, named
+  file-mapping objects (views are not mapped), VirtualLock.
 - **user32/GDI:** windows, classes, message queues, posted/sent messages, timers,
   input messages, focus and activation, dialogs (dialog templates, buttons, statics,
   edit, combo box, list box, RichEdit with RTF text), message boxes, cursors, display
@@ -95,15 +116,25 @@ shown.
   palettes, BitBlt/StretchBlt with raster operations, fonts and text output
   (DrawTextEx with margins and partial drawing) rasterized with the TrueType fonts
   in the guest's Fonts folder when a face is installed there, else with the bundled
-  Liberation fonts.
+  Liberation fonts; fonts added with AddFontResource (.ttf or .fot), font
+  enumeration, CreateScalableFontResource; regions (rectangles, polygons, boolean
+  combinations, region data); DIB sections of 1 to 32 bits, with any BI_BITFIELDS
+  masks; the clipboard and its viewer chain; window enumeration; the multiple-monitor
+  API and display devices.
 - **Other system DLLs:** INI profiles, FormatMessage, date and time formatting,
   version resources (version.dll), MS ADPCM and IMA ADPCM decoding (msacm32), COM
-  activation, GUID strings, CoCreateGuid (reproducible) and the task allocator (ole32).
-- **advapi32:** registry with `.reg` import/export, persisted in the overlay.
+  activation, GUID strings, CoCreateGuid (reproducible) and the task allocator (ole32),
+  OleTranslateColor (olepro32). opengl32 and wininet load but export nothing: their
+  functions are reported as missing when a program asks for them.
+- **advapi32:** registry with `.reg` import/export, persisted in the overlay; the
+  CryptoAPI base provider for verifying signatures (MD5, SHA-1, RSA PKCS #1 v1.5).
+- **shell32:** a Windows 2000 profile layout (Documents and Settings, Program Files)
+  created at start, with SHGetFolderPath and SHGetSpecialFolderPath.
 - **DirectDraw 7 / 4 / 2 / 1:** display modes, primary and flip chains with vsync-retired
   flips, offscreen and texture surfaces in system/video memory, mip chains, locks,
   Blt/BltFast with colour keys and stretching, palettes, clippers, gamma ramps, GetDC,
-  EnumSurfaces, DXT1/3/5 textures.
+  EnumSurfaces, DXT1/3/5 textures; one primary surface per DirectDraw object, all
+  showing the same screen.
 - **Direct3D 7:** HAL, TnL HAL and RGB devices; transforms, lights, materials,
   viewports, render states, two texture stages, texture coordinate generation and
   transforms, alpha test and blending, fog, depth (16/24/32-bit), culling, colour
@@ -131,8 +162,9 @@ shown.
 - **winmm:** timeGetTime, timer resolution, multimedia timers with callbacks,
   joystick, MCI command dispatch (CD audio reports no device), waveOut (PCM buffers
   timed on virtual time and mixed with the other sources; window, event and thread
-  completion callbacks, not function callbacks).
-- **wsock32:** the stack starts, byte-order and name functions work, and the machine
+  completion callbacks, not function callbacks; device capabilities), no recording
+  device.
+- **wsock32, ws2_32:** the stack starts, byte-order and name functions work, and the machine
   has no network: names do not resolve and no socket can be created (WSAENETDOWN).
   `InetIsOffline` reports offline.
 - **comctl32:** `InitCommonControls` and the progress bar class; other common controls
