@@ -22,6 +22,7 @@ pub mod shell32_folders;
 pub mod user32;
 pub mod user32_clip;
 pub mod user32_misc;
+pub mod user32_monitor;
 pub mod version;
 pub mod waveout;
 pub mod winmm;
@@ -58,7 +59,8 @@ pub static BUILTINS: &[BuiltinDll] = &[
         dialog::DIALOG_EXPORTS,
         user32_misc::USER32_MISC_EXPORTS,
         menu::MENU_EXPORTS,
-        user32_clip::USER32_CLIP_EXPORTS
+        user32_clip::USER32_CLIP_EXPORTS,
+        user32_monitor::USER32_MONITOR_EXPORTS
     ),
     dll!(
         "GDI32.DLL",

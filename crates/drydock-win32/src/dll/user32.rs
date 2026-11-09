@@ -3192,8 +3192,8 @@ fn system_parameters_info_a(s: &mut Session) -> ApiResult {
     match action {
         0x30 => {
             // SPI_GETWORKAREA
-            let m = s.user.mode;
-            s.write_rect(pv, &Rect::new(0, 0, m.width as i32, m.height as i32 - 28))?;
+            let r = crate::dll::user32_monitor::work_area(s);
+            s.write_rect(pv, &r)?;
             Ok(ApiRet::Ret(1))
         }
         0x10 | 0x0e | 0x16 | 0x1c | 0x5f => {
