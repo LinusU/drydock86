@@ -111,6 +111,7 @@ pub static BUILTINS: &[BuiltinDll] = &[
     dll!("WSOCK32.DLL", winsock::WSOCK32_EXPORTS),
     dll!("WS2_32.DLL", winsock::WS2_32_EXPORTS),
     dll!("URL.DLL", winsock::URL_EXPORTS),
+    dll!("WININET.DLL", &[]),
     BuiltinDll {
         name: "COMCTL32.DLL",
         parts: &[misc::COMCTL32_EXPORTS, dialog::COMCTL32_CLASS_EXPORTS],
