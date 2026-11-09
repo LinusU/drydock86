@@ -33,6 +33,63 @@ pub enum Fmt {
     Dxt1,
     Dxt3,
     Dxt5,
+    /// 16- or 32-bit RGB with other channel masks than the formats above (GDI
+    /// BI_BITFIELDS DIBs, such as byte-swapped big-endian layouts).
+    Masked {
+        bits: u8,
+        r: u32,
+        g: u32,
+        b: u32,
+    },
+}
+
+/// The bits of `v` under `mask`, gathered from the lowest mask bit up.
+fn gather(v: u32, mask: u32) -> u32 {
+    let (mut out, mut i, mut m) = (0, 0, mask);
+    while m != 0 {
+        let bit = m.isolate_lowest_one();
+        if v & bit != 0 {
+            out |= 1 << i;
+        }
+        i += 1;
+        m &= m - 1;
+    }
+    out
+}
+
+/// The low bits of `x` spread over the bits of `mask`, from the lowest mask bit up.
+fn scatter(x: u32, mask: u32) -> u32 {
+    let (mut out, mut i, mut m) = (0, 0, mask);
+    while m != 0 {
+        let bit = m.isolate_lowest_one();
+        if x & (1 << i) != 0 {
+            out |= bit;
+        }
+        i += 1;
+        m &= m - 1;
+    }
+    out
+}
+
+/// A channel value under `mask`, scaled to 8 bits.
+fn mask_get(v: u32, mask: u32) -> u32 {
+    let width = mask.count_ones();
+    if width == 0 {
+        return 0;
+    }
+    let x = gather(v, mask);
+    let max = (1u64 << width) - 1;
+    ((x as u64 * 255 + max / 2) / max) as u32
+}
+
+/// An 8-bit channel value placed under `mask`.
+fn mask_put(c: u32, mask: u32) -> u32 {
+    let width = mask.count_ones();
+    if width == 0 {
+        return 0;
+    }
+    let x = if width <= 8 { c >> (8 - width) } else { c << (width - 8) };
+    scatter(x, mask)
 }
 
 impl Fmt {
@@ -46,6 +103,7 @@ impl Fmt {
             Fmt::Xrgb8888 | Fmt::Argb8888 | Fmt::D24S8 | Fmt::D32 => 32,
             Fmt::Dxt1 => 4,
             Fmt::Dxt3 | Fmt::Dxt5 => 8,
+            Fmt::Masked { bits, .. } => bits as u32,
         }
     }
     pub fn bytes_pp(self) -> u32 {
@@ -153,6 +211,7 @@ impl Fmt {
             Fmt::Dxt1 => (0x4, u32::from_le_bytes(*b"DXT1"), 0, 0, 0, 0, 0),
             Fmt::Dxt3 => (0x4, u32::from_le_bytes(*b"DXT3"), 0, 0, 0, 0, 0),
             Fmt::Dxt5 => (0x4, u32::from_le_bytes(*b"DXT5"), 0, 0, 0, 0, 0),
+            Fmt::Masked { bits, r, g, b } => (0x40, 0, bits as u32, r, g, b, 0),
         };
         let mut o = [0u8; 32];
         for (i, v) in [32u32, flags, fourcc, bits, r, g, b, a].iter().enumerate() {
@@ -226,6 +285,13 @@ impl Fmt {
             Fmt::Rgb888 => 0xff00_0000 | (px[2] as u32) << 16 | (px[1] as u32) << 8 | px[0] as u32,
             Fmt::Xrgb8888 => 0xff00_0000 | u32::from_le_bytes([px[0], px[1], px[2], 0]),
             Fmt::Argb8888 => u32::from_le_bytes([px[0], px[1], px[2], px[3]]),
+            Fmt::Masked { bits, r, g, b } => {
+                let mut v = [0u8; 4];
+                let n = (bits / 8) as usize;
+                v[..n].copy_from_slice(&px[..n]);
+                let v = u32::from_le_bytes(v);
+                0xff00_0000 | mask_get(v, r) << 16 | mask_get(v, g) << 8 | mask_get(v, b)
+            }
             _ => 0,
         }
     }
@@ -253,6 +319,16 @@ impl Fmt {
                 out[2] = r as u8;
             }
             Fmt::Xrgb8888 | Fmt::Argb8888 => out[..4].copy_from_slice(&c.to_le_bytes()),
+            Fmt::Masked {
+                bits,
+                r: rm,
+                g: gm,
+                b: bm,
+            } => {
+                let v = mask_put(r, rm) | mask_put(g, gm) | mask_put(b, bm);
+                let n = (bits / 8) as usize;
+                out[..n].copy_from_slice(&v.to_le_bytes()[..n]);
+            }
             _ => {}
         }
     }
@@ -576,6 +652,32 @@ impl PixelTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_formats() {
+        // Contiguous masks: 4-4-4 in the low 12 bits.
+        let f = Fmt::Masked {
+            bits: 16,
+            r: 0x0f00,
+            g: 0x00f0,
+            b: 0x000f,
+        };
+        assert_eq!(f.decode(&[0x00, 0x0f], None), 0xffff0000);
+        let mut out = [0u8; 2];
+        f.encode(0xff00ff00, &mut out);
+        assert_eq!(out, [0xf0, 0x00]);
+        // Split masks gather their bits from the lowest up.
+        assert_eq!(gather(0b1010_0001, 0b1110_0001), 0b1011);
+        assert_eq!(scatter(0b1011, 0b1110_0001), 0b1010_0001);
+        let g = Fmt::Masked {
+            bits: 16,
+            r: 0x007c,
+            g: 0xe003,
+            b: 0x1f00,
+        };
+        assert_eq!(g.decode(&[0x7c, 0x00], None), 0xffff0000);
+        assert_eq!(g.decode(&[0x03, 0xe0], None), 0xff00ff00);
+    }
 
     #[test]
     fn packed_pixels() {

@@ -43,6 +43,15 @@ struct DibInfo {
     packed_len: u32,
 }
 
+/// BI_BITFIELDS masks: each non-empty and within the pixel, with no bit in two masks.
+fn valid_masks(bits: u32, masks: [u32; 3]) -> bool {
+    let limit = if bits == 32 { u32::MAX } else { (1 << bits) - 1 };
+    masks.iter().all(|&m| m != 0 && m & !limit == 0)
+        && masks[0] & masks[1] == 0
+        && masks[0] & masks[2] == 0
+        && masks[1] & masks[2] == 0
+}
+
 fn parse_bitmap_info(s: &Session, p: u32, usage: u32, hdc: u32) -> Result<Option<DibInfo>, ApiError> {
     let size = s.mem.read_u32(p)?;
     if size < 40 {
@@ -76,6 +85,13 @@ fn parse_bitmap_info(s: &Session, p: u32, usage: u32, hdc: u32) -> Result<Option
             (16, 0xf800, 0x07e0, 0x001f) => Fmt::Rgb565,
             (16, 0x7c00, 0x03e0, 0x001f) => Fmt::Xrgb1555,
             (32, 0xff_0000, 0xff00, 0xff) => Fmt::Xrgb8888,
+            // Any other non-overlapping masks.
+            (16 | 32, r, g, b) if valid_masks(bpp as u32, [r, g, b]) => Fmt::Masked {
+                bits: bpp as u8,
+                r,
+                g,
+                b,
+            },
             _ => return Ok(None),
         };
         header.extend(masks);
