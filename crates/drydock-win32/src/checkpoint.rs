@@ -240,6 +240,7 @@ impl Session {
             sf.gpu_dirty = false;
         }
         self.host.gpu_versions.clear();
+        self.host.shared_tick = None;
         if let Some(r) = self.host.renderer.as_mut() {
             r.drop_all_textures();
         }

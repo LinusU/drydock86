@@ -193,6 +193,8 @@ pub struct Host {
     pub guest_fonts: Option<Vec<crate::dll::fonts::GuestFont>>,
     /// Parsed fonts of AddFontResource files, by guest path.
     pub private_fonts: std::collections::HashMap<String, Option<crate::dll::fonts::GuestFont>>,
+    /// The tick (uptime in ns) the shared user data page was last written for.
+    pub shared_tick: Option<u64>,
 }
 
 pub struct Session {
@@ -458,11 +460,13 @@ impl Session {
                 continue;
             }
             self.sched.cur_mut().state = state;
+            // Slices end at the next clock tick, when the shared user data page changes.
+            let tick = crate::shared_data::update(self).unwrap_or(u64::MAX);
             // Budget for this slice.
             let p = &self.config.cpu;
             let ns_to_insns = |ns: u64| ns.saturating_mul(p.ns_per_insn_den) / p.ns_per_insn_num.max(1);
             let mut budget = self.sched.cur().quantum_end.saturating_sub(insns).max(1);
-            let horizon = self.next_event_time().unwrap_or(u64::MAX).min(limit.until_ns);
+            let horizon = self.next_event_time().unwrap_or(u64::MAX).min(limit.until_ns).min(tick);
             let hb = ns_to_insns(horizon.saturating_sub(now)).max(1);
             if hb < budget {
                 self.stats.budget_by_horizon += 1;

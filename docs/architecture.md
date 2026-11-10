@@ -147,6 +147,12 @@ and window timers, input timestamps, vertical blank (60 Hz), and DirectSound pla
 cursors. Each slice's instruction budget is cut at the next scheduled event so events
 fire at their time, not late.
 
+The shared user data page (`KUSER_SHARED_DATA` at 0x7ffe0000, `shared_data.rs`)
+carries the tick count, interrupt time and system time as Windows' clock interrupt
+keeps them. The clock interrupt is the `timeBeginPeriod` timer period: the page is
+rewritten before each slice and slices also end at the next tick, so code reading it
+sees the time of the current tick.
+
 Instruction counting is not cycle accuracy: every instruction costs the same, and
 caches and pipelines are not modelled. A `rep`-prefixed string instruction counts
 once per iteration plus once when its count is exhausted (Unicorn re-enters its block

@@ -634,6 +634,7 @@ pub fn init_process(s: &mut Session) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     s.process.pid = 0x40;
     s.process.peb = PEB_ADDR;
+    crate::shared_data::create(s)?;
     s.process.priority_class = 0x20;
     let (_, pobj) = s.objects.create_handle(KObj::Process { exit_code: None }, None);
     s.process.process_obj = pobj;

@@ -22,6 +22,7 @@ pub mod reg;
 pub mod sched;
 pub mod seh;
 pub mod session;
+pub mod shared_data;
 pub mod strings;
 pub mod surface;
 pub mod surface_dxt;
