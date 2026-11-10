@@ -1783,6 +1783,39 @@ pub(crate) fn blit(s: &mut Session, dst: u32, dr: Rect, src: u32, sr: Rect, o: B
         }
         return Err(ApiError::Unimplemented("partial blit of compressed surfaces".into()));
     }
+    // A plain copy between whole-byte pixels of one format moves rows of bytes.
+    if sp.fmt == dp.fmt
+        && !dp.fmt.is_packed()
+        && o.src_key.is_none()
+        && o.dst_key.is_none()
+        && !o.mirror_lr
+        && !o.mirror_ud
+        && sr.w() == dr.w()
+        && sr.h() == dr.h()
+    {
+        let bpp = dp.fmt.bits() / 8;
+        let x0 = (-dr.left).max(0);
+        let x1 = dr.w().min(dp.w as i32 - dr.left);
+        if x1 <= x0 {
+            return Ok(());
+        }
+        let mut row = vec![0u8; ((x1 - x0) as u32 * bpp) as usize];
+        // Within one surface, rows moving down are copied bottom first so that each
+        // is read before it is overwritten.
+        let down = src == dst && dr.top > sr.top;
+        for i in 0..dr.h() {
+            let y = if down { dr.h() - 1 - i } else { i };
+            let dy = dr.top + y;
+            if dy < 0 || dy >= dp.h as i32 {
+                continue;
+            }
+            let sy = (sr.top + y) as u32;
+            s.mem.read(sp.row_addr(sy) + (sr.left + x0) as u32 * bpp, &mut row)?;
+            s.mem
+                .write(dp.row_addr(dy as u32) + (dr.left + x0) as u32 * bpp, &row)?;
+        }
+        return Ok(());
+    }
     let src_data = s.mem.read_vec(sp.mem, sp.pitch * sp.h)?;
     let convert = sp.fmt != dp.fmt;
     let spal = s.palette_of(src);
@@ -2474,3 +2507,42 @@ pub static DDRAW_EXPORTS: &[ExportDef] = &[
     export!("DirectDrawEnumerateA", 2, direct_draw_enumerate_a),
     export!("DirectDrawEnumerateExA", 3, direct_draw_enumerate_ex_a),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surface::Fmt;
+
+    /// A copy within one surface that overlaps itself reads every source pixel
+    /// before overwriting it, as if the source were copied first.
+    #[test]
+    fn overlapping_copy_within_a_surface() {
+        let mut s = crate::testutil::session_with(&drydock_fixtures::exit_with(0));
+        let id = s.alloc_surface(8, 8, Fmt::Rgb565, false, 0).unwrap();
+        let sf = s.display.surfaces[&id].clone();
+        let px = |x: u32, y: u32| (y * 8 + x) as u16;
+        for y in 0..8 {
+            for x in 0..8 {
+                s.mem.write_u16(sf.row_addr(y) + x * 2, px(x, y)).unwrap();
+            }
+        }
+        for (dr, sr, (ox, oy)) in [
+            (Rect::new(1, 2, 7, 8), Rect::new(0, 0, 6, 6), (1i32, 2i32)),
+            (Rect::new(0, 0, 6, 6), Rect::new(1, 2, 7, 8), (-1, -2)),
+        ] {
+            let before: Vec<u16> = (0..64)
+                .map(|i| s.mem.read_u16(sf.row_addr(i / 8) + (i % 8) * 2).unwrap())
+                .collect();
+            blit(&mut s, id, dr, id, sr, BltOpts::default()).unwrap();
+            for y in 0..8i32 {
+                for x in 0..8i32 {
+                    let inside = x >= dr.left && x < dr.right && y >= dr.top && y < dr.bottom;
+                    let (fx, fy) = if inside { (x - ox, y - oy) } else { (x, y) };
+                    let want = before[(fy * 8 + fx) as usize];
+                    let got = s.mem.read_u16(sf.row_addr(y as u32) + x as u32 * 2).unwrap();
+                    assert_eq!(got, want, "pixel ({x}, {y}) after {dr:?} <- {sr:?}");
+                }
+            }
+        }
+    }
+}
