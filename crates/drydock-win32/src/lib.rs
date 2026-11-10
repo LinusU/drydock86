@@ -13,6 +13,7 @@ pub mod checkpoint;
 pub mod com;
 pub mod diag;
 pub mod dll;
+pub mod fastpath;
 pub mod heap;
 pub mod input;
 pub mod loader;

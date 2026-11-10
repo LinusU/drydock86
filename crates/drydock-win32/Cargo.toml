@@ -27,6 +27,7 @@ flate2 = "1"
 md-5 = "0.10"
 sha1 = "0.10"
 num-bigint = "0.4"
+iced-x86 = { workspace = true, features = ["code_asm"] }
 
 [dev-dependencies]
 drydock-fixtures.workspace = true

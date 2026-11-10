@@ -195,6 +195,8 @@ pub struct Host {
     pub private_fonts: std::collections::HashMap<String, Option<crate::dll::fonts::GuestFont>>,
     /// The tick (uptime in ns) the shared user data page was last written for.
     pub shared_tick: Option<u64>,
+    /// The fast-path switch last written to the shared user data page.
+    pub slow_paths: Option<bool>,
 }
 
 pub struct Session {
@@ -462,6 +464,13 @@ impl Session {
             self.sched.cur_mut().state = state;
             // Slices end at the next clock tick, when the shared user data page changes.
             let tick = crate::shared_data::update(self).unwrap_or(u64::MAX);
+            // API tracing and breakpoints need every call to reach the dispatcher.
+            let slow = self.diag.trace.is_some() || !self.host.api_breaks.is_empty();
+            if self.host.slow_paths != Some(slow)
+                && self.mem.write_force(crate::fastpath::SLOW_FLAG, &[slow as u8]).is_ok()
+            {
+                self.host.slow_paths = Some(slow);
+            }
             // Budget for this slice.
             let p = &self.config.cpu;
             let ns_to_insns = |ns: u64| ns.saturating_mul(p.ns_per_insn_den) / p.ns_per_insn_num.max(1);

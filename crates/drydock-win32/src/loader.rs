@@ -165,7 +165,14 @@ pub fn load_builtin(s: &mut Session, name: &'static str) -> Result<u32, String> 
     let exp_end = strings_rva + names_total;
     let thunk_rva = exp_end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
     let nthunks = nfuncs + DYNAMIC_THUNK_SLOTS;
-    let size = (thunk_rva + nthunks * THUNK_SIZE).div_ceil(0x10000) * 0x10000;
+    // User-mode fast paths (see fastpath.rs) follow the thunks.
+    let fast_rva = (thunk_rva + nthunks * THUNK_SIZE).div_ceil(16) * 16;
+    let fast_size = if exports.iter().any(|e| crate::fastpath::has_fast_path(name, e.name)) {
+        crate::fastpath::REGION_SIZE
+    } else {
+        0
+    };
+    let size = (fast_rva + fast_size).div_ceil(0x10000) * 0x10000;
 
     let base = loop {
         let b = s.modules.next_builtin.max(BUILTIN_BASE);
@@ -220,11 +227,23 @@ pub fn load_builtin(s: &mut Session, name: &'static str) -> Result<u32, String> 
     sorted.sort_by(|&a, &b| exports[a].name.as_bytes().cmp(exports[b].name.as_bytes()));
     let mut sp = strings_rva;
     let mut entries = Vec::new();
+    let mut fast_next = fast_rva;
     for (k, &i) in sorted.iter().enumerate() {
         let ex = &exports[i];
         let ord = ords[i];
         let thunk = thunk_rva + (ord as u32 - 1) * THUNK_SIZE;
-        put_u32(&mut img, (funcs_rva + (ord as u32 - 1) * 4) as usize, thunk);
+        // The export is the fast path when there is one; it falls back to the thunk.
+        let mut target = thunk;
+        if let Some(code) = crate::fastpath::assemble(name, ex.name, base + fast_next, base + thunk) {
+            let end = fast_next + code.len() as u32;
+            if end > fast_rva + fast_size {
+                return Err(format!("{name}: fast-path code exceeds its region"));
+            }
+            img[fast_next as usize..end as usize].copy_from_slice(&code);
+            target = fast_next;
+            fast_next = end.div_ceil(16) * 16;
+        }
+        put_u32(&mut img, (funcs_rva + (ord as u32 - 1) * 4) as usize, target);
         put_u32(&mut img, (names_rva + k as u32 * 4) as usize, sp);
         put_u16(&mut img, (nords_rva + k as u32 * 2) as usize, ord - 1);
         img[sp as usize..sp as usize + ex.name.len()].copy_from_slice(ex.name.as_bytes());
@@ -236,7 +255,7 @@ pub fn load_builtin(s: &mut Session, name: &'static str) -> Result<u32, String> 
         entries.push(Export {
             ordinal: ord,
             name: Some(ex.name.to_string()),
-            target: ExportTarget::Rva(thunk),
+            target: ExportTarget::Rva(target),
         });
     }
     for t in 0..nthunks {

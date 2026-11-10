@@ -241,6 +241,7 @@ impl Session {
         }
         self.host.gpu_versions.clear();
         self.host.shared_tick = None;
+        self.host.slow_paths = None;
         if let Some(r) = self.host.renderer.as_mut() {
             r.drop_all_textures();
         }
