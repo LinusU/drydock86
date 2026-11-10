@@ -448,6 +448,23 @@ impl Vfs {
             {
                 return Err(VfsError::AccessDenied);
             }
+            // A file already in the overlay is used as it is (opening it touches its
+            // modification time, as below), without copying its contents.
+            if !truncate && let Some(OverlayNode::File { mtime, .. }) = self.overlay.get_mut(&key) {
+                *mtime = now;
+                return Ok((
+                    OpenFile {
+                        path: p.clone(),
+                        backing: Backing::Overlay(key),
+                        pos: 0,
+                        read,
+                        write,
+                        delete_on_close: false,
+                        share: 3,
+                    },
+                    existed,
+                ));
+            }
             let data = if truncate {
                 Vec::new()
             } else {
