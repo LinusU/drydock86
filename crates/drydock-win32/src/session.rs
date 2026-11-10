@@ -991,4 +991,39 @@ mod exec_tests {
         });
         assert_eq!(stop, RunStop::Exited { code: 49 }, "halt: {:?}", s.diag.halt);
     }
+
+    /// Host cost of an API call that traps into Rust (a guest loop calling
+    /// IsBadReadPtr on a valid buffer). Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_trapping_api_calls() {
+        const N: u32 = 2_000_000;
+        let pe = PeBuilder::new()
+            .import("KERNEL32.DLL", &["ExitProcess", "IsBadReadPtr"])
+            .data(&[0; 64])
+            .build(|a, l| {
+                let mut top = a.create_label();
+                a.mov(esi, N)?;
+                a.set_label(&mut top)?;
+                a.push(16)?;
+                a.push(l.data)?;
+                a.call(dword_ptr(l.import("KERNEL32.DLL", "IsBadReadPtr")))?;
+                a.dec(esi)?;
+                a.jnz(top)?;
+                a.push(0)?;
+                a.call(dword_ptr(l.import("KERNEL32.DLL", "ExitProcess")))?;
+                a.int3()
+            });
+        let mut s = crate::testutil::session_with(&pe);
+        let t = std::time::Instant::now();
+        let stop = s.run(RunLimit {
+            until_ns: u64::MAX,
+            max_insns: None,
+            stop_on_present: false,
+            jump_idle: true,
+        });
+        let wall = t.elapsed().as_secs_f64();
+        assert_eq!(stop, RunStop::Exited { code: 0 }, "halt: {:?}", s.diag.halt);
+        println!("{N} calls in {wall:.2} s: {:.0} ns per call", wall * 1e9 / N as f64);
+    }
 }
