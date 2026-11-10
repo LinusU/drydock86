@@ -210,6 +210,8 @@ struct HostCache {
     /// Upper-cased name → actual name, per host directory.
     dirs: HashMap<PathBuf, BTreeMap<String, String>>,
     files: HashMap<PathBuf, std::fs::File>,
+    /// Whether each resolved host path is a directory, and its length.
+    meta: HashMap<PathBuf, Option<(bool, u64)>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -292,11 +294,14 @@ impl Vfs {
     }
 
     fn invalidate_host_cache(&self) {
-        self.cache.0.borrow_mut().dirs.clear();
+        let mut c = self.cache.0.borrow_mut();
+        c.dirs.clear();
+        c.meta.clear();
     }
 
-    /// Resolve a path through mounts to a host path if it exists there.
-    fn host_resolve(&self, p: &GuestPath) -> Option<(PathBuf, bool)> {
+    /// Resolve a path through mounts to a host path if it exists there: the path,
+    /// whether it is a directory, and its length.
+    fn host_resolve(&self, p: &GuestPath) -> Option<(PathBuf, bool, u64)> {
         for m in &self.mounts {
             if m.guest.drive != p.drive || p.comps.len() < m.guest.comps.len() {
                 continue;
@@ -315,8 +320,16 @@ impl Vfs {
                 let actual = self.host_lookup(&host, c)?;
                 host.push(actual);
             }
-            let md = std::fs::metadata(&host).ok()?;
-            return Some((host, md.is_dir()));
+            // Host mounts are read-only, so their metadata is cached like their listings.
+            let meta = *self
+                .cache
+                .0
+                .borrow_mut()
+                .meta
+                .entry(host.clone())
+                .or_insert_with(|| std::fs::metadata(&host).ok().map(|m| (m.is_dir(), m.len())));
+            let (is_dir, len) = meta?;
+            return Some((host, is_dir, len));
         }
         None
     }
@@ -346,11 +359,10 @@ impl Vfs {
                 OverlayNode::Deleted => None,
             };
         }
-        if let Some((h, is_dir)) = self.host_resolve(p) {
+        if let Some((h, is_dir, len)) = self.host_resolve(p) {
             if is_dir {
                 return Some(Node::HostDir);
             }
-            let len = std::fs::metadata(&h).map(|m| m.len()).unwrap_or(0);
             return Some(Node::HostFile(h, len));
         }
         if self.is_virtual_dir(p) {
@@ -666,7 +678,7 @@ impl Vfs {
     pub fn list_dir(&self, p: &GuestPath) -> Vec<DirEntry> {
         let mut entries: BTreeMap<String, DirEntry> = BTreeMap::new();
         // Host contents.
-        if let Some((h, true)) = self.host_resolve(p) {
+        if let Some((h, true, _)) = self.host_resolve(p) {
             for (up, actual) in self.host_listing(&h) {
                 let hp = h.join(&actual);
                 if let Ok(md) = std::fs::metadata(&hp) {
