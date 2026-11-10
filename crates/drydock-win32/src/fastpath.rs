@@ -144,6 +144,14 @@ fn generator(dll: &str, name: &str) -> Option<Gen> {
             a.lock().dec(dword_ptr(ecx + CS_LOCK_COUNT))?;
             a.ret_1(4)
         },
+        // The tick count the clock interrupt keeps in the shared user data page.
+        ("KERNEL32.DLL", "GetTickCount") => |a, _| {
+            a.mov(edx, crate::shared_data::ADDR)?;
+            a.mov(eax, dword_ptr(edx + crate::shared_data::TICK_COUNT_LOW))?;
+            a.mul(dword_ptr(edx + crate::shared_data::TICK_COUNT_MULTIPLIER))?;
+            a.shrd(eax, edx, 24)?;
+            a.ret()
+        },
         // Interlocked functions are single locked instructions.
         ("KERNEL32.DLL", "InterlockedIncrement") => |a, _| {
             a.mov(ecx, dword_ptr(esp + 4))?;
@@ -286,6 +294,28 @@ mod tests {
         let (codes, _) = both_paths(&pe, &["KERNEL32!TlsSetValue", "KERNEL32!GetCurrentThreadId"]);
         assert_eq!(codes[0] & 0xffff, 0x1235 + 87);
         assert_ne!(codes[0] >> 16, 0);
+    }
+
+    #[test]
+    fn tick_count() {
+        let k = "KERNEL32.DLL";
+        let pe = PeBuilder::new()
+            .import(k, &["ExitProcess", "GetTickCount", "Sleep"])
+            .build(|a, l| {
+                let imp = |f| dword_ptr(l.import(k, f));
+                a.call(imp("GetTickCount"))?;
+                a.mov(esi, eax)?;
+                a.push(25)?;
+                a.call(imp("Sleep"))?;
+                a.call(imp("GetTickCount"))?;
+                a.sub(eax, esi)?;
+                a.push(eax)?;
+                a.call(imp("ExitProcess"))?;
+                a.int3()
+            });
+        let (codes, _) = both_paths(&pe, &["KERNEL32!GetTickCount"]);
+        // Sleep(25) wakes on a 10 ms tick.
+        assert_eq!(codes[0], 30);
     }
 
     #[test]

@@ -13,8 +13,8 @@ use drydock_core::mem::{PAGE_READONLY, PAGE_SIZE, RegionKind};
 
 pub const ADDR: u32 = 0x7ffe_0000;
 
-const TICK_COUNT_LOW: u32 = 0x000;
-const TICK_COUNT_MULTIPLIER: u32 = 0x004;
+pub const TICK_COUNT_LOW: u32 = 0x000;
+pub const TICK_COUNT_MULTIPLIER: u32 = 0x004;
 const INTERRUPT_TIME: u32 = 0x008;
 const SYSTEM_TIME: u32 = 0x014;
 const TIME_ZONE_BIAS: u32 = 0x020;
