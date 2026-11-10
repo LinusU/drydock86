@@ -30,6 +30,11 @@ const TEB_LAST_ERROR: i32 = 0x34;
 const TEB_TLS_SLOTS: i32 = 0xe10;
 const TLS_MINIMUM_AVAILABLE: i32 = 64;
 
+/// CRITICAL_SECTION fields.
+const CS_LOCK_COUNT: i32 = 4;
+const CS_RECURSION_COUNT: i32 = 8;
+const CS_OWNING_THREAD: i32 = 12;
+
 /// Emits the fast path; `slow` is the address of the function's thunk.
 type Gen = fn(&mut CodeAssembler, slow: u64) -> Result<(), IcedError>;
 
@@ -78,6 +83,66 @@ fn generator(dll: &str, name: &str) -> Option<Gen> {
             a.mov(dword_ptr(ecx * 4 + TEB_TLS_SLOTS).fs(), edx)?;
             a.mov(eax, 1)?;
             a.ret_1(4 * 2)
+        },
+        // Critical sections: an unowned section is taken with a locked compare-exchange
+        // on its owner; a section owned by another thread takes the slow path, which
+        // blocks. LockCount counts entries and waiters, from -1 when free.
+        ("KERNEL32.DLL", "EnterCriticalSection") => |a, slow| {
+            let mut other = a.create_label();
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            a.mov(edx, dword_ptr(TEB_THREAD_ID).fs())?;
+            a.xor(eax, eax)?;
+            a.lock().cmpxchg(dword_ptr(ecx + CS_OWNING_THREAD), edx)?;
+            a.jne(other)?;
+            a.mov(dword_ptr(ecx + CS_RECURSION_COUNT), 1)?;
+            a.lock().inc(dword_ptr(ecx + CS_LOCK_COUNT))?;
+            a.ret_1(4)?;
+            a.set_label(&mut other)?;
+            a.cmp(eax, edx)?;
+            a.jne(slow)?;
+            a.inc(dword_ptr(ecx + CS_RECURSION_COUNT))?;
+            a.lock().inc(dword_ptr(ecx + CS_LOCK_COUNT))?;
+            a.ret_1(4)
+        },
+        ("KERNEL32.DLL", "TryEnterCriticalSection") => |a, _| {
+            let mut other = a.create_label();
+            let mut entered = a.create_label();
+            let mut busy = a.create_label();
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            a.mov(edx, dword_ptr(TEB_THREAD_ID).fs())?;
+            a.xor(eax, eax)?;
+            a.lock().cmpxchg(dword_ptr(ecx + CS_OWNING_THREAD), edx)?;
+            a.jne(other)?;
+            a.mov(dword_ptr(ecx + CS_RECURSION_COUNT), 1)?;
+            a.jmp(entered)?;
+            a.set_label(&mut other)?;
+            a.cmp(eax, edx)?;
+            a.jne(busy)?;
+            a.inc(dword_ptr(ecx + CS_RECURSION_COUNT))?;
+            a.set_label(&mut entered)?;
+            a.lock().inc(dword_ptr(ecx + CS_LOCK_COUNT))?;
+            a.mov(eax, 1)?;
+            a.ret_1(4)?;
+            // Owned by another thread: FALSE.
+            a.set_label(&mut busy)?;
+            a.xor(eax, eax)?;
+            a.ret_1(4)
+        },
+        // Leaving a section the thread does not own takes the slow path (it reports it).
+        ("KERNEL32.DLL", "LeaveCriticalSection") => |a, slow| {
+            let mut held = a.create_label();
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            a.mov(edx, dword_ptr(TEB_THREAD_ID).fs())?;
+            a.cmp(dword_ptr(ecx + CS_OWNING_THREAD), edx)?;
+            a.jne(slow)?;
+            a.cmp(dword_ptr(ecx + CS_RECURSION_COUNT), 0)?;
+            a.je(slow)?;
+            a.dec(dword_ptr(ecx + CS_RECURSION_COUNT))?;
+            a.jne(held)?;
+            a.mov(dword_ptr(ecx + CS_OWNING_THREAD), 0)?;
+            a.set_label(&mut held)?;
+            a.lock().dec(dword_ptr(ecx + CS_LOCK_COUNT))?;
+            a.ret_1(4)
         },
         _ => return None,
     })
@@ -187,5 +252,86 @@ mod tests {
         let (codes, _) = both_paths(&pe, &["KERNEL32!TlsSetValue", "KERNEL32!GetCurrentThreadId"]);
         assert_eq!(codes[0] & 0xffff, 0x1235 + 87);
         assert_ne!(codes[0] >> 16, 0);
+    }
+
+    /// Recursion, TryEnter, and a second thread that must wait for the owner.
+    #[test]
+    fn critical_sections() {
+        let k = "KERNEL32.DLL";
+        // data: [0..24) CRITICAL_SECTION, [24] flag, [28] seen by the worker
+        let pe = PeBuilder::new()
+            .import(
+                k,
+                &[
+                    "ExitProcess",
+                    "InitializeCriticalSection",
+                    "EnterCriticalSection",
+                    "TryEnterCriticalSection",
+                    "LeaveCriticalSection",
+                    "CreateThread",
+                    "Sleep",
+                    "WaitForSingleObject",
+                ],
+            )
+            .data(&[0; 32])
+            .build(|a, l| {
+                let imp = |f| dword_ptr(l.import(k, f));
+                let sec = l.data;
+                let mut worker = a.create_label();
+                let mut main = a.create_label();
+                a.push(sec)?;
+                a.call(imp("InitializeCriticalSection"))?;
+                a.push(sec)?;
+                a.call(imp("EnterCriticalSection"))?;
+                a.push(sec)?;
+                a.call(imp("TryEnterCriticalSection"))?;
+                a.mov(esi, eax)?; // 1
+                // Recursion count 2, lock count 1.
+                a.add(esi, dword_ptr(sec + 8))?;
+                a.add(esi, dword_ptr(sec + 4))?;
+                a.push(sec)?;
+                a.call(imp("LeaveCriticalSection"))?;
+                // The worker blocks on the section until it is left below.
+                a.push(0)?;
+                a.push(0)?;
+                a.push(0)?;
+                // The call pushes the address of the worker code right after it.
+                a.call(main)?;
+                a.set_label(&mut worker)?; // the worker thread
+                a.push(sec)?;
+                a.call(imp("TryEnterCriticalSection"))?;
+                a.mov(dword_ptr(sec + 28), eax)?; // 0: owned by the main thread
+                a.push(sec)?;
+                a.call(imp("EnterCriticalSection"))?;
+                a.mov(eax, dword_ptr(sec + 24))?;
+                a.add(dword_ptr(sec + 28), eax)?; // the flag set before the leave
+                a.push(sec)?;
+                a.call(imp("LeaveCriticalSection"))?;
+                a.xor(eax, eax)?;
+                a.ret_1(4)?;
+                a.set_label(&mut main)?;
+                a.push(0)?;
+                a.push(0)?;
+                a.call(imp("CreateThread"))?;
+                a.mov(ebx, eax)?;
+                a.push(20)?;
+                a.call(imp("Sleep"))?;
+                a.mov(dword_ptr(sec + 24), 100)?;
+                a.push(sec)?;
+                a.call(imp("LeaveCriticalSection"))?;
+                a.push(0xffff_ffffu32)?;
+                a.push(ebx)?;
+                a.call(imp("WaitForSingleObject"))?;
+                a.add(esi, dword_ptr(sec + 28))?;
+                // Free again: owner 0, lock count -1.
+                a.add(esi, dword_ptr(sec + 12))?;
+                a.add(esi, dword_ptr(sec + 4))?;
+                a.push(esi)?;
+                a.call(imp("ExitProcess"))?;
+                a.int3()?;
+                Ok(())
+            });
+        let (codes, _) = both_paths(&pe, &["KERNEL32!TryEnterCriticalSection"]);
+        assert_eq!(codes[0], 1 + 2 + 1 + 100 - 1);
     }
 }
