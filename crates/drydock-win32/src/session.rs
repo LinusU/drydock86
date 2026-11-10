@@ -771,6 +771,8 @@ impl Session {
         t.exit_code = Some(code);
         t.frames.clear();
         let region = t.stack_region;
+        // The thread object is now signaled.
+        self.objects.touch();
         if self.sched.live_count() == 0 {
             self.process.exit_code.get_or_insert(code);
         }
@@ -867,17 +869,45 @@ impl Session {
 
     fn wake_threads(&mut self) {
         let now = self.clock.now_ns();
-        let tids: Vec<u32> = self
-            .sched
-            .threads
-            .iter()
-            .filter(|(_, t)| matches!(t.state, ThreadState::Blocked { .. }))
-            .map(|(k, _)| *k)
-            .collect();
-        for tid in tids {
-            let ThreadState::Blocked { api, block } = &self.sched.threads[&tid].state else {
+        let mut from = Some(0u32);
+        while let Some(start) = from {
+            // The next blocked thread, without collecting them (this runs every slice).
+            let Some((&tid, t)) = self
+                .sched
+                .threads
+                .range(start..)
+                .find(|(_, t)| matches!(t.state, ThreadState::Blocked { .. }))
+            else {
+                break;
+            };
+            from = tid.checked_add(1);
+            let ThreadState::Blocked { api, block } = &t.state else {
                 continue;
             };
+            // A wait on objects only ends after an object changes.
+            let generation = self.objects.generation();
+            let on_objects = matches!(block.wait, WaitKind::Objects { .. });
+            let ready =
+                !(on_objects && t.wait_checked == Some(generation)) && crate::sync::can_satisfy(self, tid, &block.wait);
+            if !ready {
+                let timed_out = block.deadline.is_some_and(|d| d <= now);
+                let t = self.sched.threads.get_mut(&tid).unwrap();
+                if on_objects {
+                    t.wait_checked = Some(generation);
+                }
+                if timed_out {
+                    let ThreadState::Blocked { api, block } = std::mem::replace(&mut t.state, ThreadState::Ready)
+                    else {
+                        unreachable!()
+                    };
+                    t.state = ThreadState::Resume {
+                        api,
+                        cont: block.cont,
+                        val: Resume::TimedOut,
+                    };
+                }
+                continue;
+            }
             let (api, block) = (*api, block.clone());
             if let Some(val) = crate::sync::try_satisfy(self, tid, &block.wait) {
                 let t = self.sched.threads.get_mut(&tid).unwrap();

@@ -912,6 +912,7 @@ pub fn create_thread(
             start_addr: start,
             quantum_end: 0,
             internal,
+            wait_checked: None,
         },
     );
     Ok(tid)

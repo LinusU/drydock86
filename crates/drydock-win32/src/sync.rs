@@ -56,6 +56,31 @@ pub fn acquire(s: &mut Session, obj: ObjId, tid: u32) -> bool {
     }
 }
 
+/// Whether `try_satisfy` would end the wait now (without its side effects).
+pub fn can_satisfy(s: &Session, tid: u32, w: &WaitKind) -> bool {
+    let any = |objs: &[ObjId]| objs.iter().any(|&o| is_signaled(s, o, tid));
+    match w {
+        WaitKind::Sleep => false,
+        WaitKind::Objects { objs, all } => {
+            !objs.is_empty()
+                && if *all {
+                    objs.iter().all(|&o| is_signaled(s, o, tid))
+                } else {
+                    any(objs)
+                }
+        }
+        WaitKind::Message { objs, wake_mask } => any(objs) || crate::dll::user32::has_input(s, tid, *wake_mask),
+        WaitKind::Dialog { id } => s
+            .user
+            .dialogs
+            .iter()
+            .find(|d| d.id == *id)
+            .is_some_and(|d| d.answer.is_some()),
+        WaitKind::MmTimer => crate::dll::winmm::timer_due(s),
+        WaitKind::CritSec { addr } => s.mem.read_u32(addr + 12).is_ok_and(|owner| owner == 0),
+    }
+}
+
 pub fn try_satisfy(s: &mut Session, tid: u32, w: &WaitKind) -> Option<Resume> {
     match w {
         WaitKind::Sleep => None,
@@ -123,7 +148,7 @@ fn try_objects(s: &mut Session, tid: u32, objs: &[ObjId], all: bool) -> Option<R
 
 /// Mutexes owned by a terminating thread become abandoned.
 pub fn abandon_mutexes(s: &mut Session, tid: u32) {
-    for e in s.objects.objs.values_mut() {
+    for e in s.objects.values_mut() {
         if let KObj::Mutex {
             owner,
             count,

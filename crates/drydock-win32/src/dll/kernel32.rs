@@ -338,6 +338,8 @@ fn terminate_thread(s: &mut Session) -> ApiResult {
         t.exit_code = Some(code);
         t.frames.clear();
     }
+    // The thread object is now signaled.
+    s.objects.touch();
     Ok(ApiRet::Ret(1))
 }
 

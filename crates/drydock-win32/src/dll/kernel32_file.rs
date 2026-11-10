@@ -57,19 +57,16 @@ pub fn create_file_a(s: &mut Session) -> ApiResult {
     let write = access & 0x4000_0000 != 0 || access & 0x2 != 0 || access & 0x1000_0000 != 0;
     // Sharing: refuse if an existing open of the same file conflicts.
     let key = p.key();
-    for e in s.objects.objs.values() {
-        if let KObj::File(f) = &e.obj
-            && f.path.key() == key
-        {
-            let conflict = (write && f.share & 2 == 0)
+    let conflict = s.objects.iter().any(|(_, e)| {
+        matches!(&e.obj, KObj::File(f) if f.path.key() == key
+            && ((write && f.share & 2 == 0)
                 || (read && f.share & 1 == 0)
                 || (f.write && share & 2 == 0)
-                || (f.read && share & 1 == 0);
-            if conflict {
-                s.set_last_error(32); // ERROR_SHARING_VIOLATION
-                return Ok(ApiRet::Ret(INVALID_HANDLE_VALUE));
-            }
-        }
+                || (f.read && share & 1 == 0)))
+    });
+    if conflict {
+        s.set_last_error(32); // ERROR_SHARING_VIOLATION
+        return Ok(ApiRet::Ret(INVALID_HANDLE_VALUE));
     }
     let now = s.filetime_now();
     match s.vfs.open(&p, read, write, disp, now) {

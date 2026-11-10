@@ -51,6 +51,10 @@ pub struct Thread {
     pub quantum_end: u64,
     /// Runtime-internal helper thread (e.g. multimedia timer thread).
     pub internal: bool,
+    /// Object generation at which this thread's wait on objects was last found
+    /// unsatisfied (it need not be checked again until an object changes).
+    #[serde(skip)]
+    pub wait_checked: Option<u64>,
 }
 
 impl Thread {

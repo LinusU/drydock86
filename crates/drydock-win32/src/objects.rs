@@ -81,10 +81,14 @@ pub struct InvalidHandle;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Objects {
-    pub objs: BTreeMap<ObjId, ObjEntry>,
+    objs: BTreeMap<ObjId, ObjEntry>,
     pub handles: BTreeMap<u32, ObjId>,
     next_obj: ObjId,
     next_handle: u32,
+    /// Bumped by every change that can make an object signaled (any mutable access,
+    /// and thread termination), so that waits are re-checked only after one.
+    #[serde(skip)]
+    generation: u64,
 }
 
 impl Objects {
@@ -94,10 +98,31 @@ impl Objects {
             handles: BTreeMap::new(),
             next_obj: 1,
             next_handle: 0x40,
+            generation: 0,
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Record a change that can affect waits on objects (a thread's termination
+    /// signals its thread object).
+    pub fn touch(&mut self) {
+        self.generation += 1;
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&ObjId, &ObjEntry)> {
+        self.objs.iter()
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut ObjEntry> {
+        self.touch();
+        self.objs.values_mut()
+    }
+
     pub fn create(&mut self, obj: KObj, name: Option<String>) -> ObjId {
+        self.touch();
         let id = self.next_obj;
         self.next_obj += 1;
         self.objs.insert(id, ObjEntry { obj, refs: 0, name });
@@ -106,6 +131,7 @@ impl Objects {
 
     /// Create a handle referring to `id`.
     pub fn open(&mut self, id: ObjId) -> u32 {
+        self.touch();
         let h = self.next_handle;
         self.next_handle += 4;
         self.handles.insert(h, id);
@@ -128,6 +154,7 @@ impl Objects {
         self.objs.get(&id).map(|e| &e.obj)
     }
     pub fn get_mut(&mut self, id: ObjId) -> Option<&mut KObj> {
+        self.touch();
         self.objs.get_mut(&id).map(|e| &mut e.obj)
     }
 
@@ -148,12 +175,14 @@ impl Objects {
 
     /// Add a reference not tied to a handle (e.g. the thread's own reference).
     pub fn add_ref(&mut self, id: ObjId) {
+        self.touch();
         if let Some(e) = self.objs.get_mut(&id) {
             e.refs += 1;
         }
     }
 
     pub fn release(&mut self, id: ObjId) -> Option<KObj> {
+        self.touch();
         let e = self.objs.get_mut(&id)?;
         e.refs = e.refs.saturating_sub(1);
         if e.refs == 0 {
@@ -164,6 +193,7 @@ impl Objects {
 
     /// Close a handle; returns the object if this was the last reference.
     pub fn close(&mut self, h: u32) -> Result<Option<KObj>, InvalidHandle> {
+        self.touch();
         let id = self.handles.remove(&h).ok_or(InvalidHandle)?;
         Ok(self.release(id))
     }
