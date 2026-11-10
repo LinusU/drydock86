@@ -65,12 +65,28 @@ pub struct Modules {
 
 impl Modules {
     pub fn by_name(&self, name: &str) -> Option<&Module> {
-        let want = basename(name).to_uppercase();
-        let want_noext = want.trim_end_matches(".DLL").to_string();
-        self.list.values().find(|m| {
-            let n = m.name.to_uppercase();
-            n == want || n.trim_end_matches(".DLL") == want_noext
-        })
+        // Compared case-insensitively without allocating (this runs for every
+        // GetModuleHandle and GetProcAddress by module name).
+        fn eq_upper(a: &str, b: &str) -> bool {
+            a.chars()
+                .flat_map(char::to_uppercase)
+                .eq(b.chars().flat_map(char::to_uppercase))
+        }
+        fn strip_dll(mut s: &str) -> &str {
+            while let Some(rest) = s
+                .len()
+                .checked_sub(4)
+                .and_then(|i| (s.is_char_boundary(i) && s[i..].eq_ignore_ascii_case(".dll")).then(|| &s[..i]))
+            {
+                s = rest;
+            }
+            s
+        }
+        let want = basename(name);
+        let want_noext = strip_dll(want);
+        self.list
+            .values()
+            .find(|m| eq_upper(&m.name, want) || eq_upper(strip_dll(&m.name), want_noext))
     }
     pub fn get(&self, base: u32) -> Option<&Module> {
         self.list.get(&base)
@@ -998,5 +1014,26 @@ impl Session {
     pub fn persist(&self) -> std::io::Result<()> {
         self.vfs.persist()?;
         persist_registry(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn modules_by_name() {
+        let s = crate::testutil::session_with(&drydock_fixtures::exit_with(0));
+        let k = s.modules.by_name("KERNEL32.DLL").map(|m| m.base);
+        assert!(k.is_some());
+        for name in [
+            "kernel32",
+            "Kernel32.dll",
+            "C:\\WINNT\\system32\\kernel32.DLL",
+            "kernel32.dll.dll",
+        ] {
+            assert_eq!(s.modules.by_name(name).map(|m| m.base), k, "{name}");
+        }
+        for name in ["kernel", "kernel32.exe", "ernel32.dll"] {
+            assert!(s.modules.by_name(name).is_none(), "{name}");
+        }
     }
 }
