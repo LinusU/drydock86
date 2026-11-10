@@ -726,15 +726,27 @@ impl AddressSpace {
     pub fn read_cstr(&self, addr: u32, max: u32) -> MemResult<Vec<u8>> {
         let mut out = Vec::new();
         let mut a = addr;
+        // A page at a time: protection is per page, so a page either reads as a
+        // whole or fails at its first byte, as reading byte by byte would.
         while (out.len() as u32) < max {
-            let b = self.read_u8(a)?;
-            if b == 0 {
+            let n = (PAGE_SIZE - (a & (PAGE_SIZE - 1))).min(max - out.len() as u32);
+            let chunk = self.page_bytes(a, n)?;
+            if let Some(z) = chunk.iter().position(|&b| b == 0) {
+                out.extend_from_slice(&chunk[..z]);
                 break;
             }
-            out.push(b);
-            a = a.wrapping_add(1);
+            out.extend_from_slice(chunk);
+            a = a.wrapping_add(n);
         }
         Ok(out)
+    }
+
+    /// `n` readable bytes at `addr`, all within one page.
+    fn page_bytes(&self, addr: u32, n: u32) -> MemResult<&[u8]> {
+        self.check(addr, n as usize, false)?;
+        let r = self.region_at(addr).unwrap();
+        let off = (addr - r.base) as usize;
+        Ok(&r.host.as_slice()[off..off + n as usize])
     }
 
     /// Read a NUL-terminated UTF-16 string, bounded by `max` code units.
@@ -742,12 +754,31 @@ impl AddressSpace {
         let mut out = Vec::new();
         let mut a = addr;
         while (out.len() as u32) < max {
-            let c = self.read_u16(a)?;
-            if c == 0 {
+            // Whole code units within this page, a page at a time; a unit that
+            // straddles two pages is read on its own.
+            let units = ((PAGE_SIZE - (a & (PAGE_SIZE - 1))) / 2).min(max - out.len() as u32);
+            if units == 0 {
+                let c = self.read_u16(a)?;
+                if c == 0 {
+                    break;
+                }
+                out.push(c);
+                a = a.wrapping_add(2);
+                continue;
+            }
+            let chunk = self.page_bytes(a, units * 2)?;
+            let mut end = false;
+            for c in chunk.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)) {
+                if c == 0 {
+                    end = true;
+                    break;
+                }
+                out.push(c);
+            }
+            if end {
                 break;
             }
-            out.push(c);
-            a = a.wrapping_add(2);
+            a = a.wrapping_add(units * 2);
         }
         Ok(out)
     }
@@ -915,6 +946,35 @@ mod tests {
         assert!(m.write_u8(b + 0x1000, 1).is_err());
         m.write_force(b + 0x1000, &[7]).unwrap();
         assert_eq!(m.read_u8(b + 0x1000).unwrap(), 7);
+    }
+
+    /// Strings that cross pages read whole; one that runs into an inaccessible page
+    /// fails there, and one that ends before it does not.
+    #[test]
+    fn strings_across_pages() {
+        let mut m = AddressSpace::new();
+        let b = m
+            .reserve(None, 0x3000, RegionKind::Private, PAGE_READWRITE, "t")
+            .unwrap();
+        m.commit(b, 0x2000, PAGE_READWRITE).unwrap();
+        let s = b + 0x1000 - 3;
+        m.write(s, b"abcdef\0").unwrap();
+        assert_eq!(m.read_cstr(s, 100).unwrap(), b"abcdef");
+        assert_eq!(m.read_cstr(s, 4).unwrap(), b"abcd");
+        // Wide string at an odd address, with a code unit straddling the page boundary.
+        let w = b + 0x1000 - 5;
+        let units: Vec<u8> = [0x41u16, 0x42, 0x43, 0x44, 0]
+            .iter()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        m.write(w, &units).unwrap();
+        assert_eq!(m.read_wstr(w, 100).unwrap(), [0x41, 0x42, 0x43, 0x44]);
+        // Up to the end of committed memory, then the uncommitted third page.
+        let e = b + 0x2000 - 2;
+        m.write(e, b"xy").unwrap();
+        assert_eq!(m.read_cstr(e, 100), Err(MemError::NotCommitted { addr: b + 0x2000 }));
+        m.write(e, b"x\0").unwrap();
+        assert_eq!(m.read_cstr(e, 100).unwrap(), b"x");
     }
 
     #[test]
