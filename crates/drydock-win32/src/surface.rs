@@ -93,6 +93,7 @@ fn mask_put(c: u32, mask: u32) -> u32 {
 }
 
 impl Fmt {
+    #[inline]
     pub fn bits(self) -> u32 {
         match self {
             Fmt::P1 => 1,
@@ -106,6 +107,7 @@ impl Fmt {
             Fmt::Masked { bits, .. } => bits as u32,
         }
     }
+    #[inline]
     pub fn bytes_pp(self) -> u32 {
         self.bits().div_ceil(8)
     }
@@ -144,6 +146,7 @@ impl Fmt {
         (start as usize, (end - start) as usize)
     }
     /// The raw value of pixel `x` of a row (bytes from the row start).
+    #[inline]
     pub fn get_raw(self, row: &[u8], x: u32) -> u32 {
         match self {
             Fmt::P1 => ((row[(x / 8) as usize] >> (7 - x % 8)) & 1) as u32,
@@ -152,15 +155,20 @@ impl Fmt {
                 (if x.is_multiple_of(2) { b >> 4 } else { b & 15 }) as u32
             }
             _ => {
+                // Fixed-size reads per pixel size (a variable-length copy is a call).
                 let n = self.bytes_pp() as usize;
                 let o = x as usize * n;
-                let mut v = [0u8; 4];
-                v[..n].copy_from_slice(&row[o..o + n]);
-                u32::from_le_bytes(v)
+                match n {
+                    1 => row[o] as u32,
+                    2 => u16::from_le_bytes([row[o], row[o + 1]]) as u32,
+                    3 => u32::from_le_bytes([row[o], row[o + 1], row[o + 2], 0]),
+                    _ => u32::from_le_bytes([row[o], row[o + 1], row[o + 2], row[o + 3]]),
+                }
             }
         }
     }
     /// Set pixel `x` of a row (bytes from the row start) to a raw value.
+    #[inline]
     pub fn set_raw(self, row: &mut [u8], x: u32, v: u32) {
         match self {
             Fmt::P1 => {
@@ -174,7 +182,13 @@ impl Fmt {
             _ => {
                 let n = self.bytes_pp() as usize;
                 let o = x as usize * n;
-                row[o..o + n].copy_from_slice(&v.to_le_bytes()[..n]);
+                let b = v.to_le_bytes();
+                match n {
+                    1 => row[o] = b[0],
+                    2 => row[o..o + 2].copy_from_slice(&b[..2]),
+                    3 => row[o..o + 3].copy_from_slice(&b[..3]),
+                    _ => row[o..o + 4].copy_from_slice(&b),
+                }
             }
         }
     }
