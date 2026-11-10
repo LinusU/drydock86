@@ -1,0 +1,105 @@
+--- a/unicorn-engine-sys/uc.c
++++ b/unicorn-engine-sys/uc.c
+@@ -253,6 +253,20 @@
+         }                                                                      \
+     }
+ 
++/* Drydock (0008): register access never writes translated code, so once the engine
++ * is initialised it leaves the thread's JIT write protection alone. Saving and
++ * restoring it reads a system register behind an instruction barrier, which cost more
++ * than the register access itself. */
++#define UC_INIT_REGS(uc)                                                       \
++    if (unlikely(!(uc)->init_done)) {                                          \
++        save_jit_state(uc);                                                    \
++        int __init_ret = uc_init_engine(uc);                                   \
++        restore_jit_state(uc);                                                 \
++        if (unlikely(__init_ret != UC_ERR_OK)) {                               \
++            return __init_ret;                                                 \
++        }                                                                      \
++    }
++
+ static gint uc_exits_cmp(gconstpointer a, gconstpointer b, gpointer user_data)
+ {
+     uint64_t lhs = *((uint64_t *)a);
+@@ -577,7 +591,7 @@
+ UNICORN_EXPORT
+ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
+ {
+-    UC_INIT(uc);
++    UC_INIT_REGS(uc);
+     reg_read_t reg_read = uc->reg_read;
+     void *env = uc->cpu->env_ptr;
+     int mode = uc->mode;
+@@ -589,12 +603,10 @@
+         size_t size = (size_t)-1;
+         uc_err err = reg_read(env, mode, regid, value, &size);
+         if (err) {
+-            restore_jit_state(uc);
+             return err;
+         }
+     }
+ 
+-    restore_jit_state(uc);
+     return UC_ERR_OK;
+ }
+ 
+@@ -602,7 +614,7 @@
+ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+                           int count)
+ {
+-    UC_INIT(uc);
++    UC_INIT_REGS(uc);
+     reg_write_t reg_write = uc->reg_write;
+     void *env = uc->cpu->env_ptr;
+     int mode = uc->mode;
+@@ -615,7 +627,6 @@
+         size_t size = (size_t)-1;
+         uc_err err = reg_write(env, mode, regid, value, &size, &setpc);
+         if (err) {
+-            restore_jit_state(uc);
+             return err;
+         }
+     }
+@@ -625,7 +636,6 @@
+         break_translation_loop(uc);
+     }
+ 
+-    restore_jit_state(uc);
+     return UC_ERR_OK;
+ }
+ 
+@@ -686,23 +696,20 @@
+ UNICORN_EXPORT
+ uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
+ {
+-    UC_INIT(uc);
++    UC_INIT_REGS(uc);
+     size_t size = (size_t)-1;
+-    uc_err err = uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, &size);
+-    restore_jit_state(uc);
+-    return err;
++    return uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, &size);
+ }
+ 
+ UNICORN_EXPORT
+ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+ {
+-    UC_INIT(uc);
++    UC_INIT_REGS(uc);
+     int setpc = 0;
+     size_t size = (size_t)-1;
+     uc_err err =
+         uc->reg_write(uc->cpu->env_ptr, uc->mode, regid, value, &size, &setpc);
+     if (err) {
+-        restore_jit_state(uc);
+         return err;
+     }
+     if (setpc) {
+@@ -712,7 +719,6 @@
+         break_translation_loop(uc);
+     }
+ 
+-    restore_jit_state(uc);
+     return UC_ERR_OK;
+ }
+ 

@@ -109,6 +109,17 @@ Crimson Skies in flight took 93 million slow-path loads in 15 s of guest time, a
 for five pages. The minimum is now 4096 entries (128 KiB per MMU mode), which brings that
 to about one million. Results are unchanged.
 
+**0008: register access without JIT state switching** (2026-11-10, `uc.c`)
+
+`uc_reg_read`, `uc_reg_write` and their batch forms saved the thread's JIT write
+protection on entry and checked it on exit, as every Unicorn API function does. On
+Apple Silicon each save and each check reads a system register behind an instruction
+barrier, which cost more than the register access itself; Drydock reads and writes a
+few registers for every API call. Register access never writes translated code, so
+these functions now touch the JIT state only to initialise the engine on first use.
+Effect on `bench_trapping_api_calls` (a guest loop calling `IsBadReadPtr`): about
+2.7 µs per call before, 0.4 µs after. Results are unchanged.
+
 To update Unicorn: replace `unicorn-engine-sys/` with the new published crate, apply
 the patches in order (`patch -p1 -d vendor < vendor/patches/0001-…`), and re-run the
 tests.
