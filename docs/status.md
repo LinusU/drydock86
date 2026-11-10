@@ -254,6 +254,29 @@ Midtown Madness 2 `local/bench.sh 3`: 1.07× → 1.13–1.27×; `drive1` has ide
 instructions (10,721,740,919) and frames. Remaining profile: x87 helpers and FLD from
 cache-cold guest data, ~15 % API dispatch (a depth clear flushes the Direct3D batch).
 
+Deimos Rising (headless from process start: 18 s of start-up, menus to level 1, 12 s
+of loading, 10 s of play; host load 3–7, so figures are ±5 %):
+
+| Phase | Before | After |
+| --- | --- | --- |
+| Start-up (18 s) | 0.24× | 0.95–1.00× |
+| Menus (7.5 s) | 0.37× | 1.6× |
+| Loading (12 s) | 0.26× | 1.4× |
+| Gameplay (10 s) | 0.23× | 1.4× |
+
+Before, the game made 3.5 million API calls per guest second, almost all of them to
+functions Windows runs in user mode (GetTickCount, TLS, critical sections, Interlocked);
+those now run as guest code (`fastpath.rs`). Further gains came from register access
+in the vendored Unicorn (0008: an API call trapping into Rust went from 2.7 µs to
+0.4 µs, `bench_trapping_api_calls`), waits re-checked only after an object changes,
+row-wise and table-driven blits, and cached host file metadata. In the desktop player
+gameplay now keeps realtime with nothing dropped; the first 30 s from process start
+drop 3.2 s, from the title screen where QuickTime polls the file system (about 0.8×
+headless). In gameplay the game's frame limiter, a loop calling GetTickCount until the
+next frame is due, is about 88 % of guest instructions, so the host spends most of its
+time emulating that loop; the per-instruction cost of the JIT (dominated by
+indirect-branch lookups for its calls and returns) bounds the speed from here.
+
 Indeo 5 decoding of the 332-frame intro movie (320×240) takes about 85 ms in
 total on the host (`cargo run --release -p drydock-media --example avi_frames`).
 
