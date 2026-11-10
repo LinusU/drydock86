@@ -573,9 +573,20 @@ impl Session {
             Conv::Cdecl => 4,
         };
         let esp = self.cpu.esp();
-        let args: Vec<u32> = (0..nargs)
-            .map(|i| self.mem.read_u32(esp + 4 + 4 * i as u32).unwrap_or(0))
-            .collect();
+        // The arguments as one read where the stack allows it (unreadable ones are 0).
+        let mut args = self.diag.spare_args();
+        let mut raw = [0u8; 4 * 16];
+        if nargs <= 16 && self.mem.read(esp + 4, &mut raw[..4 * nargs]).is_ok() {
+            args.extend(
+                raw[..4 * nargs]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b)),
+            );
+        } else {
+            args.extend((0..nargs).map(|i| self.mem.read_u32(esp + 4 + 4 * i as u32).unwrap_or(0)));
+        }
         self.diag.record_call(ApiTraceEntry {
             t_ns: self.clock.now_ns(),
             tid: self.tid(),

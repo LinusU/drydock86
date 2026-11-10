@@ -119,6 +119,19 @@ impl Diagnostics {
         self.events.push_back(e);
     }
 
+    /// An empty argument vector for the next call: the one of the entry that call
+    /// will push out of the ring of recent calls, so that recording allocates nothing.
+    pub fn spare_args(&mut self) -> Vec<u32> {
+        if self.recent.len() >= self.recent_cap
+            && let Some(old) = self.recent.pop_front()
+        {
+            let mut v = old.args;
+            v.clear();
+            return v;
+        }
+        Vec::with_capacity(8)
+    }
+
     pub fn record_call(&mut self, e: ApiTraceEntry) {
         *self.api_counts.entry(e.api.clone()).or_default() += 1;
         if let Some(t) = self.trace.as_mut()
