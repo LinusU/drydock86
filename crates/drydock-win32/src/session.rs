@@ -197,6 +197,8 @@ pub struct Host {
     pub shared_tick: Option<u64>,
     /// The fast-path switch last written to the shared user data page.
     pub slow_paths: Option<bool>,
+    /// Pixel conversion tables of blits between formats, by (source, destination).
+    pub blit_luts: std::collections::HashMap<(crate::surface::Fmt, crate::surface::Fmt), std::sync::Arc<Vec<u32>>>,
 }
 
 pub struct Session {

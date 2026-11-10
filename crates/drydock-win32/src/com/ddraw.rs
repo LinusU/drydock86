@@ -1825,6 +1825,35 @@ pub(crate) fn blit(s: &mut Session, dst: u32, dr: Rect, src: u32, sr: Rect, o: B
     } else {
         None
     };
+    let conv = |v: u32| {
+        let argb = sp.fmt.decode_raw(v, spal.as_ref());
+        match &dpal {
+            Some(p) => crate::surface::nearest_index(dp.fmt, p, argb),
+            None => {
+                let mut e = [0u8; 4];
+                dp.fmt.encode(argb, &mut e);
+                u32::from_le_bytes(e)
+            }
+        }
+    };
+    // Sources of up to 16 bits convert through a table of every raw value: built per
+    // blit for indexed sources (it depends on the palettes), kept per format pair
+    // otherwise.
+    let lut: Option<std::sync::Arc<Vec<u32>>> = if !convert {
+        None
+    } else if sp.fmt.is_indexed() {
+        Some(std::sync::Arc::new((0..1u32 << sp.fmt.bits()).map(conv).collect()))
+    } else if sp.fmt.bits() <= 16 && dpal.is_none() {
+        Some(
+            s.host
+                .blit_luts
+                .entry((sp.fmt, dp.fmt))
+                .or_insert_with(|| std::sync::Arc::new((0..1u32 << sp.fmt.bits()).map(conv).collect()))
+                .clone(),
+        )
+    } else {
+        None
+    };
     let dw = dr.w();
     let dh = dr.h();
     if dw <= 0 || dh <= 0 {
@@ -1875,18 +1904,10 @@ pub(crate) fn blit(s: &mut Session, dst: u32, dr: Rect, src: u32, sr: Rect, o: B
                     continue;
                 }
             }
-            let out = if convert {
-                let argb = sp.fmt.decode_raw(v, spal.as_ref());
-                match &dpal {
-                    Some(p) => crate::surface::nearest_index(dp.fmt, p, argb),
-                    None => {
-                        let mut e = [0u8; 4];
-                        dp.fmt.encode(argb, &mut e);
-                        u32::from_le_bytes(e)
-                    }
-                }
-            } else {
-                v
+            let out = match (&lut, convert) {
+                (Some(t), _) => t[v as usize],
+                (None, true) => conv(v),
+                (None, false) => v,
             };
             dp.fmt.set_raw(&mut row, di, out);
         }
@@ -2512,6 +2533,41 @@ pub static DDRAW_EXPORTS: &[ExportDef] = &[
 mod tests {
     use super::*;
     use crate::surface::Fmt;
+
+    /// Converting blits give each pixel the colour decoding and re-encoding it gives.
+    #[test]
+    fn converting_blits() {
+        let mut s = crate::testutil::session_with(&drydock_fixtures::exit_with(0));
+        for (from, to) in [
+            (Fmt::Xrgb1555, Fmt::Xrgb8888),
+            (Fmt::Rgb565, Fmt::Xrgb1555),
+            (Fmt::P8, Fmt::Rgb565),
+            (Fmt::Xrgb8888, Fmt::Rgb565),
+        ] {
+            let src = s.alloc_surface(16, 16, from, false, 0).unwrap();
+            let dst = s.alloc_surface(16, 16, to, false, 0).unwrap();
+            let (sp, dp) = (s.display.surfaces[&src].clone(), s.display.surfaces[&dst].clone());
+            let raw = |i: u32| (i.wrapping_mul(0x9e37_79b9) >> 7) & ((1u64 << from.bits()) - 1) as u32;
+            for i in 0..256 {
+                let mut b = [0u8; 4];
+                b.copy_from_slice(&raw(i).to_le_bytes());
+                let n = (from.bits() / 8) as usize;
+                s.mem.write(sp.row_addr(i / 16) + (i % 16) * n as u32, &b[..n]).unwrap();
+            }
+            let r = Rect::new(0, 0, 16, 16);
+            blit(&mut s, dst, r, src, r, BltOpts::default()).unwrap();
+            for i in 0..256 {
+                let mut want = [0u8; 4];
+                to.encode(from.decode_raw(raw(i), None), &mut want);
+                let n = (to.bits() / 8) as usize;
+                let got = s
+                    .mem
+                    .read_vec(dp.row_addr(i / 16) + (i % 16) * n as u32, n as u32)
+                    .unwrap();
+                assert_eq!(got, want[..n], "{from:?} -> {to:?}, pixel {i}");
+            }
+        }
+    }
 
     /// A copy within one surface that overlaps itself reads every source pixel
     /// before overwriting it, as if the source were copied first.
