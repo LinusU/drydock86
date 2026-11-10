@@ -144,6 +144,40 @@ fn generator(dll: &str, name: &str) -> Option<Gen> {
             a.lock().dec(dword_ptr(ecx + CS_LOCK_COUNT))?;
             a.ret_1(4)
         },
+        // Interlocked functions are single locked instructions.
+        ("KERNEL32.DLL", "InterlockedIncrement") => |a, _| {
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            a.mov(eax, 1)?;
+            a.lock().xadd(dword_ptr(ecx), eax)?;
+            a.inc(eax)?;
+            a.ret_1(4)
+        },
+        ("KERNEL32.DLL", "InterlockedDecrement") => |a, _| {
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            a.mov(eax, -1)?;
+            a.lock().xadd(dword_ptr(ecx), eax)?;
+            a.dec(eax)?;
+            a.ret_1(4)
+        },
+        ("KERNEL32.DLL", "InterlockedExchange") => |a, _| {
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            a.mov(eax, dword_ptr(esp + 8))?;
+            a.xchg(dword_ptr(ecx), eax)?;
+            a.ret_1(4 * 2)
+        },
+        ("KERNEL32.DLL", "InterlockedExchangeAdd") => |a, _| {
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            a.mov(eax, dword_ptr(esp + 8))?;
+            a.lock().xadd(dword_ptr(ecx), eax)?;
+            a.ret_1(4 * 2)
+        },
+        ("KERNEL32.DLL", "InterlockedCompareExchange") => |a, _| {
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            a.mov(edx, dword_ptr(esp + 8))?;
+            a.mov(eax, dword_ptr(esp + 12))?;
+            a.lock().cmpxchg(dword_ptr(ecx), edx)?;
+            a.ret_1(4 * 3)
+        },
         _ => return None,
     })
 }
@@ -252,6 +286,60 @@ mod tests {
         let (codes, _) = both_paths(&pe, &["KERNEL32!TlsSetValue", "KERNEL32!GetCurrentThreadId"]);
         assert_eq!(codes[0] & 0xffff, 0x1235 + 87);
         assert_ne!(codes[0] >> 16, 0);
+    }
+
+    #[test]
+    fn interlocked_functions() {
+        let k = "KERNEL32.DLL";
+        let pe = PeBuilder::new()
+            .import(
+                k,
+                &[
+                    "ExitProcess",
+                    "InterlockedIncrement",
+                    "InterlockedDecrement",
+                    "InterlockedExchange",
+                    "InterlockedExchangeAdd",
+                    "InterlockedCompareExchange",
+                ],
+            )
+            .data(&[10, 0, 0, 0])
+            .build(|a, l| {
+                let imp = |f| dword_ptr(l.import(k, f));
+                let v = l.data;
+                a.push(v)?;
+                a.call(imp("InterlockedIncrement"))?; // 11 -> 11
+                a.mov(esi, eax)?;
+                a.push(v)?;
+                a.call(imp("InterlockedDecrement"))?; // 10 -> 10
+                a.imul_3(esi, esi, 100)?;
+                a.add(esi, eax)?; // 1110
+                a.push(5)?;
+                a.push(v)?;
+                a.call(imp("InterlockedExchangeAdd"))?; // returns 10, now 15
+                a.imul_3(esi, esi, 100)?;
+                a.add(esi, eax)?; // 111010
+                a.push(15)?; // comparand
+                a.push(40)?; // exchange
+                a.push(v)?;
+                a.call(imp("InterlockedCompareExchange"))?; // returns 15, now 40
+                a.add(esi, eax)?; // 111025
+                a.push(99)?;
+                a.push(98)?;
+                a.push(v)?;
+                a.call(imp("InterlockedCompareExchange"))?; // no match: returns 40
+                a.add(esi, eax)?; // 111065
+                a.push(7)?;
+                a.push(v)?;
+                a.call(imp("InterlockedExchange"))?; // returns 40, now 7
+                a.add(esi, eax)?; // 111105
+                a.add(esi, dword_ptr(v))?; // 111112
+                a.push(esi)?;
+                a.call(imp("ExitProcess"))?;
+                a.int3()
+            });
+        let (codes, _) = both_paths(&pe, &["KERNEL32!InterlockedCompareExchange"]);
+        assert_eq!(codes[0], 111_112);
     }
 
     /// Recursion, TryEnter, and a second thread that must wait for the owner.

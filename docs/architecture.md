@@ -79,13 +79,13 @@ diagnostic when called. COM vtable entries and system window procedures are inte
 thunks in the same images.
 
 Functions that Windows implements entirely in user mode (TLS slots, the current
-thread and process, the last error, uncontended critical sections) have *fast paths*
-(`fastpath.rs`): x86 code in the builtin image that the export points at. It handles
-the common case the way Windows does, from the TEB or with locked instructions, and
-jumps to the thunk for everything else, with the
-stack as on entry. Fast-path calls never trap, so they are missing from API counts
-and traces; while API tracing or API breakpoints are active, a flag in the shared
-user data page sends every fast path to its thunk.
+thread and process, the last error, uncontended critical sections, interlocked
+operations) have *fast paths* (`fastpath.rs`): x86 code in the builtin image that the
+export points at. It handles the common case the way Windows does, from the TEB or
+with locked instructions, and jumps to the thunk for everything else, with the stack
+as on entry. Fast-path calls never trap, so they are missing from API counts and
+traces; while API tracing or API breakpoints are active, a flag in the shared user
+data page sends every fast path to its thunk.
 
 ## Execution and the API boundary
 
