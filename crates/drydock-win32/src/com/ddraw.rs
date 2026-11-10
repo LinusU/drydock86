@@ -1859,6 +1859,42 @@ pub(crate) fn blit(s: &mut Session, dst: u32, dr: Rect, src: u32, sr: Rect, o: B
     if dw <= 0 || dh <= 0 {
         return Ok(());
     }
+    // An unstretched conversion without keys maps whole rows through the table.
+    if let Some(t) = &lut
+        && o.src_key.is_none()
+        && o.dst_key.is_none()
+        && !o.mirror_lr
+        && !o.mirror_ud
+        && sr.w() == dw
+        && sr.h() == dh
+        && !sp.fmt.is_packed()
+        && !dp.fmt.is_packed()
+    {
+        let (sb, db) = (sp.fmt.bytes_pp() as usize, dp.fmt.bytes_pp() as usize);
+        let x0 = (-dr.left).max(0);
+        let x1 = dw.min(dp.w as i32 - dr.left);
+        if x1 <= x0 {
+            return Ok(());
+        }
+        let n = (x1 - x0) as usize;
+        let mut row = vec![0u8; n * db];
+        for y in 0..dh {
+            let dy = dr.top + y;
+            if dy < 0 || dy >= dp.h as i32 {
+                continue;
+            }
+            let sy = (sr.top + y) as u32;
+            let srow_y = if sp.bottom_up { sp.h - 1 - sy } else { sy };
+            let start = (srow_y * sp.pitch) as usize + (sr.left + x0) as usize * sb;
+            let srow = &src_data[start..start + n * sb];
+            for (from, to) in srow.chunks_exact(sb).zip(row.chunks_exact_mut(db)) {
+                dp.fmt.set_raw(to, 0, t[sp.fmt.get_raw(from, 0) as usize]);
+            }
+            s.mem
+                .write(dp.row_addr(dy as u32) + (dr.left + x0) as u32 * db as u32, &row)?;
+        }
+        return Ok(());
+    }
     for y in 0..dh {
         let dy = dr.top + y;
         if dy < 0 || dy >= dp.h as i32 {
