@@ -983,12 +983,14 @@ fn lockable_pages(s: &Session, addr: u32, size: u32) -> Option<Vec<u32>> {
     let mut pages = Vec::new();
     let mut p = first as u64;
     while p < end {
-        let (_, pg, _) = s.mem.query(p as u32)?;
+        // Check a run of pages with the same state at a time.
+        let (_, pg, run) = s.mem.query(p as u32)?;
         if pg.state != PageState::Committed || pg.protect & 0xff == PAGE_NOACCESS || pg.protect & PAGE_GUARD != 0 {
             return None;
         }
-        pages.push(p as u32);
-        p += PAGE_SIZE as u64;
+        let stop = end.min(p + run as u64);
+        pages.extend((p..stop).step_by(PAGE_SIZE as usize).map(|q| q as u32));
+        p = stop;
     }
     Some(pages)
 }
