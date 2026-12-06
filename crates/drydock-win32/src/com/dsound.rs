@@ -1393,6 +1393,48 @@ fn l3_get_factor(s: &mut Session, which: u32) -> ApiResult {
     s.mem.write_f32(p, v)?;
     Ok(ApiRet::Ret(DS_OK))
 }
+fn l3_get_velocity(s: &mut Session) -> ApiResult {
+    let [_this, p] = s.args::<2>()?;
+    let v = s.com.dsound.listener.velocity;
+    write_vec3(s, p, v)?;
+    Ok(ApiRet::Ret(DS_OK))
+}
+
+/// GetAllParameters: the listener as a DS3DLISTENER.
+fn l3_get_all(s: &mut Session) -> ApiResult {
+    let [_this, p] = s.args::<2>()?;
+    if s.mem.read_u32(p)? < 64 {
+        return Ok(ApiRet::Ret(DSERR_INVALIDPARAM));
+    }
+    let l = s.com.dsound.listener;
+    write_vec3(s, p + 4, l.position)?;
+    write_vec3(s, p + 16, l.velocity)?;
+    write_vec3(s, p + 28, l.front)?;
+    write_vec3(s, p + 40, l.top)?;
+    s.mem.write_f32(p + 52, l.distance_factor)?;
+    s.mem.write_f32(p + 56, l.rolloff)?;
+    s.mem.write_f32(p + 60, l.doppler)?;
+    Ok(ApiRet::Ret(DS_OK))
+}
+
+/// SetAllParameters: replaces the listener from a DS3DLISTENER.
+fn l3_set_all(s: &mut Session) -> ApiResult {
+    let [_this, p, apply] = s.args::<3>()?;
+    if s.mem.read_u32(p)? < 64 {
+        return Ok(ApiRet::Ret(DSERR_INVALIDPARAM));
+    }
+    let v = Listener {
+        position: read_vec3(s, p + 4)?,
+        velocity: read_vec3(s, p + 16)?,
+        front: read_vec3(s, p + 28)?,
+        top: read_vec3(s, p + 40)?,
+        distance_factor: s.mem.read_f32(p + 52)?,
+        rolloff: s.mem.read_f32(p + 56)?,
+        doppler: s.mem.read_f32(p + 60)?,
+    };
+    listener_set(s, apply == 1, |l| *l = v)
+}
+
 fn l3_get_distance_factor(s: &mut Session) -> ApiResult {
     l3_get_factor(s, 0)
 }
@@ -1473,14 +1515,14 @@ pub static IDIRECTSOUND3DLISTENER: IfaceDef = IfaceDef {
         iunknown!()[0],
         iunknown!()[1],
         iunknown!()[2],
-        unimpl_method!("GetAllParameters", 2),
+        export!("GetAllParameters", 2, l3_get_all),
         export!("GetDistanceFactor", 2, l3_get_distance_factor),
         export!("GetDopplerFactor", 2, l3_get_doppler_factor),
         export!("GetOrientation", 3, l3_get_orientation),
         export!("GetPosition", 2, l3_get_position),
         export!("GetRolloffFactor", 2, l3_get_rolloff_factor),
-        unimpl_method!("GetVelocity", 2),
-        unimpl_method!("SetAllParameters", 3),
+        export!("GetVelocity", 2, l3_get_velocity),
+        export!("SetAllParameters", 3, l3_set_all),
         export!("SetDistanceFactor", 3, l3_set_distance_factor),
         export!("SetDopplerFactor", 3, l3_set_doppler_factor),
         export!("SetOrientation", 8, l3_set_orientation),
