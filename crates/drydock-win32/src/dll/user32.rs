@@ -3065,6 +3065,17 @@ pub(crate) fn message_box_a(s: &mut Session) -> ApiResult {
     let [hwnd, text, caption, style] = s.args::<4>()?;
     let text = s.read_str_opt(text)?.unwrap_or_default();
     let caption = s.read_str_opt(caption)?.unwrap_or_else(|| "Error".into());
+    message_box(s, hwnd, text, caption, style)
+}
+
+pub(crate) fn message_box_w(s: &mut Session) -> ApiResult {
+    let [hwnd, text, caption, style] = s.args::<4>()?;
+    let text = s.read_wstr_opt(text)?.unwrap_or_default();
+    let caption = s.read_wstr_opt(caption)?.unwrap_or_else(|| "Error".into());
+    message_box(s, hwnd, text, caption, style)
+}
+
+fn message_box(s: &mut Session, hwnd: u32, text: String, caption: String, style: u32) -> ApiResult {
     let id = s.user.next_dialog;
     s.user.next_dialog += 1;
     // Default button: first button of the type, or the one selected by MB_DEFBUTTONn.
@@ -3466,6 +3477,7 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("MapVirtualKeyA", 2, map_virtual_key_a),
     export!("MapWindowPoints", 4, map_window_points),
     export!("MessageBoxA", 4, message_box_a),
+    export!("MessageBoxW", 4, message_box_w),
     export!("MoveWindow", 6, move_window),
     export!("MsgWaitForMultipleObjects", 5, msg_wait_for_multiple_objects),
     export!("OffsetRect", 3, offset_rect),
