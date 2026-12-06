@@ -699,7 +699,7 @@ fn close_handle(s: &mut Session) -> ApiResult {
 }
 
 /// Run the side effects of destroying an object whose last reference went away.
-fn destroy_object(s: &mut Session, obj: KObj) {
+pub(crate) fn destroy_object(s: &mut Session, obj: KObj) {
     match obj {
         KObj::File(f) => {
             if f.delete_on_close {

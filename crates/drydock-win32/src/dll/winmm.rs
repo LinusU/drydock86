@@ -37,6 +37,9 @@ pub struct MmState {
     pub next_acm: u32,
     #[serde(default)]
     pub wave: crate::dll::waveout::WaveState,
+    /// Open mmio files by handle.
+    #[serde(default)]
+    pub mmio: std::collections::BTreeMap<u32, crate::dll::mmio::MmioFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +62,7 @@ impl Default for MmState {
             acm: Default::default(),
             next_acm: 1,
             wave: Default::default(),
+            mmio: Default::default(),
         }
     }
 }

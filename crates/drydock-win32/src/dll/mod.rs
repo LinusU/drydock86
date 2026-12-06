@@ -16,6 +16,7 @@ pub mod kernel32_misc;
 pub mod kernel32_nls;
 pub mod menu;
 pub mod misc;
+pub mod mmio;
 pub mod msacm32;
 pub mod msvfw32;
 pub mod shell32_folders;
@@ -75,7 +76,12 @@ pub static BUILTINS: &[BuiltinDll] = &[
         advapi32::ADVAPI32_EXPORTS,
         advapi32_crypt::ADVAPI32_CRYPT_EXPORTS
     ),
-    dll!("WINMM.DLL", winmm::WINMM_EXPORTS, waveout::WAVEOUT_EXPORTS),
+    dll!(
+        "WINMM.DLL",
+        winmm::WINMM_EXPORTS,
+        waveout::WAVEOUT_EXPORTS,
+        mmio::MMIO_EXPORTS
+    ),
     dll!(
         "SHELL32.DLL",
         misc::SHELL32_EXPORTS,
