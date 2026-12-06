@@ -16,6 +16,7 @@ pub mod kernel32_misc;
 pub mod kernel32_nls;
 pub mod menu;
 pub mod misc;
+pub mod midi;
 pub mod mmio;
 pub mod msacm32;
 pub mod msvfw32;
@@ -80,7 +81,8 @@ pub static BUILTINS: &[BuiltinDll] = &[
         "WINMM.DLL",
         winmm::WINMM_EXPORTS,
         waveout::WAVEOUT_EXPORTS,
-        mmio::MMIO_EXPORTS
+        mmio::MMIO_EXPORTS,
+        midi::MIDI_EXPORTS
     ),
     dll!(
         "SHELL32.DLL",
