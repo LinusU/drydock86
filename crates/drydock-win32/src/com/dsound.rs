@@ -147,7 +147,11 @@ pub struct DSoundGlobal {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DSoundObj {}
+pub struct DSoundObj {
+    /// Created through CoCreateInstance and not yet given a device by Initialize.
+    #[serde(default)]
+    pub uninitialized: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DsBuffer {
@@ -592,7 +596,7 @@ fn ds_new(s: &mut Session) -> u32 {
         }
         s.com.dsound.speaker = 0x0004; // DSSPEAKER_STEREO
     }
-    s.com_new(ComKind::DSound(DSoundObj {}))
+    s.com_new(ComKind::DSound(DSoundObj { uninitialized: false }))
 }
 
 fn direct_sound_create(s: &mut Session) -> ApiResult {
@@ -600,11 +604,8 @@ fn direct_sound_create(s: &mut Session) -> ApiResult {
     if outer != 0 {
         return Ok(ApiRet::Ret(0x8004_0110));
     }
-    if guid_p != 0 {
-        let g = s.read_guid(guid_p)?;
-        if g != [0u8; 16] && g != DEVICE_GUID {
-            return Ok(ApiRet::Ret(0x8878_0078)); // DSERR_NODRIVER
-        }
+    if !known_device(s, guid_p)? {
+        return Ok(ApiRet::Ret(DSERR_NODRIVER));
     }
     let id = ds_new(s);
     s.out_iface(pp, id, &IDIRECTSOUND)?;
@@ -616,9 +617,26 @@ pub fn create_via_com(s: &mut Session, iid: &Guid, ppv: u32) -> ApiResult {
         return Ok(ApiRet::Ret(E_NOINTERFACE));
     }
     let id = ds_new(s);
+    if let Some(ComKind::DSound(d)) = s.com_obj_mut(id).map(|o| &mut o.kind) {
+        d.uninitialized = true;
+    }
     s.out_iface(ppv, id, &IDIRECTSOUND)?;
     Ok(ApiRet::Ret(S_OK))
 }
+
+const DSERR_NODRIVER: u32 = 0x8878_0078;
+
+/// Whether a device GUID pointer names the one playback device: NULL, the
+/// zero GUID, DSDEVID_DefaultPlayback, or the GUID DirectSoundEnumerate reports.
+fn known_device(s: &mut Session, guid_p: u32) -> Result<bool, ApiError> {
+    if guid_p == 0 {
+        return Ok(true);
+    }
+    let g = s.read_guid(guid_p)?;
+    Ok(g == [0u8; 16] || g == DEVICE_GUID || g == DSDEVID_DEFAULT_PLAYBACK)
+}
+
+const DSDEVID_DEFAULT_PLAYBACK: Guid = guid("def00000-9c6d-47ed-aaf1-4dda8f2b5c03");
 
 const DEVICE_GUID: Guid = guid("bd6dd71a-3deb-11d1-b171-00c04fc20000");
 
@@ -799,8 +817,23 @@ fn ds_set_speaker_config(s: &mut Session) -> ApiResult {
 fn ds_ok(_s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(DS_OK))
 }
-fn ds_initialize(_s: &mut Session) -> ApiResult {
-    Ok(ApiRet::Ret(DSERR_ALREADYINITIALIZED))
+/// Initialize: gives an object made through CoCreateInstance its device.
+fn ds_initialize(s: &mut Session) -> ApiResult {
+    let [_this, guid_p] = s.args::<2>()?;
+    let id = s.this_obj()?;
+    let Some(ComKind::DSound(d)) = s.com_obj_mut(id).map(|o| &o.kind) else {
+        return Err(ApiError::Fatal("not a DirectSound object".into()));
+    };
+    if !d.uninitialized {
+        return Ok(ApiRet::Ret(DSERR_ALREADYINITIALIZED));
+    }
+    if !known_device(s, guid_p)? {
+        return Ok(ApiRet::Ret(DSERR_NODRIVER));
+    }
+    if let Some(ComKind::DSound(d)) = s.com_obj_mut(id).map(|o| &mut o.kind) {
+        d.uninitialized = false;
+    }
+    Ok(ApiRet::Ret(DS_OK))
 }
 
 // ---------------------------------------------------------------- IDirectSoundBuffer
