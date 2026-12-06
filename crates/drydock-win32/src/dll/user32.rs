@@ -2655,6 +2655,11 @@ fn get_cursor_pos(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(1))
 }
 
+/// The double-click interval, in milliseconds: the Windows default.
+fn get_double_click_time(_s: &mut Session) -> ApiResult {
+    Ok(ApiRet::Ret(500))
+}
+
 fn set_cursor_pos(s: &mut Session) -> ApiResult {
     let [x, y] = s.args::<2>()?;
     let (mut x, mut y) = (x as i32, y as i32);
@@ -3443,6 +3448,7 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("GetCursorPos", 1, get_cursor_pos),
     export!("GetDC", 1, crate::dll::gdi32::get_dc),
     export!("GetDesktopWindow", 0, get_desktop_window),
+    export!("GetDoubleClickTime", 0, get_double_click_time),
     export!("GetFocus", 0, get_focus),
     export!("GetForegroundWindow", 0, get_foreground_window),
     export!("GetKeyNameTextA", 3, get_key_name_text_a),
