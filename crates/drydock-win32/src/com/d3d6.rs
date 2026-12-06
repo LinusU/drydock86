@@ -180,6 +180,76 @@ pub(super) fn enum_devices(s: &mut Session, size: usize) -> ApiResult {
     enum_callbacks(cb, items, 0, D3D_OK)
 }
 
+/// IDirect3D2/3::FindDevice: the first device that matches a D3DFINDDEVICESEARCH.
+pub(super) fn d3_find_device(s: &mut Session) -> ApiResult {
+    let [_this, search, result] = s.args::<3>()?;
+    let g = |o: u32| s.mem.read_u32(search + o);
+    let (flags, hardware, model) = (g(4)?, g(8)?, g(12)?);
+    let want_guid = s.read_guid(search + 16)?;
+    let caps: Vec<u32> = (0..14).map(|i| g(36 + 4 * i)).collect::<Result<_, _>>()?;
+    let rsize = s.mem.read_u32(result)? as usize;
+    if rsize < 20 {
+        return Ok(ApiRet::Ret(D3DERR_INVALIDCALL));
+    }
+    let dsize = ((rsize - 20) / 2).min(252);
+    // HAL first: a search without constraints finds the hardware device.
+    for (guid, hal) in [(IID_HAL_DEVICE, true), (IID_RGB_DEVICE, false)] {
+        let desc = device_desc6(hal, true);
+        let d = |o: usize| u32::from_le_bytes(desc[o..o + 4].try_into().unwrap());
+        if flags & 0x4 != 0 && (hardware != 0) != hal {
+            continue;
+        }
+        if flags & 0x2 != 0 && want_guid != guid {
+            continue;
+        }
+        if flags & 0x1 != 0 && d(8) & model == 0 {
+            continue;
+        }
+        // D3DFDS_TRIANGLES / D3DFDS_LINES select the primitive caps that the
+        // D3DFDS_*CAPS flags are compared against.
+        let base = if flags & 0x8 != 0 {
+            Some(100)
+        } else if flags & 0x10 != 0 {
+            Some(44)
+        } else {
+            None
+        };
+        if let Some(base) = base {
+            let fields: [(u32, usize); 11] = [
+                (0x20, 1),
+                (0x40, 2),
+                (0x80, 3),
+                (0x100, 6),
+                (0x200, 4),
+                (0x400, 5),
+                (0x800, 7),
+                (0x1000, 8),
+                (0x2000, 9),
+                (0x4000, 10),
+                (0x8000, 11),
+            ];
+            if fields
+                .iter()
+                .any(|&(f, i)| flags & f != 0 && d(base + 4 * i) & caps[i] != caps[i])
+            {
+                continue;
+            }
+        }
+        let mut out = Vec::with_capacity(rsize);
+        out.extend_from_slice(&(rsize as u32).to_le_bytes());
+        out.extend_from_slice(&guid);
+        for mut x in [device_desc6(true, hal), device_desc6(hal, true)] {
+            x.truncate(dsize);
+            x[0..4].copy_from_slice(&(dsize as u32).to_le_bytes());
+            out.extend_from_slice(&x);
+        }
+        out.resize(rsize, 0);
+        s.mem.write(result, &out)?;
+        return Ok(ApiRet::Ret(D3D_OK));
+    }
+    Ok(ApiRet::Ret(super::ddraw::dderr(255))) // DDERR_NOTFOUND
+}
+
 pub(super) fn no_aggregation(s: &mut Session, pp: u32, outer: u32) -> Result<Option<u32>, ApiError> {
     if outer != 0 {
         if pp != 0 {
@@ -1127,7 +1197,7 @@ pub static IDIRECT3D3: IfaceDef = IfaceDef {
         export!("CreateLight", 3, d3_create_light),
         export!("CreateMaterial", 3, d3_create_material),
         export!("CreateViewport", 3, d3_create_viewport),
-        unimpl_method!("FindDevice", 3),
+        export!("FindDevice", 3, d3_find_device),
         export!("CreateDevice", 5, d3_create_device),
         export!("CreateVertexBuffer", 5, d3_create_vertex_buffer),
         export!("EnumZBufferFormats", 4, d3d_enum_zbuffer_formats),

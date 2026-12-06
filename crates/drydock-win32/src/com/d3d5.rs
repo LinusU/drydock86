@@ -131,7 +131,7 @@ pub static IDIRECT3D2: IfaceDef = IfaceDef {
         export!("CreateLight", 3, d3_create_light),
         export!("CreateMaterial", 3, d3_create_material),
         export!("CreateViewport", 3, d3_create_viewport),
-        unimpl_method!("FindDevice", 3),
+        export!("FindDevice", 3, d3_find_device),
         export!("CreateDevice", 4, d3_create_device),
     ],
 };
