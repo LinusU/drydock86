@@ -172,6 +172,9 @@ pub struct ProcessState {
     /// Pages locked with VirtualLock.
     #[serde(default)]
     pub locked_pages: std::collections::BTreeSet<u32>,
+    /// Mapped views of file-mapping objects, by base address.
+    #[serde(default)]
+    pub views: std::collections::BTreeMap<u32, crate::dll::kernel32_mapping::View>,
     pub env: Vec<(String, String)>,
 }
 
