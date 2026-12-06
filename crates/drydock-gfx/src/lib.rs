@@ -322,7 +322,8 @@ impl PendingReadback {
 pub struct Renderer {
     pub gpu: Arc<Gpu>,
     textures: HashMap<u32, Tex>,
-    pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
+    /// Keyed by the pipeline state and whether the pass has a depth buffer.
+    pipelines: HashMap<(PipeKey, bool), wgpu::RenderPipeline>,
     samplers: HashMap<SamplerKey, wgpu::Sampler>,
     shader: wgpu::ShaderModule,
     /// The same shader with flat-interpolated vertex colours.
@@ -974,7 +975,7 @@ impl Renderer {
         if !has_depth {
             kk.depth = None;
         }
-        if let Some(p) = self.pipelines.get(&kk) {
+        if let Some(p) = self.pipelines.get(&(kk, has_depth)) {
             return p.clone();
         }
         let blend = kk.blend.map(|b| wgpu::BlendState {
@@ -1091,7 +1092,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        self.pipelines.insert(kk, p.clone());
+        self.pipelines.insert((kk, has_depth), p.clone());
         p
     }
 

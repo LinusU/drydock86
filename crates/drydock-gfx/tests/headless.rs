@@ -336,3 +336,55 @@ fn flat_shading_takes_the_first_vertex_colour() {
         }
     }
 }
+
+#[test]
+fn depth_disabled_draws_work_with_and_without_a_depth_buffer() {
+    let Some(g) = gpu() else { return };
+    let mut r = Renderer::new(g);
+    r.ensure_texture(1, 4, 4, 1, TexFormat::Color);
+    r.upload(1, 0, 4, 4, &[0u8; 64]);
+    r.ensure_texture(2, 4, 4, 1, TexFormat::Depth);
+    r.clear(1, Some(2), [0, 0, 4, 4], None, Some(1.0));
+    let u = base_uniforms(4.0, 4.0);
+    let key = PipeKey {
+        topology: Topology::Triangles,
+        blend: None,
+        depth: None,
+        cull: 1,
+        color_write: true,
+        flat: false,
+    };
+    let vp = Viewport {
+        x: 0.0,
+        y: 0.0,
+        w: 4.0,
+        h: 4.0,
+        min_z: 0.0,
+        max_z: 1.0,
+    };
+    let quad = |c: [u8; 4]| {
+        [
+            tl(-0.5, -0.5, 0.5, c),
+            tl(3.5, -0.5, 0.5, c),
+            tl(-0.5, 3.5, 0.5, c),
+            tl(3.5, 3.5, 0.5, c),
+        ]
+    };
+    // The same pipeline key, first in a pass without a depth buffer, then in one with.
+    for (depth, c) in [(None, [255, 0, 0, 255]), (Some(2), [0, 255, 0, 255])] {
+        r.draw(
+            1,
+            depth,
+            key,
+            &u,
+            &quad(c),
+            &[0, 1, 2, 2, 1, 3],
+            [None, None],
+            [SamplerKey::default(); 2],
+            vp,
+            [0, 0, 4, 4],
+        );
+        let (_, _, px) = r.readback(1).unwrap();
+        assert_eq!(&px[0..3], &c[0..3]);
+    }
+}
