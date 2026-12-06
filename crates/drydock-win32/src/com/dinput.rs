@@ -248,7 +248,8 @@ pub(super) fn new_device(kind: DevKind) -> DiDevice {
     DiDevice {
         kind,
         acquired: false,
-        coop: 0,
+        // DISCL_NONEXCLUSIVE | DISCL_BACKGROUND until the application sets a level.
+        coop: 0x2 | 0x8,
         hwnd: 0,
         format: Vec::new(),
         data_size: 0,
@@ -482,6 +483,15 @@ fn dev_set_data_format(s: &mut Session) -> ApiResult {
 fn dev_set_cooperative_level(s: &mut Session) -> ApiResult {
     let [_this, hwnd, flags] = s.args::<3>()?;
     let (id, _d) = dev_self(s)?;
+    // Exactly one of EXCLUSIVE/NONEXCLUSIVE and one of FOREGROUND/BACKGROUND.
+    if !matches!(flags & 0x3, 1 | 2) || !matches!(flags & 0xc, 4 | 8) || flags & !0x1f != 0 {
+        return Ok(ApiRet::Ret(DIERR_INVALIDPARAM));
+    }
+    // Foreground access needs a window; without one the call fails and the device
+    // keeps its previous level.
+    if (hwnd == 0 && flags & 0x4 != 0) || (hwnd != 0 && s.window(hwnd).is_none()) {
+        return Ok(ApiRet::Ret(E_HANDLE));
+    }
     let dm = dev_mut(s, id);
     dm.coop = flags;
     dm.hwnd = hwnd;
