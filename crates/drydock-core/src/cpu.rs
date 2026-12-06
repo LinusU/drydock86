@@ -85,6 +85,12 @@ pub struct HookState {
     code_pages: Vec<u64>,
     pub breakpoints: FxHashMap<u32, unicorn_engine::UcHookId>,
     pub skip_breakpoint: Option<u32>,
+    /// A watched access that happened: the stop is reported at the next instruction
+    /// boundary, once the accessing instruction has completed.
+    pending_watch: Option<Stop>,
+    /// Hook on every instruction that reports `pending_watch` (installed with the
+    /// first watchpoint).
+    watch_step_hook: Option<unicorn_engine::UcHookId>,
     /// Virtual time (ns) corresponding to `tsc_insn_base`.
     pub tsc_time_base_ns: u64,
     pub tsc_insn_base: u64,
@@ -251,6 +257,8 @@ impl Cpu {
             code_pages: vec![0; 1 << 14],
             breakpoints: FxHashMap::default(),
             skip_breakpoint: None,
+            pending_watch: None,
+            watch_step_hook: None,
             tsc_time_base_ns: 0,
             tsc_insn_base: 0,
             ns_per_insn_num: 1,
@@ -591,6 +599,10 @@ impl Cpu {
         let res = self.uc.emu_start(eip as u64, 0xffff_fff0, 0, 0);
         let st = self.uc.get_data_mut();
         st.skip_breakpoint = None;
+        // A watched access by the slice's last instruction.
+        if st.stop.is_none() {
+            st.stop = st.pending_watch.take();
+        }
         if let Some(s) = st.stop.take() {
             return Ok(s);
         }
@@ -764,23 +776,39 @@ impl Cpu {
                 addr as u64,
                 addr as u64 + len.max(1) as u64 - 1,
                 |uc, mt, a, size, _| {
+                    // Stopping here would leave EIP on the accessing instruction, and
+                    // resuming would run it again (a second increment, say); the
+                    // stop waits for the next instruction boundary instead.
                     let eip = uc.reg_read(R::EIP).unwrap_or(0) as u32;
                     let st = uc.get_data_mut();
-                    if st.stop.is_none() {
-                        st.stop = Some(Stop::Watchpoint {
+                    if st.pending_watch.is_none() {
+                        st.pending_watch = Some(Stop::Watchpoint {
                             addr: a as u32,
                             size: size as u32,
                             write: mt == MemType::WRITE,
                             eip,
                         });
                     }
-                    let _ = uc.emu_stop();
                     true
                 },
             )
             .map_err(uc_err)?;
-        // Code translated without memory hooks lacks the per-access stop check that
-        // makes the watchpoint stop right after the access; retranslate.
+        if self.uc.get_data().watch_step_hook.is_none() {
+            let step = self
+                .uc
+                .add_code_hook(1, 0, |uc, _, _| {
+                    let st = uc.get_data_mut();
+                    if let Some(w) = st.pending_watch.take() {
+                        if st.stop.is_none() {
+                            st.stop = Some(w);
+                        }
+                        let _ = uc.emu_stop();
+                    }
+                })
+                .map_err(uc_err)?;
+            self.uc.get_data_mut().watch_step_hook = Some(step);
+        }
+        // Code translated without the hooks never calls them; retranslate.
         self.flush_all_code()?;
         Ok(id)
     }

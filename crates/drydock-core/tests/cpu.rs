@@ -363,3 +363,32 @@ fn write_watchpoint_stops_right_after_the_store() {
         s => panic!("{s:?}"),
     }
 }
+
+/// The stop comes after the watched instruction completes, so resuming does not
+/// run it again.
+#[test]
+fn watchpoint_resumes_after_the_accessing_instruction() {
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.inc(dword_ptr(STACK - 0x100)).unwrap();
+    a.mov(ebx, 1).unwrap();
+    a.int(0x2e).unwrap();
+    let code = a.assemble(CODE as u64).unwrap();
+    let mut m = machine(&code);
+    m.mem.write_force(STACK - 0x100, &5u32.to_le_bytes()).unwrap();
+    m.cpu.add_watchpoint(STACK - 0x100, 4, true, false).unwrap();
+    let val = |m: &M| {
+        let mut b = [0u8; 4];
+        m.mem.read(STACK - 0x100, &mut b).unwrap();
+        u32::from_le_bytes(b)
+    };
+    match m.run() {
+        Stop::Watchpoint { eip, .. } => assert_eq!(eip, CODE),
+        s => panic!("{s:?}"),
+    }
+    assert_eq!(val(&m), 6);
+    assert_ne!(m.cpu.eip(), CODE, "stopped after the increment");
+    assert_eq!(m.cpu.reg(Reg::EBX), 0);
+    assert!(matches!(m.run(), Stop::ApiTrap { .. }));
+    assert_eq!(val(&m), 6, "the increment ran once");
+    assert_eq!(m.cpu.reg(Reg::EBX), 1);
+}
