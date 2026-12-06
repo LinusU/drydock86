@@ -116,6 +116,7 @@ pub enum ComKind {
     ClassFactory(Guid),
     DMusic(dmusic::DmKind),
     DPlayLobby,
+    DPlay,
     Viewport3(Box<d3d6::Viewport3>),
     Material3(d3d6::Material3),
     Light3(Box<d3d6::Light3>),
@@ -302,6 +303,12 @@ pub static ALL_IFACES: &[&IfaceDef] = &[
     &dplay::IDIRECTPLAYLOBBY,
     &dplay::IDIRECTPLAYLOBBY2,
     &dplay::IDIRECTPLAYLOBBY3,
+    &dplay::IDIRECTPLAY2,
+    &dplay::IDIRECTPLAY2A,
+    &dplay::IDIRECTPLAY3,
+    &dplay::IDIRECTPLAY3A,
+    &dplay::IDIRECTPLAY4,
+    &dplay::IDIRECTPLAY4A,
     &dmusic::IDIRECTMUSIC,
     &dmusic::IDIRECTMUSIC2,
     &dmusic::IDIRECTMUSICPORT,
@@ -378,6 +385,7 @@ fn supported(kind: &ComKind) -> Vec<&'static IfaceDef> {
         ComKind::ClassFactory(_) => vec![&ole::ICLASSFACTORY],
         ComKind::DMusic(k) => dmusic::supported(k),
         ComKind::DPlayLobby => dplay::LOBBY_IFACES.to_vec(),
+        ComKind::DPlay => dplay::DPLAY_IFACES.to_vec(),
     }
 }
 

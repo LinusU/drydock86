@@ -45,6 +45,9 @@ fn co_create_instance(s: &mut Session) -> ApiResult {
     if let Some(r) = super::dmusic::create_via_com(s, &clsid, &iid, ppv) {
         return r;
     }
+    if clsid == super::dplay::CLSID_DIRECTPLAY {
+        return super::dplay::create_dplay_via_com(s, &iid, ppv);
+    }
     if clsid == super::dplay::CLSID_DIRECTPLAYLOBBY {
         return super::dplay::create_via_com(s, &iid, ppv);
     }
