@@ -1844,6 +1844,7 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("CompareStringA", 6, compare_string_a),
     export!("CompareStringW", 6, compare_string_w),
     export!("CopyFileA", 3, copy_file_a),
+    export!("OpenFile", 3, crate::dll::kernel32_file::open_file),
     export!("OpenMutexA", 3, open_mutex_a),
     export!("OutputDebugStringA", 1, output_debug_string_a),
     export!("PulseEvent", 1, pulse_event),

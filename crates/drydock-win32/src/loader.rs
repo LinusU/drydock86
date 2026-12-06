@@ -407,6 +407,12 @@ fn read_guest_file(s: &mut Session, p: &GuestPath) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// The directory of the process's executable.
+pub fn exe_dir(s: &Session) -> Option<GuestPath> {
+    let exe = s.modules.list.values().find(|m| m.is_exe)?;
+    vfs::normalize(&exe.path, &s.cwd())?.parent()
+}
+
 /// Locate a DLL through the search policy. Returns the guest path.
 pub fn search_dll(s: &Session, name: &str) -> Option<GuestPath> {
     let cwd = s.process.cwd.clone().unwrap_or(GuestPath {
@@ -423,12 +429,7 @@ pub fn search_dll(s: &Session, name: &str) -> Option<GuestPath> {
         return s.vfs.attributes(&p).ok().map(|_| p);
     }
     let mut dirs = Vec::new();
-    if let Some(exe) = s.modules.list.values().find(|m| m.is_exe)
-        && let Some(p) = vfs::normalize(&exe.path, &cwd)
-        && let Some(d) = p.parent()
-    {
-        dirs.push(d);
-    }
+    dirs.extend(exe_dir(s));
     for d in [&s.config.windows.system_dir, &s.config.windows.windows_dir] {
         if let Some(p) = vfs::normalize(d, &cwd) {
             dirs.push(p);

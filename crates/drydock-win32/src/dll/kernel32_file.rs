@@ -376,6 +376,97 @@ pub fn set_file_attributes_a(s: &mut Session) -> ApiResult {
     }
 }
 
+/// OpenFile: the 16-bit-era file API. The name is searched for in the application
+/// directory, the current directory and the system and Windows directories unless
+/// it has a directory part; the OFSTRUCT receives the full path or the error.
+pub fn open_file(s: &mut Session) -> ApiResult {
+    const OF_PARSE: u32 = 0x100;
+    const OF_DELETE: u32 = 0x200;
+    const OF_CREATE: u32 = 0x1000;
+    const OF_EXIST: u32 = 0x4000;
+    const HFILE_ERROR: u32 = 0xffff_ffff;
+    let [name, of, style] = s.args::<3>()?;
+    let name = s.read_str(name)?;
+    let cwd = s.cwd();
+    let found = if name.contains(['\\', '/', ':']) || style & (OF_PARSE | OF_CREATE) != 0 {
+        s.guest_path(&name)
+    } else {
+        let mut dirs: Vec<GuestPath> = crate::loader::exe_dir(s).into_iter().collect();
+        dirs.push(cwd.clone());
+        for d in [&s.config.windows.system_dir, &s.config.windows.windows_dir] {
+            dirs.extend(vfs::normalize(d, &cwd));
+        }
+        dirs.iter()
+            .map(|d| d.join(&name))
+            .find(|p| s.vfs.attributes(p).is_ok())
+            .or_else(|| s.guest_path(&name))
+    };
+    // OFSTRUCT: cBytes, fFixedDisk, nErrCode, two reserved words, szPathName[128].
+    let write_of = |s: &mut Session, err: u32, path: &str| -> Result<(), ApiError> {
+        let mut b = vec![0u8; 136];
+        b[0] = 136;
+        b[1] = 1;
+        b[2..4].copy_from_slice(&(err as u16).to_le_bytes());
+        let enc = crate::strings::encode_ansi(path);
+        let n = enc.len().min(127);
+        b[8..8 + n].copy_from_slice(&enc[..n]);
+        Ok(s.mem.write(of, &b)?)
+    };
+    let Some(p) = found else {
+        write_of(s, 3, "")?;
+        s.set_last_error(3);
+        return Ok(ApiRet::Ret(HFILE_ERROR));
+    };
+    let full = p.display();
+    if style & OF_PARSE != 0 {
+        write_of(s, 0, &full)?;
+        return Ok(ApiRet::Ret(0));
+    }
+    if style & OF_DELETE != 0 {
+        return Ok(ApiRet::Ret(match s.vfs.delete(&p) {
+            Ok(()) => {
+                write_of(s, 0, &full)?;
+                1
+            }
+            Err(e) => {
+                vfs_err(s, e);
+                let err = s.last_error();
+                write_of(s, err, &full)?;
+                HFILE_ERROR
+            }
+        }));
+    }
+    let (read, write) = match style & 3 {
+        1 => (false, true),
+        2 => (true, true),
+        _ => (true, false),
+    };
+    let disp = if style & OF_CREATE != 0 {
+        Disposition::CreateAlways
+    } else {
+        Disposition::OpenExisting
+    };
+    let now = s.filetime_now();
+    match s.vfs.open(&p, read || style & OF_EXIST != 0, write, disp, now) {
+        Ok((f, _)) => {
+            write_of(s, 0, &full)?;
+            s.set_last_error(0);
+            if style & OF_EXIST != 0 {
+                // The file is closed again; success is reported as TRUE.
+                return Ok(ApiRet::Ret(1));
+            }
+            let (h, _) = s.objects.create_handle(KObj::File(f), None);
+            Ok(ApiRet::Ret(h))
+        }
+        Err(e) => {
+            vfs_err(s, e);
+            let err = s.last_error();
+            write_of(s, err, &full)?;
+            Ok(ApiRet::Ret(HFILE_ERROR))
+        }
+    }
+}
+
 pub fn delete_file_a(s: &mut Session) -> ApiResult {
     let [p] = s.args::<1>()?;
     let name = s.read_str(p)?;
