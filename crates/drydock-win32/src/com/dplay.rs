@@ -109,6 +109,53 @@ pub static IDIRECTPLAYLOBBY3A: IfaceDef = IfaceDef {
     methods: &LOBBY_METHODS,
 };
 
-pub static LOBBY_IFACES: &[&IfaceDef] = &[&IDIRECTPLAYLOBBYA, &IDIRECTPLAYLOBBY2A, &IDIRECTPLAYLOBBY3A];
+// The Unicode interfaces have the same methods; none of the implemented ones takes
+// strings.
+pub static IDIRECTPLAYLOBBY: IfaceDef = IfaceDef {
+    name: "IDirectPlayLobby",
+    iid: guid("af465c71-9588-11cf-a020-00aa006157ac"),
+    module: "DPLAYX.DLL",
+    methods: LOBBY_METHODS.split_at(14).0,
+};
+
+pub static IDIRECTPLAYLOBBY2: IfaceDef = IfaceDef {
+    name: "IDirectPlayLobby2",
+    iid: guid("0194c220-a303-11d0-9c4f-00a0c905425e"),
+    module: "DPLAYX.DLL",
+    methods: LOBBY_METHODS.split_at(15).0,
+};
+
+pub static IDIRECTPLAYLOBBY3: IfaceDef = IfaceDef {
+    name: "IDirectPlayLobby3",
+    iid: guid("2db72490-652c-11d1-a7a8-0000f803abfc"),
+    module: "DPLAYX.DLL",
+    methods: &LOBBY_METHODS,
+};
+
+pub static LOBBY_IFACES: &[&IfaceDef] = &[
+    &IDIRECTPLAYLOBBYA,
+    &IDIRECTPLAYLOBBY2A,
+    &IDIRECTPLAYLOBBY3A,
+    &IDIRECTPLAYLOBBY,
+    &IDIRECTPLAYLOBBY2,
+    &IDIRECTPLAYLOBBY3,
+];
+
+pub const CLSID_DIRECTPLAYLOBBY: Guid = guid("2fe8f810-b2a5-11d0-a787-0000f803abfc");
+
+/// CoCreateInstance of CLSID_DirectPlayLobby.
+pub fn create_via_com(s: &mut Session, iid: &Guid, ppv: u32) -> ApiResult {
+    let def = if *iid == IID_IUNKNOWN {
+        Some(&IDIRECTPLAYLOBBYA)
+    } else {
+        LOBBY_IFACES.iter().copied().find(|d| d.iid == *iid)
+    };
+    let Some(def) = def else {
+        return Ok(ApiRet::Ret(E_NOINTERFACE));
+    };
+    let id = s.com_new(ComKind::DPlayLobby);
+    s.out_iface(ppv, id, def)?;
+    Ok(ApiRet::Ret(S_OK))
+}
 
 pub static DPLAYX_LOBBY_EXPORTS: &[ExportDef] = &[export!("DirectPlayLobbyCreateA" @ 4, 5, direct_play_lobby_create_a)];
