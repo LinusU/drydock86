@@ -228,6 +228,8 @@ pub struct PipeKey {
     /// 1 = none, 2 = cull clockwise, 3 = cull counter-clockwise (screen space).
     pub cull: u32,
     pub color_write: bool,
+    /// Flat shading: each primitive takes the colours of its first vertex.
+    pub flat: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -323,6 +325,8 @@ pub struct Renderer {
     pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
     samplers: HashMap<SamplerKey, wgpu::Sampler>,
     shader: wgpu::ShaderModule,
+    /// The same shader with flat-interpolated vertex colours.
+    shader_flat: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
     ubo_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
@@ -427,12 +431,28 @@ fn address(a: u32) -> wgpu::AddressMode {
     }
 }
 
+/// The fixed-function shader with the vertex colours interpolated flat (WGSL takes
+/// the value of a primitive's first vertex).
+fn flat_source() -> String {
+    let src = include_str!("ff.wgsl");
+    let out = src.replace(
+        "@location(0) diffuse: vec4<f32>,\n    @location(1) specular",
+        "@location(0) @interpolate(flat) diffuse: vec4<f32>,\n    @location(1) @interpolate(flat) specular",
+    );
+    assert_ne!(out, src, "VOut colour fields not found");
+    out
+}
+
 impl Renderer {
     pub fn new(gpu: Arc<Gpu>) -> Renderer {
         let d = &gpu.device;
         let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fixed-function"),
             source: wgpu::ShaderSource::Wgsl(include_str!("ff.wgsl").into()),
+        });
+        let shader_flat = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fixed-function flat"),
+            source: wgpu::ShaderSource::Wgsl(flat_source().into()),
         });
         let ubo_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ubo"),
@@ -513,6 +533,7 @@ impl Renderer {
             pipelines: HashMap::new(),
             samplers: HashMap::new(),
             shader,
+            shader_flat,
             layout,
             ubo_layout,
             tex_layout,
@@ -662,6 +683,7 @@ impl Renderer {
             }),
             cull: 1,
             color_write: color.is_some(),
+            flat: false,
         };
         let vp = Viewport {
             x: 0.0,
@@ -1027,11 +1049,12 @@ impl Renderer {
         } else {
             None
         };
+        let shader = if kk.flat { &self.shader_flat } else { &self.shader };
         let p = self.gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("ff"),
             layout: Some(&self.layout),
             vertex: wgpu::VertexState {
-                module: &self.shader,
+                module: shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
@@ -1052,7 +1075,7 @@ impl Renderer {
             depth_stencil,
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &self.shader,
+                module: shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {

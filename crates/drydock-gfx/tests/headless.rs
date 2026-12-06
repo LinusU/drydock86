@@ -51,6 +51,7 @@ fn pretransformed_quad_covers_exact_pixels() {
         depth: None,
         cull: 1,
         color_write: true,
+        flat: false,
     };
     let vp = Viewport {
         x: 0.0,
@@ -101,6 +102,7 @@ fn depth_test_rejects_farther_geometry() {
         }),
         cull: 1,
         color_write: true,
+        flat: false,
     };
     let vp = Viewport {
         x: 0.0,
@@ -182,6 +184,7 @@ fn texture_modulate_and_alpha_test() {
         depth: None,
         cull: 1,
         color_write: true,
+        flat: false,
     };
     let vp = Viewport {
         x: 0.0,
@@ -247,6 +250,7 @@ fn cull_modes_follow_screen_winding() {
             depth: None,
             cull,
             color_write: true,
+            flat: false,
         };
         r.draw(
             1,
@@ -276,5 +280,59 @@ fn depth_upload_round_trips() {
     for (i, c) in d.as_chunks::<4>().0.iter().enumerate() {
         let v = f32::from_le_bytes(*c);
         assert!((v - z[i]).abs() < 1e-6, "texel {i}: {v} != {}", z[i]);
+    }
+}
+
+#[test]
+fn flat_shading_takes_the_first_vertex_colour() {
+    let Some(g) = gpu() else { return };
+    let mut r = Renderer::new(g);
+    r.ensure_texture(1, 8, 8, 1, TexFormat::Color);
+    r.upload(1, 0, 8, 8, &[0u8; 8 * 8 * 4]);
+    let u = base_uniforms(8.0, 8.0);
+    // One triangle covering the whole target, each vertex a different colour.
+    let v = [
+        tl(-0.5, -0.5, 0.0, [255, 0, 0, 255]),
+        tl(15.5, -0.5, 0.0, [0, 255, 0, 255]),
+        tl(-0.5, 15.5, 0.0, [0, 0, 255, 255]),
+    ];
+    let vp = Viewport {
+        x: 0.0,
+        y: 0.0,
+        w: 8.0,
+        h: 8.0,
+        min_z: 0.0,
+        max_z: 1.0,
+    };
+    for flat in [false, true] {
+        let key = PipeKey {
+            topology: Topology::Triangles,
+            blend: None,
+            depth: None,
+            cull: 1,
+            color_write: true,
+            flat,
+        };
+        r.draw(
+            1,
+            None,
+            key,
+            &u,
+            &v,
+            &[0, 1, 2],
+            [None, None],
+            [SamplerKey::default(); 2],
+            vp,
+            [0, 0, 8, 8],
+        );
+        let (_, _, px) = r.readback(1).unwrap();
+        let at = |x: usize, y: usize| [px[(y * 8 + x) * 4], px[(y * 8 + x) * 4 + 1], px[(y * 8 + x) * 4 + 2]];
+        if flat {
+            for (x, y) in [(0, 0), (7, 0), (0, 7), (3, 3)] {
+                assert_eq!(at(x, y), [255, 0, 0], "pixel ({x},{y})");
+            }
+        } else {
+            assert_ne!(at(7, 0), at(0, 7));
+        }
     }
 }

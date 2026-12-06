@@ -33,6 +33,7 @@ pub const IID_TNL_HAL_DEVICE: Guid = guid("f5049e78-4861-11d2-a407-00a0c90629a8"
 
 // Render state indices.
 const RS_ZENABLE: usize = 7;
+const RS_SHADEMODE: usize = 9;
 const RS_ZWRITEENABLE: usize = 14;
 const RS_ALPHATESTENABLE: usize = 15;
 const RS_SRCBLEND: usize = 19;
@@ -153,7 +154,7 @@ fn default_rs(zenable: bool) -> Vec<u32> {
     let f = |x: f32| x.to_bits();
     rs[RS_ZENABLE] = zenable as u32;
     rs[8] = 3; // FILLMODE solid
-    rs[9] = 2; // SHADEMODE gouraud
+    rs[RS_SHADEMODE] = 2; // gouraud
     rs[RS_ZWRITEENABLE] = 1;
     rs[16] = 1; // LASTPIXEL
     rs[RS_SRCBLEND] = 2;
@@ -509,6 +510,7 @@ pub fn gpu_blit(
         depth: None,
         cull: 1,
         color_write: true,
+        flat: false,
     };
     let samp = gfx::SamplerKey {
         mag: 1,
@@ -1062,17 +1064,21 @@ fn primitive_indices(prim: u32, n: u32, indices: Option<&[u32]>) -> Option<(gfx:
         }
         5 => {
             for i in 2..n {
+                // Odd triangles are reversed to keep their winding; the first vertex
+                // stays first because flat shading takes its colours.
                 if i % 2 == 0 {
                     out.extend([idx(i - 2), idx(i - 1), idx(i)]);
                 } else {
-                    out.extend([idx(i - 1), idx(i - 2), idx(i)]);
+                    out.extend([idx(i - 2), idx(i), idx(i - 1)]);
                 }
             }
             gfx::Topology::Triangles
         }
         6 => {
+            // Flat shading takes the colours of a fan triangle's second vertex,
+            // which is put first (the winding is unchanged).
             for i in 2..n {
-                out.extend([idx(0), idx(i - 1), idx(i)]);
+                out.extend([idx(i - 1), idx(i), idx(0)]);
             }
             gfx::Topology::Triangles
         }
@@ -1398,6 +1404,7 @@ fn pipe_for(d: &Device, topology: gfx::Topology, has_depth: bool) -> gfx::PipeKe
         }),
         cull: rs[RS_CULLMODE],
         color_write: true,
+        flat: rs[RS_SHADEMODE] == 1,
     }
 }
 
@@ -2527,9 +2534,11 @@ mod tests {
     #[test]
     fn strip_and_fan_indices() {
         let (_, s) = primitive_indices(5, 5, None).unwrap();
-        assert_eq!(s, vec![0, 1, 2, 2, 1, 3, 2, 3, 4]);
+        // Each triangle starts with the vertex flat shading takes its colours from:
+        // vertex i of a strip, vertex i + 1 of a fan.
+        assert_eq!(s, vec![0, 1, 2, 1, 3, 2, 2, 3, 4]);
         let (_, f) = primitive_indices(6, 4, None).unwrap();
-        assert_eq!(f, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(f, vec![1, 2, 0, 2, 3, 0]);
     }
     #[test]
     fn material_sources_fall_back_to_the_material() {
