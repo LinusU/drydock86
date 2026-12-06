@@ -76,7 +76,7 @@ pub struct Light3 {
 /// D3DDEVICEDESC (the Direct3D 6 layout, 252 bytes), derived from the Direct3D 7
 /// description of the same device. `filled` false gives the empty description that
 /// marks a device without that implementation (no hardware for the RGB device).
-fn device_desc6(hal: bool, filled: bool) -> Vec<u8> {
+pub(super) fn device_desc6(hal: bool, filled: bool) -> Vec<u8> {
     let mut b = vec![0u8; 252];
     b[0..4].copy_from_slice(&252u32.to_le_bytes());
     if !filled {
@@ -129,7 +129,7 @@ fn device_desc6(hal: bool, filled: bool) -> Vec<u8> {
     b
 }
 
-fn write_desc6(s: &mut Session, p: u32, desc: &[u8]) -> Result<(), ApiError> {
+pub(super) fn write_desc6(s: &mut Session, p: u32, desc: &[u8]) -> Result<(), ApiError> {
     if p == 0 {
         return Ok(());
     }
@@ -141,14 +141,25 @@ fn write_desc6(s: &mut Session, p: u32, desc: &[u8]) -> Result<(), ApiError> {
 // ---------------------------------------------------------------- IDirect3D3
 
 fn d3_enum_devices(s: &mut Session) -> ApiResult {
+    enum_devices(s, 252)
+}
+
+/// IDirect3D2/3::EnumDevices with D3DDEVICEDESC structures of `size` bytes (the
+/// Direct3D 5 description is a prefix of the Direct3D 6 one).
+pub(super) fn enum_devices(s: &mut Session, size: usize) -> ApiResult {
     let [_this, cb, ctx] = s.args::<3>()?;
+    let sized = |mut d: Vec<u8>| {
+        d.truncate(size);
+        d[0..4].copy_from_slice(&(size as u32).to_le_bytes());
+        CallArg::Buf(d)
+    };
     let dev = |guid: Guid, desc: &str, name: &str, hal: bool| {
         vec![
             CallArg::Buf(guid.to_vec()),
             cstr(desc),
             cstr(name),
-            CallArg::Buf(device_desc6(true, hal)),
-            CallArg::Buf(device_desc6(hal, true)),
+            sized(device_desc6(true, hal)),
+            sized(device_desc6(hal, true)),
             CallArg::Val(ctx),
         ]
     };
@@ -169,7 +180,7 @@ fn d3_enum_devices(s: &mut Session) -> ApiResult {
     enum_callbacks(cb, items, 0, D3D_OK)
 }
 
-fn no_aggregation(s: &mut Session, pp: u32, outer: u32) -> Result<Option<u32>, ApiError> {
+pub(super) fn no_aggregation(s: &mut Session, pp: u32, outer: u32) -> Result<Option<u32>, ApiError> {
     if outer != 0 {
         if pp != 0 {
             s.mem.write_u32(pp, 0)?;
@@ -179,7 +190,7 @@ fn no_aggregation(s: &mut Session, pp: u32, outer: u32) -> Result<Option<u32>, A
     Ok(None)
 }
 
-fn d3_create_light(s: &mut Session) -> ApiResult {
+pub(super) fn d3_create_light(s: &mut Session) -> ApiResult {
     let [_this, pp, outer] = s.args::<3>()?;
     if let Some(e) = no_aggregation(s, pp, outer)? {
         return Ok(ApiRet::Ret(e));
@@ -190,16 +201,24 @@ fn d3_create_light(s: &mut Session) -> ApiResult {
 }
 
 fn d3_create_material(s: &mut Session) -> ApiResult {
+    create_material(s, &IDIRECT3DMATERIAL3)
+}
+
+pub(super) fn create_material(s: &mut Session, def: &'static IfaceDef) -> ApiResult {
     let [_this, pp, outer] = s.args::<3>()?;
     if let Some(e) = no_aggregation(s, pp, outer)? {
         return Ok(ApiRet::Ret(e));
     }
     let id = s.com_new(ComKind::Material3(Material3::default()));
-    s.out_iface(pp, id, &IDIRECT3DMATERIAL3)?;
+    s.out_iface(pp, id, def)?;
     Ok(ApiRet::Ret(D3D_OK))
 }
 
 fn d3_create_viewport(s: &mut Session) -> ApiResult {
+    create_viewport(s, &IDIRECT3DVIEWPORT3)
+}
+
+pub(super) fn create_viewport(s: &mut Session, def: &'static IfaceDef) -> ApiResult {
     let [_this, pp, outer] = s.args::<3>()?;
     if let Some(e) = no_aggregation(s, pp, outer)? {
         return Ok(ApiRet::Ret(e));
@@ -216,7 +235,7 @@ fn d3_create_viewport(s: &mut Session) -> ApiResult {
         lights: Vec::new(),
         background: 0,
     })));
-    s.out_iface(pp, id, &IDIRECT3DVIEWPORT3)?;
+    s.out_iface(pp, id, def)?;
     Ok(ApiRet::Ret(D3D_OK))
 }
 
@@ -229,12 +248,17 @@ fn d3_create_device(s: &mut Session) -> ApiResult {
     if clsid != IID_RGB_DEVICE && clsid != IID_HAL_DEVICE {
         return Ok(ApiRet::Ret(D3DERR_INVALID_DEVICE));
     }
-    let v3 = Dev3 {
-        // D3DLIGHTSTATE_COLORVERTEX defaults to TRUE.
-        light_state: [0, 0, 0, 2, 0, 0, 0, 0, 1],
-        ..Default::default()
-    };
-    create_device(s, clsid, target_p, pp, &IDIRECT3DDEVICE3, Some(Box::new(v3)))
+    create_device(s, clsid, target_p, pp, &IDIRECT3DDEVICE3, Some(Box::new(Dev3::new())))
+}
+
+impl Dev3 {
+    pub(super) fn new() -> Dev3 {
+        Dev3 {
+            // D3DLIGHTSTATE_COLORVERTEX defaults to TRUE.
+            light_state: [0, 0, 0, 2, 0, 0, 0, 0, 1],
+            ..Default::default()
+        }
+    }
 }
 
 fn d3_create_vertex_buffer(s: &mut Session) -> ApiResult {
@@ -247,14 +271,14 @@ fn d3_create_vertex_buffer(s: &mut Session) -> ApiResult {
 
 // ---------------------------------------------------------------- device state folding
 
-fn viewport_of(s: &Session, id: u32) -> Option<Viewport3> {
+pub(super) fn viewport_of(s: &Session, id: u32) -> Option<Viewport3> {
     match &s.com_obj(id)?.kind {
         ComKind::Viewport3(v) => Some((**v).clone()),
         _ => None,
     }
 }
 
-fn material_of(s: &Session, handle: u32) -> Option<Material3> {
+pub(super) fn material_of(s: &Session, handle: u32) -> Option<Material3> {
     match &s.com_obj(handle)?.kind {
         ComKind::Material3(m) => Some(m.clone()),
         _ => None,
@@ -281,7 +305,7 @@ fn clip_adjust(clip: [f32; 4]) -> Option<[f32; 16]> {
 }
 
 /// Fold the Direct3D 6 objects into the device before a draw with `fvf`/`flags`.
-fn sync3(s: &mut Session, fvf: u32, flags: u32) -> Result<(), ApiError> {
+pub(super) fn sync3(s: &mut Session, fvf: u32, flags: u32) -> Result<(), ApiError> {
     let d = dev_clone(s)?;
     let v3 = v3_of(&d);
     let vp = viewport_of(s, v3.current);
@@ -331,7 +355,7 @@ fn sync3(s: &mut Session, fvf: u32, flags: u32) -> Result<(), ApiError> {
 
 // ---------------------------------------------------------------- IDirect3DDevice3
 
-fn dev3_get_caps(s: &mut Session) -> ApiResult {
+pub(super) fn dev3_get_caps(s: &mut Session) -> ApiResult {
     let [_this, hal, hel] = s.args::<3>()?;
     let d = dev_clone(s)?;
     let is_hal = d.kind == IID_HAL_DEVICE;
@@ -340,7 +364,7 @@ fn dev3_get_caps(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn dev3_get_stats(s: &mut Session) -> ApiResult {
+pub(super) fn dev3_get_stats(s: &mut Session) -> ApiResult {
     let [_this, p] = s.args::<2>()?;
     // D3DSTATS: no counters are kept.
     let size = s.mem.read_u32(p)?.clamp(4, 28);
@@ -348,7 +372,7 @@ fn dev3_get_stats(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn dev3_add_viewport(s: &mut Session) -> ApiResult {
+pub(super) fn dev3_add_viewport(s: &mut Session) -> ApiResult {
     let [_this, vp] = s.args::<2>()?;
     let dev = dev_id(s)?;
     let Some(v) = s.obj_of(vp).filter(|o| viewport_of(s, *o).is_some()) else {
@@ -373,7 +397,7 @@ fn dev3_add_viewport(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn dev3_delete_viewport(s: &mut Session) -> ApiResult {
+pub(super) fn dev3_delete_viewport(s: &mut Session) -> ApiResult {
     let [_this, vp] = s.args::<2>()?;
     let Some(v) = s.obj_of(vp) else {
         return Ok(ApiRet::Ret(D3DERR_INVALIDCALL));
@@ -397,7 +421,7 @@ fn dev3_delete_viewport(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn dev3_next_viewport(s: &mut Session) -> ApiResult {
+pub(super) fn dev3_next_viewport(s: &mut Session) -> ApiResult {
     let [_this, vp, pp, flags] = s.args::<4>()?;
     let list = with_dev(s, |d| v3_of(d).viewports)?;
     let next = match flags {
@@ -413,7 +437,7 @@ fn dev3_next_viewport(s: &mut Session) -> ApiResult {
     };
     match next {
         Some(v) => {
-            s.out_iface(pp, v, &IDIRECT3DVIEWPORT3)?;
+            s.out_iface(pp, v, viewport_def(s))?;
             s.com_addref(v);
             Ok(ApiRet::Ret(D3D_OK))
         }
@@ -424,15 +448,29 @@ fn dev3_next_viewport(s: &mut Session) -> ApiResult {
     }
 }
 
-fn dev3_get_direct3d(s: &mut Session) -> ApiResult {
+/// The viewport interface matching the device interface of the current call.
+fn viewport_def(s: &Session) -> &'static IfaceDef {
+    if s.caller_iface() == "IDirect3DDevice2" {
+        &super::d3d5::IDIRECT3DVIEWPORT2
+    } else {
+        &IDIRECT3DVIEWPORT3
+    }
+}
+
+pub(super) fn dev3_get_direct3d(s: &mut Session) -> ApiResult {
     let [_this, pp] = s.args::<2>()?;
     let d = dev_clone(s)?;
-    s.out_iface(pp, d.ddraw, &IDIRECT3D3)?;
+    let def = if s.caller_iface() == "IDirect3DDevice2" {
+        &super::d3d5::IDIRECT3D2
+    } else {
+        &IDIRECT3D3
+    };
+    s.out_iface(pp, d.ddraw, def)?;
     s.com_addref(d.ddraw);
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn dev3_set_current_viewport(s: &mut Session) -> ApiResult {
+pub(super) fn dev3_set_current_viewport(s: &mut Session) -> ApiResult {
     let [_this, vp] = s.args::<2>()?;
     let Some(v) = s.obj_of(vp) else {
         return Ok(ApiRet::Ret(D3DERR_INVALIDCALL));
@@ -453,22 +491,22 @@ fn dev3_set_current_viewport(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn dev3_get_current_viewport(s: &mut Session) -> ApiResult {
+pub(super) fn dev3_get_current_viewport(s: &mut Session) -> ApiResult {
     let [_this, pp] = s.args::<2>()?;
     let cur = with_dev(s, |d| v3_of(d).current)?;
     if cur == 0 || s.com_obj(cur).is_none() {
         s.mem.write_u32(pp, 0)?;
         return Ok(ApiRet::Ret(d3derr(761))); // D3DERR_NOCURRENTVIEWPORT
     }
-    s.out_iface(pp, cur, &IDIRECT3DVIEWPORT3)?;
+    s.out_iface(pp, cur, viewport_def(s))?;
     s.com_addref(cur);
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn dev3_get_render_target(s: &mut Session) -> ApiResult {
+pub(super) fn dev3_get_render_target(s: &mut Session) -> ApiResult {
     let [_this, pp] = s.args::<2>()?;
     let d = dev_clone(s)?;
-    s.out_iface(pp, d.target, &super::ddraw::IDIRECTDRAWSURFACE4)?;
+    s.out_iface(pp, d.target, super::ddraw::surface_def(s))?;
     s.com_addref(d.target);
     Ok(ApiRet::Ret(D3D_OK))
 }
@@ -488,7 +526,7 @@ fn map_blend_ops(mode: u32) -> Option<(u32, u32, u32, u32, u32, u32)> {
     })
 }
 
-fn dev3_set_render_state(s: &mut Session) -> ApiResult {
+pub(super) fn dev3_set_render_state(s: &mut Session) -> ApiResult {
     let [_this, st, v] = s.args::<3>()?;
     match st {
         RS_TEXTUREHANDLE => {
@@ -568,7 +606,7 @@ fn set_stage_texture(s: &mut Session, stage: usize, new: u32) -> Result<(), ApiE
     Ok(())
 }
 
-fn dev3_get_light_state(s: &mut Session) -> ApiResult {
+pub(super) fn dev3_get_light_state(s: &mut Session) -> ApiResult {
     let [_this, ty, p] = s.args::<3>()?;
     if !(1..=8).contains(&ty) {
         return Ok(ApiRet::Ret(D3DERR_INVALIDCALL));
@@ -578,7 +616,7 @@ fn dev3_get_light_state(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn dev3_set_light_state(s: &mut Session) -> ApiResult {
+pub(super) fn dev3_set_light_state(s: &mut Session) -> ApiResult {
     let [_this, ty, v] = s.args::<3>()?;
     if !(1..=8).contains(&ty) {
         return Ok(ApiRet::Ret(D3DERR_INVALIDCALL));
@@ -698,11 +736,11 @@ fn vp_changed(s: &mut Session, id: u32) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn vp_initialize(_s: &mut Session) -> ApiResult {
+pub(super) fn vp_initialize(_s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(super::ddraw::dderr(5))) // DDERR_ALREADYINITIALIZED
 }
 
-fn vp_get_viewport(s: &mut Session) -> ApiResult {
+pub(super) fn vp_get_viewport(s: &mut Session) -> ApiResult {
     let [_this, p] = s.args::<2>()?;
     let (_id, v) = vp_self(s)?;
     let max_x = v.clip[2] / 2.0;
@@ -725,7 +763,7 @@ fn vp_get_viewport(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn vp_set_viewport(s: &mut Session) -> ApiResult {
+pub(super) fn vp_set_viewport(s: &mut Session) -> ApiResult {
     let [_this, p] = s.args::<2>()?;
     let (id, _) = vp_self(s)?;
     let g = |o: u32| s.mem.read_u32(p + o);
@@ -746,7 +784,7 @@ fn vp_set_viewport(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn vp_get_viewport2(s: &mut Session) -> ApiResult {
+pub(super) fn vp_get_viewport2(s: &mut Session) -> ApiResult {
     let [_this, p] = s.args::<2>()?;
     let (_id, v) = vp_self(s)?;
     let vals: [u32; 10] = [
@@ -767,7 +805,7 @@ fn vp_get_viewport2(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn vp_set_viewport2(s: &mut Session) -> ApiResult {
+pub(super) fn vp_set_viewport2(s: &mut Session) -> ApiResult {
     let [_this, p] = s.args::<2>()?;
     let (id, _) = vp_self(s)?;
     let g = |o: u32| s.mem.read_u32(p + o);
@@ -788,7 +826,7 @@ fn vp_set_viewport2(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn vp_set_background(s: &mut Session) -> ApiResult {
+pub(super) fn vp_set_background(s: &mut Session) -> ApiResult {
     let [_this, h] = s.args::<2>()?;
     let (id, _) = vp_self(s)?;
     if h != 0 && material_of(s, h).is_none() {
@@ -798,7 +836,7 @@ fn vp_set_background(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn vp_get_background(s: &mut Session) -> ApiResult {
+pub(super) fn vp_get_background(s: &mut Session) -> ApiResult {
     let [_this, ph, pvalid] = s.args::<3>()?;
     let (_id, v) = vp_self(s)?;
     s.mem.write_u32(ph, v.background)?;
@@ -818,7 +856,7 @@ fn vp_clear_common(s: &mut Session, count: u32, rects: u32, flags: u32, color: u
     Ok(ApiRet::Ret(clear_rects(s, target, vp, count, rects, flags, color, z)?))
 }
 
-fn vp_clear(s: &mut Session) -> ApiResult {
+pub(super) fn vp_clear(s: &mut Session) -> ApiResult {
     let [_this, count, rects, flags] = s.args::<4>()?;
     let (_id, v) = vp_self(s)?;
     // The target is cleared to the background material's diffuse colour.
@@ -837,7 +875,7 @@ fn vp_clear2(s: &mut Session) -> ApiResult {
     vp_clear_common(s, count, rects, flags, color, z)
 }
 
-fn vp_add_light(s: &mut Session) -> ApiResult {
+pub(super) fn vp_add_light(s: &mut Session) -> ApiResult {
     let [_this, lp] = s.args::<2>()?;
     let (id, v) = vp_self(s)?;
     let Some(l) = s
@@ -854,7 +892,7 @@ fn vp_add_light(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn vp_delete_light(s: &mut Session) -> ApiResult {
+pub(super) fn vp_delete_light(s: &mut Session) -> ApiResult {
     let [_this, lp] = s.args::<2>()?;
     let (id, v) = vp_self(s)?;
     let Some(l) = s.obj_of(lp).filter(|o| v.lights.contains(o)) else {
@@ -865,7 +903,7 @@ fn vp_delete_light(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn vp_next_light(s: &mut Session) -> ApiResult {
+pub(super) fn vp_next_light(s: &mut Session) -> ApiResult {
     let [_this, lp, pp, flags] = s.args::<4>()?;
     let (_id, v) = vp_self(s)?;
     let next = match flags {
@@ -901,7 +939,7 @@ fn mat_self(s: &Session) -> Result<(u32, Material3), ApiError> {
     Ok((id, m))
 }
 
-fn mat_set_material(s: &mut Session) -> ApiResult {
+pub(super) fn mat_set_material(s: &mut Session) -> ApiResult {
     let [_this, p] = s.args::<2>()?;
     let (id, _) = mat_self(s)?;
     // D3DMATERIAL: dwSize, diffuse, ambient, specular, emissive, power, hTexture,
@@ -923,7 +961,7 @@ fn mat_set_material(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(D3D_OK))
 }
 
-fn mat_get_material(s: &mut Session) -> ApiResult {
+pub(super) fn mat_get_material(s: &mut Session) -> ApiResult {
     let [_this, p] = s.args::<2>()?;
     let (_id, m) = mat_self(s)?;
     let c = &m.mat;
@@ -939,7 +977,7 @@ fn mat_get_material(s: &mut Session) -> ApiResult {
 }
 
 /// Material and texture handles are the object ids.
-fn get_handle(s: &mut Session) -> ApiResult {
+pub(super) fn get_handle(s: &mut Session) -> ApiResult {
     let [_this, _dev, ph] = s.args::<3>()?;
     let id = s.this_obj()?;
     s.mem.write_u32(ph, id)?;

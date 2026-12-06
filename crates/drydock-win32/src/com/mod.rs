@@ -7,6 +7,7 @@
 
 pub mod amstream;
 pub mod d3d;
+pub mod d3d5;
 pub mod d3d6;
 pub mod ddraw;
 pub mod dinput;
@@ -308,6 +309,10 @@ pub static ALL_IFACES: &[&IfaceDef] = &[
     &d3d::IDIRECT3D7,
     &d3d::IDIRECT3DDEVICE7,
     &d3d::IDIRECT3DVERTEXBUFFER7,
+    &d3d5::IDIRECT3D2,
+    &d3d5::IDIRECT3DDEVICE2,
+    &d3d5::IDIRECT3DVIEWPORT2,
+    &d3d5::IDIRECT3DMATERIAL2,
     &d3d6::IDIRECT3D3,
     &d3d6::IDIRECT3DDEVICE3,
     &d3d6::IDIRECT3DVIEWPORT3,
@@ -350,14 +355,14 @@ fn supported(kind: &ComKind) -> Vec<&'static IfaceDef> {
         ComKind::Direct3D => vec![&d3d::IDIRECT3D7],
         ComKind::Device(d) => {
             if d.v3.is_some() {
-                vec![&d3d6::IDIRECT3DDEVICE3]
+                vec![&d3d6::IDIRECT3DDEVICE3, &d3d5::IDIRECT3DDEVICE2]
             } else {
                 vec![&d3d::IDIRECT3DDEVICE7]
             }
         }
         ComKind::VertexBuffer(_) => vec![&d3d::IDIRECT3DVERTEXBUFFER7, &d3d6::IDIRECT3DVERTEXBUFFER],
-        ComKind::Viewport3(_) => vec![&d3d6::IDIRECT3DVIEWPORT3],
-        ComKind::Material3(_) => vec![&d3d6::IDIRECT3DMATERIAL3],
+        ComKind::Viewport3(_) => vec![&d3d6::IDIRECT3DVIEWPORT3, &d3d5::IDIRECT3DVIEWPORT2],
+        ComKind::Material3(_) => vec![&d3d6::IDIRECT3DMATERIAL3, &d3d5::IDIRECT3DMATERIAL2],
         ComKind::Light3(_) => vec![&d3d6::IDIRECT3DLIGHT],
         ComKind::MmStream(_) | ComKind::MediaStream(_) | ComKind::StreamSample(_) => amstream::supported(kind),
         ComKind::DInput(_) => dinput::DINPUT_IFACES.to_vec(),
@@ -417,7 +422,10 @@ pub fn query_interface(s: &mut Session) -> ApiResult {
 
 fn special_qi(s: &mut Session, id: u32, kind: &ComKind, iid: &Guid, ppv: u32) -> Result<Option<u32>, ApiError> {
     match kind {
-        ComKind::DirectDraw(_) => d3d::ddraw_qi(s, id, iid, ppv),
+        ComKind::DirectDraw(_) => match d3d::ddraw_qi(s, id, iid, ppv)? {
+            Some(r) => Ok(Some(r)),
+            None => d3d5::ddraw_qi(s, id, iid, ppv),
+        },
         ComKind::DSBuffer(_) => dsound::buffer_qi(s, id, iid, ppv),
         ComKind::Surface(_) => ddraw::surface_qi(s, id, iid, ppv),
         _ => Ok(None),
