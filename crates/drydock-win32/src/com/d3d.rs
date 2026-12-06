@@ -592,7 +592,9 @@ pub(super) fn device_desc(tnl: bool, hal: bool) -> Vec<u8> {
         p(&mut b, base + 16, 0x1fff);
         p(&mut b, base + 20, 0x1fff);
         p(&mut b, base + 24, 0xff);
-        p(&mut b, base + 28, 0x8 | 0x200 | 0x4000 | 0x80000);
+        // Shade caps: flat and Gouraud RGB colour, Gouraud specular, flat and
+        // Gouraud alpha blending, Gouraud fog.
+        p(&mut b, base + 28, 0x2 | 0x8 | 0x200 | 0x1000 | 0x4000 | 0x80000);
         p(&mut b, base + 32, 0x1 | 0x4 | 0x8 | 0x80 | 0x1000);
         p(&mut b, base + 36, 0x303_033f);
         p(&mut b, base + 40, 0xff);
