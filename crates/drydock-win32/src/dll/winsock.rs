@@ -155,3 +155,15 @@ pub static WS2_32_EXPORTS: &[ExportDef] = &[
 ];
 
 pub static URL_EXPORTS: &[ExportDef] = &[export!("InetIsOffline", 1, inet_is_offline)];
+
+// WinINet has no transport in the offline guest environment.
+fn internet_open(s: &mut Session) -> ApiResult {
+    const ERROR_INTERNET_DISCONNECTED: u32 = 12163;
+    s.set_last_error(ERROR_INTERNET_DISCONNECTED);
+    Ok(ApiRet::Ret(0))
+}
+
+pub static WININET_EXPORTS: &[ExportDef] = &[
+    export!("InternetOpenA", 5, internet_open),
+    export!("InternetOpenW", 5, internet_open),
+];

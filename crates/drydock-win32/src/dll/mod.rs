@@ -123,7 +123,7 @@ pub static BUILTINS: &[BuiltinDll] = &[
     dll!("WSOCK32.DLL", winsock::WSOCK32_EXPORTS),
     dll!("WS2_32.DLL", winsock::WS2_32_EXPORTS),
     dll!("URL.DLL", winsock::URL_EXPORTS),
-    dll!("WININET.DLL", &[]),
+    dll!("WININET.DLL", winsock::WININET_EXPORTS),
     dll!("WINSPOOL.DRV", winspool::WINSPOOL_EXPORTS),
     dll!("RPCRT4.DLL", rpcrt4::RPCRT4_EXPORTS),
     BuiltinDll {
