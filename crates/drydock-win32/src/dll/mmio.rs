@@ -79,6 +79,14 @@ fn write_bytes(s: &mut Session, h: u32, data: &[u8]) -> Option<bool> {
 }
 
 fn mmio_open_a(s: &mut Session) -> ApiResult {
+    mmio_open(s, false)
+}
+
+fn mmio_open_w(s: &mut Session) -> ApiResult {
+    mmio_open(s, true)
+}
+
+fn mmio_open(s: &mut Session, wide: bool) -> ApiResult {
     let [name_p, info, flags] = s.args::<3>()?;
     let set_err = |s: &mut Session, e: u32| -> Result<(), ApiError> {
         if info != 0 {
@@ -94,13 +102,26 @@ fn mmio_open_a(s: &mut Session) -> ApiResult {
             return Ok(ApiRet::Ret(0));
         }
     }
-    let name = s.read_str_opt(name_p)?.unwrap_or_default();
+    let name = if wide {
+        s.read_wstr_opt(name_p)?
+    } else {
+        s.read_str_opt(name_p)?
+    }
+    .unwrap_or_default();
     let Some(p): Option<GuestPath> = s.guest_path(&name) else {
         set_err(s, MMIOERR_FILENOTFOUND)?;
         return Ok(ApiRet::Ret(0));
     };
     if flags & MMIO_PARSE != 0 {
-        s.write_str_trunc(name_p, 128, &p.display())?;
+        let path = p.display();
+        if wide {
+            if s.write_wstr_buf(name_p, 128, &path)?.is_err() {
+                set_err(s, MMIOERR_CANNOTOPEN)?;
+                return Ok(ApiRet::Ret(0));
+            }
+        } else {
+            s.write_str_trunc(name_p, 128, &path)?;
+        }
         return Ok(ApiRet::Ret(1));
     }
     if flags & MMIO_DELETE != 0 {
@@ -377,6 +398,7 @@ pub static MMIO_EXPORTS: &[ExportDef] = &[
     export!("mmioDescend", 4, mmio_descend),
     export!("mmioGetInfo", 3, mmio_get_info),
     export!("mmioOpenA", 3, mmio_open_a),
+    export!("mmioOpenW", 3, mmio_open_w),
     export!("mmioRead", 3, mmio_read),
     export!("mmioSeek", 3, mmio_seek),
     export!("mmioSetBuffer", 4, mmio_set_buffer),
@@ -395,8 +417,17 @@ mod tests {
     /// mmioDescend; the sizes are patched in and the odd chunk is padded.
     #[test]
     fn riff_chunks_round_trip() {
+        riff_round_trip("mmioOpenA", b"C:\\TEST\\A.WAV\0".to_vec());
+    }
+
+    #[test]
+    fn riff_chunks_round_trip_unicode() {
+        let filename = "C:\\TEST\\Ω.WAV\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        riff_round_trip("mmioOpenW", filename);
+    }
+
+    fn riff_round_trip(open: &str, mut data: Vec<u8>) {
         const W: &str = "WINMM.DLL";
-        let mut data = b"C:\\TEST\\A.WAV\0".to_vec();
         data.resize(32, 0);
         // RIFF MMCKINFO at +32 (fccType WAVE), chunk MMCKINFO at +64 (ckid "fmt "),
         // payload at +96.
@@ -409,7 +440,7 @@ mod tests {
             .import(
                 W,
                 &[
-                    "mmioOpenA",
+                    open,
                     "mmioClose",
                     "mmioCreateChunk",
                     "mmioAscend",
@@ -424,7 +455,7 @@ mod tests {
                 a.push(0x1001)?; // MMIO_CREATE | MMIO_WRITE
                 a.push(0)?;
                 a.push(l.data)?;
-                a.call(f("mmioOpenA"))?;
+                a.call(f(open))?;
                 a.mov(esi, eax)?;
                 a.push(0x20)?; // MMIO_CREATERIFF
                 a.push(l.data + 32)?;
@@ -455,7 +486,7 @@ mod tests {
                 a.push(0)?; // MMIO_READ
                 a.push(0)?;
                 a.push(l.data)?;
-                a.call(f("mmioOpenA"))?;
+                a.call(f(open))?;
                 a.mov(esi, eax)?;
                 a.push(0x20)?; // MMIO_FINDRIFF
                 a.push(0)?;
