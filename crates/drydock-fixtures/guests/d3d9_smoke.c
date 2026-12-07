@@ -6,7 +6,8 @@ static Vertex tri[] = {
     {0,0,.5f,1,0xffffffff,0,0}, {32,0,.5f,1,0xffffffff,1,0}, {0,32,.5f,1,0xffffffff,0,1}
 };
 static D3DPRESENT_PARAMETERS params = {
-    .BackBufferWidth=32, .BackBufferHeight=32, .SwapEffect=D3DSWAPEFFECT_DISCARD, .Windowed=TRUE
+    .BackBufferWidth=32, .BackBufferHeight=32, .SwapEffect=D3DSWAPEFFECT_DISCARD, .Windowed=TRUE,
+    .EnableAutoDepthStencil=TRUE, .AutoDepthStencilFormat=D3DFMT_D16, .Flags=D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL
 };
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcA(h,m,w,l);
@@ -22,6 +23,10 @@ void entry(void) {
     struct { D3DADAPTER_IDENTIFIER9 info; volatile DWORD canary; } adapter;
     adapter.canary=0x5a5a1234;
     if (IDirect3D9_GetAdapterIdentifier(d3d,0,0,&adapter.info) || adapter.canary!=0x5a5a1234) ExitProcess(19);
+    if (IDirect3D9_CheckDeviceFormat(d3d,0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DUSAGE_DEPTHSTENCIL,
+                                    D3DRTYPE_SURFACE,D3DFMT_D16)) ExitProcess(32);
+    if (IDirect3D9_CheckDepthStencilMatch(d3d,0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DFMT_X8R8G8B8,
+                                         D3DFMT_D16)) ExitProcess(33);
     IDirect3DDevice9 *dev=0;
     if (IDirect3D9_CreateDevice(d3d,0,D3DDEVTYPE_HAL,wnd,D3DCREATE_SOFTWARE_VERTEXPROCESSING,&params,&dev)) ExitProcess(12);
     if (IDirect3D9_CheckDeviceFormat(d3d,0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DUSAGE_RENDERTARGET,
@@ -32,6 +37,12 @@ void entry(void) {
     if (IDirect3DDevice9_CreateRenderTarget(dev,2,2,D3DFMT_A8R8G8B8,D3DMULTISAMPLE_NONE,0,FALSE,
                                            &standalone,0)) ExitProcess(31);
     IDirect3DSurface9_Release(standalone);
+    IDirect3DSurface9 *depth;
+    if (IDirect3DDevice9_GetDepthStencilSurface(dev,&depth)) ExitProcess(34);
+    D3DSURFACE_DESC depth_desc;
+    if (IDirect3DSurface9_GetDesc(depth,&depth_desc) || depth_desc.Width != 32 ||
+        depth_desc.Format != D3DFMT_D16 || depth_desc.Usage != D3DUSAGE_DEPTHSTENCIL) ExitProcess(35);
+    IDirect3DSurface9_Release(depth);
     IDirect3DTexture9 *texture;
     if (IDirect3DDevice9_CreateTexture(dev,2,2,1,D3DUSAGE_RENDERTARGET,D3DFMT_A8R8G8B8,
                                        D3DPOOL_DEFAULT,&texture,0)) ExitProcess(21);
@@ -50,10 +61,16 @@ void entry(void) {
     IDirect3DSurface9_Release(surface);
     IDirect3DSurface9_Release(back);
     IDirect3DTexture9_Release(texture);
-    if (IDirect3DDevice9_Clear(dev,0,0,D3DCLEAR_TARGET,0xff0000ff,1,0)) ExitProcess(13);
+    if (IDirect3DDevice9_Clear(dev,0,0,D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER,0xff0000ff,1,0)) ExitProcess(13);
     if (IDirect3DDevice9_SetFVF(dev,D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)) ExitProcess(14);
     if (IDirect3DDevice9_BeginScene(dev)) ExitProcess(15);
     if (IDirect3DDevice9_DrawPrimitiveUP(dev,D3DPT_TRIANGLELIST,1,tri,sizeof(Vertex))) ExitProcess(16);
+    if (IDirect3DDevice9_SetTexture(dev,0,0)) ExitProcess(36);
+    for (unsigned i=0; i<3; i++) {
+        tri[i].z=.75f;
+        tri[i].color=0xff00ff00;
+    }
+    if (IDirect3DDevice9_DrawPrimitiveUP(dev,D3DPT_TRIANGLELIST,1,tri,sizeof(Vertex))) ExitProcess(37);
     if (IDirect3DDevice9_EndScene(dev)) ExitProcess(17);
     if (IDirect3DDevice9_Present(dev,0,0,0,0)) ExitProcess(18);
     ExitProcess(0);

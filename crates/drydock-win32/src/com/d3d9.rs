@@ -7,8 +7,8 @@ use crate::session::Session;
 use crate::surface::Fmt;
 
 use d3d9_wgpu::{
-    Color, ColorFormat, CullMode, Direct3D9, Fvf, Matrix, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture,
-    Transform, Viewport,
+    Color, ColorFormat, CompareFunc, CullMode, DepthFormat, DepthSurface, DepthSurfaceDesc, Direct3D9, Fvf, Matrix,
+    PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, Transform, Viewport,
 };
 
 use super::{ComKind, E_NOINTERFACE, Guid, IID_IUNKNOWN, IfaceDef, S_OK, add_ref, guid, query_interface, release};
@@ -21,7 +21,22 @@ pub struct Device {
     front: Option<u32>,
     in_scene: bool,
     textures: BTreeMap<u32, (Texture, RenderTarget)>,
-    surfaces: BTreeMap<u32, RenderTarget>,
+    surfaces: BTreeMap<u32, Surface>,
+}
+
+enum Surface {
+    Color(RenderTarget),
+    Depth(DepthSurface),
+}
+
+impl Surface {
+    fn same_surface(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Color(a), Self::Color(b)) => a.as_wgpu_texture() == b.as_wgpu_texture(),
+            (Self::Depth(a), Self::Depth(b)) => a.same_surface(b),
+            _ => false,
+        }
+    }
 }
 
 fn ret(code: u32) -> ApiResult {
@@ -122,6 +137,7 @@ fn check_device_type(s: &mut Session) -> ApiResult {
 }
 
 const RENDER_TARGET: u32 = 1;
+const DEPTH_STENCIL: u32 = 2;
 const TEXTURE: u32 = 3;
 const SURFACE: u32 = 1;
 
@@ -130,10 +146,25 @@ fn check_device_format(s: &mut Session) -> ApiResult {
     if adapter != 0 || kind != 1 {
         return ret(INVALID_CALL);
     }
+    let supported = match (usage, resource) {
+        (RENDER_TARGET, SURFACE | TEXTURE) => ColorFormat::try_from(format).is_ok(),
+        (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
+        _ => false,
+    };
+    if !supported || ColorFormat::try_from(display).is_err() {
+        return ret(NOT_AVAILABLE);
+    }
+    ret(S_OK)
+}
+
+fn check_depth_stencil_match(s: &mut Session) -> ApiResult {
+    let [_, adapter, kind, display, color, depth] = s.args::<6>()?;
+    if adapter != 0 || kind != 1 {
+        return ret(INVALID_CALL);
+    }
     if ColorFormat::try_from(display).is_err()
-        || ColorFormat::try_from(format).is_err()
-        || usage != RENDER_TARGET
-        || !matches!(resource, TEXTURE | SURFACE)
+        || ColorFormat::try_from(color).is_err()
+        || DepthFormat::try_from(depth).is_err()
     {
         return ret(NOT_AVAILABLE);
     }
@@ -147,6 +178,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     let mut caps = [0u32; 76];
     caps[0] = 1; // D3DDEVTYPE_HAL
     caps[5] = 0x8000_0000; // D3DPRESENT_INTERVAL_IMMEDIATE
+    caps[10] = 0xff; // All eight depth comparison functions.
     caps[47] = 1; // MaxStreams
     caps[48] = Fvf::from_bits(0x144).vertex_size().unwrap();
     caps[58] = 1; // NumberOfAdaptersInGroup
@@ -193,18 +225,20 @@ fn create_device(s: &mut Session) -> ApiResult {
         hwnd,
         windowed,
         auto_depth,
-        _,
+        depth_format,
         flags,
         refresh,
         interval,
     ] = p;
+    // DISCARD_DEPTHSTENCIL makes contents undefined after presenting or switching
+    // depth surfaces. Keeping the GPU allocation and its contents is permitted.
+    const DISCARD_DEPTHSTENCIL: u32 = 2;
     if windowed == 0
-        || auto_depth != 0
         || buffers > 1
         || samples != 0
         || quality != 0
         || swap != 1
-        || flags != 0
+        || flags & !DISCARD_DEPTHSTENCIL != 0
         || refresh != 0
         || !matches!(interval, 0 | 0x8000_0000)
         || !matches!(behavior & 0xe0, 0x20 | 0x40)
@@ -234,10 +268,22 @@ fn create_device(s: &mut Session) -> ApiResult {
         return ret(NOT_AVAILABLE);
     };
     let factory = Direct3D9::new(gpu.device.clone(), gpu.queue.clone());
-    let device = match factory.create_device(RenderTargetDesc { width, height, format }) {
+    let mut device = match factory.create_device(RenderTargetDesc { width, height, format }) {
         Ok(device) => device,
         Err(err) => return status(Err(err)),
     };
+    if auto_depth != 0 {
+        let Ok(format) = DepthFormat::try_from(depth_format) else {
+            return ret(NOT_AVAILABLE);
+        };
+        let result = device
+            .create_depth_surface(DepthSurfaceDesc { width, height, format })
+            .and_then(|surface| device.set_depth_surface(Some(&surface)));
+        if let Err(err) = result {
+            return status(Err(err));
+        }
+        device.set_depth_enable(true);
+    }
     let parent = s.this_obj()?;
     let id = s.com_new(ComKind::D3D9Device { parent });
     s.com_addref(parent);
@@ -327,17 +373,19 @@ fn out_resource(s: &mut Session, out: u32, id: u32, iface: &'static IfaceDef) ->
     ret(S_OK)
 }
 
-fn out_surface(s: &mut Session, out: u32, owner: u32, surface: RenderTarget) -> ApiResult {
+fn out_surface(s: &mut Session, out: u32, owner: u32, surface: Surface) -> ApiResult {
     let d = &s.host.d3d9_devices[&owner];
-    let raw = surface.as_wgpu_texture();
-    if let Some((&id, _)) = d.surfaces.iter().find(|(_, bound)| bound.as_wgpu_texture() == raw) {
+    if let Some((&id, _)) = d.surfaces.iter().find(|(_, bound)| bound.same_surface(&surface)) {
         return out_resource(s, out, id, &IDIRECT3DSURFACE9);
     }
-    let texture = d
-        .textures
-        .iter()
-        .find(|(_, (_, rt))| rt.as_wgpu_texture() == raw)
-        .map(|(&id, _)| id);
+    let texture = match &surface {
+        Surface::Color(color) => d
+            .textures
+            .iter()
+            .find(|(_, (_, rt))| rt.as_wgpu_texture() == color.as_wgpu_texture())
+            .map(|(&id, _)| id),
+        Surface::Depth(_) => None,
+    };
     let id = s.com_new(ComKind::D3D9Surface { device: owner, texture });
     s.com_addref(texture.unwrap_or(owner));
     s.host
@@ -372,7 +420,7 @@ fn get_surface_level(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let (owner, surface) = texture_surface(s)?;
-    out_surface(s, out, owner, surface)
+    out_surface(s, out, owner, Surface::Color(surface))
 }
 
 fn create_render_target(s: &mut Session) -> ApiResult {
@@ -392,7 +440,7 @@ fn create_render_target(s: &mut Session) -> ApiResult {
         Ok(surface) => surface,
         Err(err) => return status(Err(err)),
     };
-    out_surface(s, out, s.this_obj()?, surface)
+    out_surface(s, out, s.this_obj()?, Surface::Color(surface))
 }
 
 fn get_back_buffer(s: &mut Session) -> ApiResult {
@@ -401,7 +449,7 @@ fn get_back_buffer(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let surface = device(s)?.renderer.back_buffer();
-    out_surface(s, out, s.this_obj()?, surface)
+    out_surface(s, out, s.this_obj()?, Surface::Color(surface))
 }
 
 fn get_render_target(s: &mut Session) -> ApiResult {
@@ -410,17 +458,61 @@ fn get_render_target(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let surface = device(s)?.renderer.render_target();
-    out_surface(s, out, s.this_obj()?, surface)
+    out_surface(s, out, s.this_obj()?, Surface::Color(surface))
 }
 
 fn set_render_target(s: &mut Session) -> ApiResult {
     let [_, index, ptr] = s.args::<3>()?;
     let id = s.obj_of(ptr);
     let d = device(s)?;
-    let Some(surface) = id.and_then(|id| d.surfaces.get(&id)) else {
+    let Some(Surface::Color(surface)) = id.and_then(|id| d.surfaces.get(&id)) else {
         return ret(INVALID_CALL);
     };
     status(d.renderer.set_render_target(index, surface))
+}
+
+fn create_depth_surface(s: &mut Session) -> ApiResult {
+    let [_, width, height, format, samples, quality, _discard, out, shared] = s.args::<9>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    s.mem.write_u32(out, 0)?;
+    if samples != 0 || quality != 0 || shared != 0 {
+        return ret(NOT_AVAILABLE);
+    }
+    let Ok(format) = DepthFormat::try_from(format) else {
+        return ret(NOT_AVAILABLE);
+    };
+    let desc = DepthSurfaceDesc { width, height, format };
+    let surface = match device(s)?.renderer.create_depth_surface(desc) {
+        Ok(surface) => surface,
+        Err(err) => return status(Err(err)),
+    };
+    out_surface(s, out, s.this_obj()?, Surface::Depth(surface))
+}
+
+fn get_depth_surface(s: &mut Session) -> ApiResult {
+    let [_, out] = s.args::<2>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    let Some(surface) = device(s)?.renderer.depth_surface() else {
+        s.mem.write_u32(out, 0)?;
+        return ret(0x8876_0866); // D3DERR_NOTFOUND
+    };
+    out_surface(s, out, s.this_obj()?, Surface::Depth(surface))
+}
+
+fn set_depth_surface(s: &mut Session) -> ApiResult {
+    let [_, ptr] = s.args::<2>()?;
+    let id = s.obj_of(ptr);
+    let d = device(s)?;
+    let surface = match id.and_then(|id| d.surfaces.get(&id)) {
+        Some(Surface::Depth(surface)) => Some(surface),
+        _ if ptr == 0 => None,
+        _ => return ret(INVALID_CALL),
+    };
+    status(d.renderer.set_depth_surface(surface))
 }
 
 fn set_texture(s: &mut Session) -> ApiResult {
@@ -448,23 +540,11 @@ fn resource_get_device(s: &mut Session) -> ApiResult {
     out_resource(s, out, *device, &IDIRECT3DDEVICE9)
 }
 
-fn surface_desc(s: &mut Session, out: u32, desc: RenderTargetDesc) -> ApiResult {
+fn surface_desc(s: &mut Session, out: u32, format: u32, usage: u32, width: u32, height: u32) -> ApiResult {
     if out == 0 {
         return ret(INVALID_CALL);
     }
-    for (i, value) in [
-        desc.format as u32,
-        SURFACE,
-        RENDER_TARGET,
-        0,
-        0,
-        0,
-        desc.width,
-        desc.height,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, value) in [format, SURFACE, usage, 0, 0, 0, width, height].into_iter().enumerate() {
         s.mem.write_u32(out + i as u32 * 4, value)?;
     }
     ret(S_OK)
@@ -476,7 +556,8 @@ fn get_level_desc(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let (_, surface) = texture_surface(s)?;
-    surface_desc(s, out, surface.desc())
+    let desc = surface.desc();
+    surface_desc(s, out, desc.format as u32, RENDER_TARGET, desc.width, desc.height)
 }
 
 fn get_surface_desc(s: &mut Session) -> ApiResult {
@@ -488,7 +569,17 @@ fn get_surface_desc(s: &mut Session) -> ApiResult {
     let Some(surface) = s.host.d3d9_devices.get(device).and_then(|d| d.surfaces.get(&id)) else {
         return Err(ApiError::Fatal("missing host D3D9 surface".into()));
     };
-    surface_desc(s, out, surface.desc())
+    let (format, usage, width, height) = match surface {
+        Surface::Color(surface) => {
+            let desc = surface.desc();
+            (desc.format as u32, RENDER_TARGET, desc.width, desc.height)
+        }
+        Surface::Depth(surface) => {
+            let desc = surface.desc();
+            (desc.format as u32, DEPTH_STENCIL, desc.width, desc.height)
+        }
+    };
+    surface_desc(s, out, format, usage, width, height)
 }
 
 const RESOURCE_IID: Guid = guid("05eec05d-8f7d-4362-b999-d1baf357c704");
@@ -580,8 +671,8 @@ fn end_scene(s: &mut Session) -> ApiResult {
 }
 
 fn clear(s: &mut Session) -> ApiResult {
-    let [_, count, ptr, flags, color, _, _] = s.args::<7>()?;
-    if flags != 1 {
+    let [_, count, ptr, flags, color, depth, _] = s.args::<7>()?;
+    if flags == 0 || flags & !3 != 0 {
         return ret(INVALID_CALL);
     }
     let mut rects = Vec::new();
@@ -602,7 +693,17 @@ fn clear(s: &mut Session) -> ApiResult {
             });
         }
     }
-    status(device(s)?.renderer.clear(Color(color), (count != 0).then_some(&rects)))
+    let rects = (count != 0).then_some(rects.as_slice());
+    let renderer = &mut device(s)?.renderer;
+    if flags & 2 != 0
+        && let Err(err) = renderer.clear_depth(f32::from_bits(depth), rects)
+    {
+        return status(Err(err));
+    }
+    if flags & 1 != 0 {
+        return status(renderer.clear(Color(color), rects));
+    }
+    ret(S_OK)
 }
 
 fn set_fvf(s: &mut Session) -> ApiResult {
@@ -654,7 +755,13 @@ fn set_render_state(s: &mut Session) -> ApiResult {
         (22, 3) => r.set_cull_mode(CullMode::CounterClockwise),
         (22, _) => return ret(INVALID_CALL),
         (137, _) => r.set_lighting(value != 0),
-        (7 | 15 | 27 | 28, 0) => (), // Z, alpha test/blend and fog are disabled
+        (7, 0 | 1) => r.set_depth_enable(value != 0),
+        (14, _) => r.set_depth_write(value != 0),
+        (23, _) => match CompareFunc::try_from(value) {
+            Ok(compare) => r.set_depth_compare(compare),
+            Err(err) => return status(Err(err)),
+        },
+        (15 | 27 | 28, 0) => (), // Alpha test/blend and fog are disabled.
         _ => return ret(NOT_AVAILABLE),
     }
     ret(S_OK)
@@ -761,7 +868,7 @@ pub static IDIRECT3D9: IfaceDef = IfaceDef {
         export!("CheckDeviceType", 6, check_device_type),
         export!("CheckDeviceFormat", 7, check_device_format),
         export!("CheckDeviceMultiSampleType", 7, unsupported),
-        export!("CheckDepthStencilMatch", 6, unsupported),
+        export!("CheckDepthStencilMatch", 6, check_depth_stencil_match),
         export!("CheckDeviceFormatConversion", 5, unsupported),
         export!("GetDeviceCaps", 4, adapter_caps),
         unhandled!("GetAdapterMonitor", 2),
@@ -803,7 +910,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("CreateVertexBuffer", 7, unsupported),
         export!("CreateIndexBuffer", 7, unsupported),
         export!("CreateRenderTarget", 9, create_render_target),
-        export!("CreateDepthStencilSurface", 9, unsupported),
+        export!("CreateDepthStencilSurface", 9, create_depth_surface),
         export!("UpdateSurface", 5, unsupported),
         export!("UpdateTexture", 3, unsupported),
         export!("GetRenderTargetData", 3, unsupported),
@@ -813,8 +920,8 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("CreateOffscreenPlainSurface", 7, unsupported),
         export!("SetRenderTarget", 3, set_render_target),
         export!("GetRenderTarget", 3, get_render_target),
-        export!("SetDepthStencilSurface", 2, unsupported),
-        export!("GetDepthStencilSurface", 2, unsupported),
+        export!("SetDepthStencilSurface", 2, set_depth_surface),
+        export!("GetDepthStencilSurface", 2, get_depth_surface),
         export!("BeginScene", 1, begin_scene),
         export!("EndScene", 1, end_scene),
         export!("Clear", 7, clear),
