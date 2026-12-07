@@ -1,5 +1,6 @@
 //! Win32 ABI adapter for the standalone D3D9 renderer.
 pub(super) mod declaration;
+pub(super) mod shader;
 
 use std::{collections::BTreeMap, ops::Range};
 
@@ -31,6 +32,8 @@ pub struct Device {
     stream_id: Option<u32>,
     index_id: Option<u32>,
     declaration: Option<declaration::Binding>,
+    vertex_shaders: BTreeMap<u32, d3d9_wgpu::VertexShader>,
+    vertex_shader: Option<shader::Binding>,
 }
 
 struct Buffer {
@@ -227,9 +230,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[37] = 1; // MaxTextureBlendStages
     caps[38] = 1; // MaxSimultaneousTextures
     caps[47] = 1; // MaxStreams
-    caps[48] = (Fvf::XYZ | Fvf::NORMAL | Fvf::DIFFUSE | Fvf::TEX1)
-        .vertex_size()
-        .unwrap();
+    caps[48] = s.renderer().map_or(0, |renderer| renderer.gpu.device.limits().max_vertex_buffer_array_stride);
     caps[58] = 1; // NumberOfAdaptersInGroup
     caps[60] = 1; // NumSimultaneousRTs
     for (i, value) in caps.into_iter().enumerate() {
@@ -352,6 +353,8 @@ fn create_device(s: &mut Session) -> ApiResult {
             stream_id: None,
             index_id: None,
             declaration: None,
+            vertex_shaders: BTreeMap::new(),
+            vertex_shader: None,
         },
     );
     for (i, value) in [width, height, format as u32, 1].into_iter().enumerate() {
@@ -1494,11 +1497,11 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetVertexDeclaration", 2, declaration::get),
         export!("SetFVF", 2, set_fvf),
         export!("GetFVF", 2, unsupported),
-        export!("CreateVertexShader", 3, unsupported),
-        export!("SetVertexShader", 2, set_fixed_function_shader),
-        export!("GetVertexShader", 2, unsupported),
-        export!("SetVertexShaderConstantF", 4, unsupported),
-        export!("GetVertexShaderConstantF", 4, unsupported),
+        export!("CreateVertexShader", 3, shader::create),
+        export!("SetVertexShader", 2, shader::set),
+        export!("GetVertexShader", 2, shader::get),
+        export!("SetVertexShaderConstantF", 4, shader::set_constants),
+        export!("GetVertexShaderConstantF", 4, shader::get_constants),
         export!("SetVertexShaderConstantI", 4, unsupported),
         export!("GetVertexShaderConstantI", 4, unsupported),
         export!("SetVertexShaderConstantB", 4, unsupported),

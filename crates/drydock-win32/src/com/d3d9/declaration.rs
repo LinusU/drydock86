@@ -1,6 +1,7 @@
-//! Fixed-function declarations with layouts equivalent to supported FVFs.
+//! Guest vertex declarations and their optional fixed-function equivalents.
 
 use super::*;
+use d3d9_wgpu::{VertexDeclaration, VertexElement, VertexElementFormat};
 
 const END: [u8; 8] = [255, 0, 0, 0, 17, 0, 0, 0];
 
@@ -21,14 +22,45 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
         let element: [u8; 8] = s.mem.slice(ptr + i * 8, 8)?.try_into().unwrap();
         elements.push(element);
         if element == END {
-            let Some(fvf) = as_fvf(&elements[..elements.len() - 1]) else {
-                return ret(NOT_AVAILABLE);
-            };
+            let entries = &elements[..elements.len() - 1];
+            if let Err(err) = decode(entries) {
+                return status(Err(err));
+            }
+            let fvf = as_fvf(entries).unwrap_or(Fvf::from_bits(0));
             make_declaration(s, s.this_obj()?, out, elements, fvf)?;
             return ret(S_OK);
         }
     }
     ret(INVALID_CALL)
+}
+
+fn decode(elements: &[[u8; 8]]) -> d3d9_wgpu::Result<VertexDeclaration> {
+    let attributes = elements
+        .iter()
+        .map(
+            |&[
+                stream_low,
+                stream_high,
+                off_low,
+                off_high,
+                ty,
+                method,
+                usage,
+                usage_index,
+            ]| {
+                if stream_low != 0 || stream_high != 0 || method != 0 {
+                    return Err(d3d9_wgpu::Error::Unsupported("vertex stream or declaration method"));
+                }
+                Ok(VertexElement {
+                    offset: u16::from_le_bytes([off_low, off_high]),
+                    format: VertexElementFormat::try_from(ty)?,
+                    usage,
+                    usage_index,
+                })
+            },
+        )
+        .collect::<d3d9_wgpu::Result<Vec<_>>>()?;
+    VertexDeclaration::new(&attributes)
 }
 
 fn as_fvf(elements: &[[u8; 8]]) -> Option<Fvf> {
@@ -105,7 +137,10 @@ pub(super) fn set(s: &mut Session) -> ApiResult {
         fvf: Fvf::from_bits(*fvf),
     };
     let d = device(s)?;
-    let result = d.renderer.set_fvf(binding.fvf);
+    let result = decode(&binding.elements[..binding.elements.len() - 1]).and_then(|declaration| {
+        let fvf = (binding.fvf.bits() != 0).then_some(binding.fvf);
+        d.renderer.set_vertex_declaration(&declaration, fvf)
+    });
     if result.is_ok() {
         d.declaration = Some(binding);
     }
