@@ -326,6 +326,13 @@ pub fn lstrcmpi_a(s: &mut Session) -> ApiResult {
     let b = ansi_to_utf16(&s.mem.read_cstr(b, 0x100000)?);
     Ok(ApiRet::Ret(linguistic_cmp(&a, &b, true) as u32))
 }
+pub fn lstrcmp_w(s: &mut Session) -> ApiResult {
+    let [a, b] = s.args::<2>()?;
+    let a = s.mem.read_wstr(a, 0x100000)?;
+    let b = s.mem.read_wstr(b, 0x100000)?;
+    Ok(ApiRet::Ret(linguistic_cmp(&a, &b, false) as u32))
+}
+
 pub fn lstrlen_a(s: &mut Session) -> ApiResult {
     let [p] = s.args::<1>()?;
     if p == 0 {
@@ -363,6 +370,16 @@ pub fn lstrcpyn_a(s: &mut Session) -> ApiResult {
     s.mem.write(d, &b)?;
     Ok(ApiRet::Ret(d))
 }
+pub fn lstrcpyn_w(s: &mut Session) -> ApiResult {
+    let [dst, src, capacity] = s.args::<3>()?;
+    if (capacity as i32) > 0 {
+        let units = s.mem.read_wstr(src, capacity - 1)?;
+        let bytes: Vec<_> = units.into_iter().chain([0]).flat_map(u16::to_le_bytes).collect();
+        s.mem.write(dst, &bytes)?;
+    }
+    Ok(ApiRet::Ret(dst))
+}
+
 pub fn lstrcat_a(s: &mut Session) -> ApiResult {
     let [d, src] = s.args::<2>()?;
     let len = s.mem.read_cstr(d, 0x1000_0000)?.len() as u32;

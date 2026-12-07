@@ -604,8 +604,8 @@ fn short_name(name: &str) -> String {
     }
 }
 
-fn write_find_data(s: &mut Session, p: u32, e: &vfs::DirEntry) -> Result<(), ApiError> {
-    let mut b = vec![0u8; 320];
+fn write_find_data(s: &mut Session, p: u32, e: &vfs::DirEntry, wide: bool) -> Result<(), ApiError> {
+    let mut b = vec![0u8; if wide { 592 } else { 320 }];
     let put = |b: &mut Vec<u8>, o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
     put(&mut b, 0, e.attrs);
     for o in [4usize, 12, 20] {
@@ -613,19 +613,36 @@ fn write_find_data(s: &mut Session, p: u32, e: &vfs::DirEntry) -> Result<(), Api
     }
     put(&mut b, 28, (e.size >> 32) as u32);
     put(&mut b, 32, e.size as u32);
-    let n = crate::strings::encode_ansi(&e.name);
-    let k = n.len().min(259);
-    b[44..44 + k].copy_from_slice(&n[..k]);
-    let sn = short_name(&e.name);
-    let sk = sn.len().min(13);
-    b[304..304 + sk].copy_from_slice(&sn.as_bytes()[..sk]);
+    let short = short_name(&e.name);
+    if wide {
+        for (start, max, name) in [(44, 259, e.name.as_str()), (564, 13, short.as_str())] {
+            for (i, unit) in name.encode_utf16().take(max).enumerate() {
+                let offset = start + i * 2;
+                b[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+        }
+    } else {
+        for (start, max, name) in [(44, 259, e.name.as_str()), (304, 13, short.as_str())] {
+            let bytes = crate::strings::encode_ansi(name);
+            let count = bytes.len().min(max);
+            b[start..start + count].copy_from_slice(&bytes[..count]);
+        }
+    }
     s.mem.write(p, &b)?;
     Ok(())
 }
 
 pub fn find_first_file_a(s: &mut Session) -> ApiResult {
+    find_first_file(s, false)
+}
+
+pub fn find_first_file_w(s: &mut Session) -> ApiResult {
+    find_first_file(s, true)
+}
+
+fn find_first_file(s: &mut Session, wide: bool) -> ApiResult {
     let [p, data] = s.args::<2>()?;
-    let pattern = s.read_str(p)?;
+    let pattern = if wide { s.read_wstr(p)? } else { s.read_str(p)? };
     let Some(gp) = s.guest_path(&pattern) else {
         s.set_last_error(3);
         return Ok(ApiRet::Ret(INVALID_HANDLE_VALUE));
@@ -652,12 +669,20 @@ pub fn find_first_file_a(s: &mut Session) -> ApiResult {
         return Ok(ApiRet::Ret(INVALID_HANDLE_VALUE));
     }
     let first = entries.remove(0);
-    write_find_data(s, data, &first)?;
+    write_find_data(s, data, &first, wide)?;
     let (h, _) = s.objects.create_handle(KObj::Find(FindState { entries }), None);
     Ok(ApiRet::Ret(h))
 }
 
 pub fn find_next_file_a(s: &mut Session) -> ApiResult {
+    find_next_file(s, false)
+}
+
+pub fn find_next_file_w(s: &mut Session) -> ApiResult {
+    find_next_file(s, true)
+}
+
+fn find_next_file(s: &mut Session, wide: bool) -> ApiResult {
     let [h, data] = s.args::<2>()?;
     let next = match s.objects.by_handle_mut(h) {
         Some(KObj::Find(f)) => {
@@ -674,7 +699,7 @@ pub fn find_next_file_a(s: &mut Session) -> ApiResult {
     };
     match next {
         Some(e) => {
-            write_find_data(s, data, &e)?;
+            write_find_data(s, data, &e, wide)?;
             Ok(ApiRet::Ret(1))
         }
         None => {
@@ -710,6 +735,15 @@ pub fn get_current_directory_a(s: &mut Session) -> ApiResult {
     let [n, buf] = s.args::<2>()?;
     let d = s.cwd().display();
     ret_path(s, buf, n, &d)
+}
+
+pub fn get_current_directory_w(s: &mut Session) -> ApiResult {
+    let [capacity, buffer] = s.args::<2>()?;
+    let path = s.cwd().display();
+    let len = match s.write_wstr_buf(buffer, capacity, &path)? {
+        Ok(written) | Err(written) => written,
+    };
+    Ok(ApiRet::Ret(len))
 }
 
 pub fn set_current_directory_a(s: &mut Session) -> ApiResult {
