@@ -2723,14 +2723,24 @@ fn window_at(s: &Session, x: i32, y: i32) -> u32 {
 // ---------------------------------------------------------------- resources
 
 fn load_icon_cursor(s: &mut Session) -> ApiResult {
+    load_icon_cursor_encoded(s, false)
+}
+
+fn load_icon_cursor_w(s: &mut Session) -> ApiResult {
+    load_icon_cursor_encoded(s, true)
+}
+
+fn load_icon_cursor_encoded(s: &mut Session, wide: bool) -> ApiResult {
+    use drydock_core::pe::ResId;
     let [hinst, name] = s.args::<2>()?;
-    // Handles are stable tokens derived from (module, resource id); system cursors and
-    // icons (hinst == NULL) are pre-defined.
-    let id = match s.read_str_or_id(name)? {
-        StrOrId::Id(i) => i,
-        StrOrId::Str(n) => {
+    // Handles are stable tokens derived from (module, resource id). A null
+    // instance selects the predefined system icons and cursors.
+    let rid = crate::dll::kernel32::res_id_encoded(s, name, wide)?;
+    let id = match &rid {
+        ResId::Id(i) => *i,
+        ResId::Name(name) => {
             let mut h: u32 = 0x811c_9dc5;
-            for b in n.to_uppercase().bytes() {
+            for b in name.bytes() {
                 h = (h ^ b as u32).wrapping_mul(0x0100_0193);
             }
             h & 0xffff
@@ -2738,53 +2748,77 @@ fn load_icon_cursor(s: &mut Session) -> ApiResult {
     };
     let h = 0x0002_0000 | (hinst & 0xff0000) >> 8 | id;
     if hinst != 0 {
-        let rid = crate::dll::kernel32::res_id(s, name)?;
         s.user.icons.insert(h, (hinst, rid));
     }
     Ok(ApiRet::Ret(h))
 }
 
-fn load_string_a(s: &mut Session) -> ApiResult {
-    let [hinst, id, buf, n] = s.args::<4>()?;
-    let block = (id >> 4) + 1;
-    let Some((ptr, size)) = crate::dll::kernel32::find_resource(
-        s,
-        hinst,
-        drydock_core::pe::ResId::Id(drydock_core::pe::RT_STRING),
-        drydock_core::pe::ResId::Id(block),
-    ) else {
-        if n > 0 {
-            s.mem.write_u8(buf, 0)?;
-        }
-        return Ok(ApiRet::Ret(0));
+fn string_resource(s: &Session, hinst: u32, id: u32) -> Result<Option<(u32, u32)>, ApiError> {
+    use drydock_core::pe::{RT_STRING, ResId};
+    let Some((ptr, size)) =
+        crate::dll::kernel32::find_resource(s, hinst, ResId::Id(RT_STRING), ResId::Id((id >> 4) + 1))
+    else {
+        return Ok(None);
     };
-    let data = s.mem.read_vec(ptr, size)?;
-    let mut off = 0usize;
-    for i in 0..16 {
-        if off + 2 > data.len() {
-            break;
-        }
-        let len = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+    let data = s.mem.slice(ptr, size)?;
+    let mut off = 0;
+    for i in 0..=(id & 15) {
+        let Some(length) = data.get(off..off + 2) else {
+            return Ok(None);
+        };
+        let len = u16::from_le_bytes([length[0], length[1]]) as usize;
         off += 2;
-        if i == (id & 15) as usize {
-            let w: Vec<u16> = data[off..off + len * 2]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let st = String::from_utf16_lossy(&w);
-            if n == 0 {
-                return Ok(ApiRet::Ret(0));
-            }
-            return Ok(ApiRet::Ret(s.write_str_trunc(buf, n, &st)?));
+        if off + len * 2 > data.len() {
+            return Ok(None);
+        }
+        if i == (id & 15) {
+            return Ok(Some((ptr + off as u32, len as u32)));
         }
         off += len * 2;
     }
-    if n > 0 {
-        s.mem.write_u8(buf, 0)?;
+    Ok(None)
+}
+
+fn load_string_a(s: &mut Session) -> ApiResult {
+    let [hinst, id, buf, capacity] = s.args::<4>()?;
+    if capacity == 0 {
+        return Ok(ApiRet::Ret(0));
     }
-    Ok(ApiRet::Ret(0))
+    let text = if let Some((ptr, len)) = string_resource(s, hinst, id)? {
+        let bytes = s.mem.slice(ptr, len * 2)?;
+        let units: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::new()
+    };
+    Ok(ApiRet::Ret(s.write_str_trunc(buf, capacity, &text)?))
+}
+
+fn load_string_w(s: &mut Session) -> ApiResult {
+    let [hinst, id, buf, capacity] = s.args::<4>()?;
+    let resource = string_resource(s, hinst, id)?;
+    if capacity == 0 {
+        let (ptr, len) = resource.unwrap_or_default();
+        s.mem.write_u32(buf, ptr)?;
+        return Ok(ApiRet::Ret(len));
+    }
+
+    let (ptr, len) = resource.unwrap_or_default();
+    let count = len.min(capacity - 1);
+    let mut bytes = if count == 0 {
+        Vec::new()
+    } else {
+        s.mem.read_vec(ptr, count * 2)?
+    };
+    bytes.extend([0, 0]);
+    s.mem.write(buf, &bytes)?;
+    Ok(ApiRet::Ret(count))
 }
 
 // ---------------------------------------------------------------- strings & rects
@@ -3478,8 +3512,11 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("IsZoomed", 1, is_zoomed),
     export!("KillTimer", 2, kill_timer),
     export!("LoadCursorA", 2, load_icon_cursor),
+    export!("LoadCursorW", 2, load_icon_cursor_w),
     export!("LoadIconA", 2, load_icon_cursor),
+    export!("LoadIconW", 2, load_icon_cursor_w),
     export!("LoadStringA", 4, load_string_a),
+    export!("LoadStringW", 4, load_string_w),
     export!("MapVirtualKeyA", 2, map_virtual_key_a),
     export!("MapWindowPoints", 4, map_window_points),
     export!("MessageBoxA", 4, message_box_a),

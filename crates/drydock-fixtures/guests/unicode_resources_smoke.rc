@@ -1,0 +1,5 @@
+MYDATA RCDATA { 123 }
+STRINGTABLE
+BEGIN
+  42 "Wide resource"
+END

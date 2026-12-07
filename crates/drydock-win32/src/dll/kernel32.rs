@@ -1459,10 +1459,14 @@ fn get_proc_address(s: &mut Session) -> ApiResult {
 
 // Resources
 pub(crate) fn res_id(s: &Session, p: u32) -> Result<ResId, ApiError> {
+    res_id_encoded(s, p, false)
+}
+
+pub(crate) fn res_id_encoded(s: &Session, p: u32, wide: bool) -> Result<ResId, ApiError> {
     if p < 0x10000 {
         return Ok(ResId::Id(p));
     }
-    let name = s.read_str(p)?;
+    let name = if wide { s.read_wstr(p)? } else { s.read_str(p)? };
     if let Some(n) = name.strip_prefix('#')
         && let Ok(v) = n.parse()
     {
@@ -1471,7 +1475,7 @@ pub(crate) fn res_id(s: &Session, p: u32) -> Result<ResId, ApiError> {
     Ok(ResId::Name(name.to_uppercase()))
 }
 
-pub fn find_resource(s: &mut Session, hmod: u32, ty: ResId, name: ResId) -> Option<(u32, u32)> {
+pub fn find_resource(s: &Session, hmod: u32, ty: ResId, name: ResId) -> Option<(u32, u32)> {
     let hmod = if hmod == 0 { s.process.image_base } else { hmod };
     let m = s.modules.get(hmod)?;
     let e = m.resources.iter().find(|r| r.ty == ty && r.name == name)?;
@@ -1479,9 +1483,17 @@ pub fn find_resource(s: &mut Session, hmod: u32, ty: ResId, name: ResId) -> Opti
 }
 
 pub(crate) fn find_resource_a(s: &mut Session) -> ApiResult {
+    find_resource_by_encoding(s, false)
+}
+
+fn find_resource_w(s: &mut Session) -> ApiResult {
+    find_resource_by_encoding(s, true)
+}
+
+fn find_resource_by_encoding(s: &mut Session, wide: bool) -> ApiResult {
     let [h, name, ty] = s.args::<3>()?;
-    let name = res_id(s, name)?;
-    let ty = res_id(s, ty)?;
+    let name = res_id_encoded(s, name, wide)?;
+    let ty = res_id_encoded(s, ty, wide)?;
     match find_resource(s, h, ty, name) {
         Some((ptr, size)) => {
             let rec = s.sys_alloc(8)?;
@@ -1773,6 +1785,7 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("FindNextFileW", 2, find_next_file_w),
     export!("FindNextFileA", 2, find_next_file_a),
     export!("FindResourceA", 3, find_resource_a),
+    export!("FindResourceW", 3, find_resource_w),
     export!("FlushFileBuffers", 1, flush_file_buffers),
     export!("FlushInstructionCache", 3, flush_instruction_cache),
     export!("FreeEnvironmentStringsA", 1, free_environment_strings),
