@@ -29,6 +29,8 @@ void entry(void) {
                                          D3DFMT_D16)) ExitProcess(33);
     IDirect3DDevice9 *dev=0;
     if (IDirect3D9_CreateDevice(d3d,0,D3DDEVTYPE_HAL,wnd,D3DCREATE_SOFTWARE_VERTEXPROCESSING,&params,&dev)) ExitProcess(12);
+    UINT budget=IDirect3DDevice9_GetAvailableTextureMem(dev);
+    if (!budget || budget % (1 << 20)) ExitProcess(45);
     if (IDirect3D9_CheckDeviceFormat(d3d,0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DUSAGE_RENDERTARGET,
                                     D3DRTYPE_TEXTURE,D3DFMT_A8R8G8B8)) ExitProcess(20);
     if (IDirect3D9_CheckDeviceFormat(d3d,0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DUSAGE_RENDERTARGET,

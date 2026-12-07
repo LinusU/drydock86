@@ -949,6 +949,49 @@ fn get_d3d(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
+fn available_texture_memory(s: &mut Session) -> ApiResult {
+    const MIB: u64 = 1 << 20;
+    // Use the virtual adapter's budget. wgpu does not expose a portable VRAM budget.
+    let free = if s.display.vram_heap == 0 {
+        crate::surface::VRAM_SIZE
+    } else {
+        s.vram_free()
+    };
+    let d = device(s)?;
+    let color_bytes = |target: &RenderTarget| {
+        let desc = target.desc();
+        u64::from(desc.width) * u64::from(desc.height) * 4
+    };
+    let depth_bytes = |surface: &DepthSurface| {
+        let desc = surface.desc();
+        u64::from(desc.width) * u64::from(desc.height) * 2
+    };
+    let back = d.renderer.back_buffer();
+    let depth = d.renderer.depth_surface();
+    let mut used = color_bytes(&back) + depth.as_ref().map_or(0, depth_bytes);
+    used += d.buffers.values().map(|b| u64::from(b.size)).sum::<u64>();
+    used += d.textures.values().map(|(_, rt)| color_bytes(rt)).sum::<u64>();
+    for surface in d.surfaces.values() {
+        used += match surface {
+            Surface::Color(rt)
+                if rt.as_wgpu_texture() != back.as_wgpu_texture()
+                    && !d
+                        .textures
+                        .values()
+                        .any(|(_, target)| target.as_wgpu_texture() == rt.as_wgpu_texture()) =>
+            {
+                color_bytes(rt)
+            }
+            Surface::Depth(surface) if depth.as_ref().is_none_or(|bound| !bound.same_surface(surface)) => {
+                depth_bytes(surface)
+            }
+            _ => 0,
+        };
+    }
+    let estimated = u64::from(free).saturating_sub(used);
+    ret(((estimated + MIB / 2) / MIB * MIB) as u32)
+}
+
 fn cooperative_level(_s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
@@ -1186,7 +1229,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("AddRef", 1, add_ref),
         export!("Release", 1, release),
         export!("TestCooperativeLevel", 1, cooperative_level),
-        unhandled!("GetAvailableTextureMem", 1),
+        export!("GetAvailableTextureMem", 1, available_texture_memory),
         export!("EvictManagedResources", 1, unsupported),
         export!("GetDirect3D", 2, get_d3d),
         export!("GetDeviceCaps", 2, device_caps),
