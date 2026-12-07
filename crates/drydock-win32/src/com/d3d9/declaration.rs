@@ -48,19 +48,23 @@ fn decode(elements: &[[u8; 8]]) -> d3d9_wgpu::Result<VertexDeclaration> {
                 usage,
                 usage_index,
             ]| {
-                if stream_low != 0 || stream_high != 0 || method != 0 {
-                    return Err(d3d9_wgpu::Error::Unsupported("vertex stream or declaration method"));
+                if method != 0 {
+                    return Err(d3d9_wgpu::Error::Unsupported("vertex declaration method"));
                 }
-                Ok(VertexElement {
-                    offset: u16::from_le_bytes([off_low, off_high]),
-                    format: VertexElementFormat::try_from(ty)?,
-                    usage,
-                    usage_index,
-                })
+                let stream = u32::from(u16::from_le_bytes([stream_low, stream_high]));
+                Ok((
+                    stream,
+                    VertexElement {
+                        offset: u16::from_le_bytes([off_low, off_high]),
+                        format: VertexElementFormat::try_from(ty)?,
+                        usage,
+                        usage_index,
+                    },
+                ))
             },
         )
         .collect::<d3d9_wgpu::Result<Vec<_>>>()?;
-    VertexDeclaration::new(&attributes)
+    VertexDeclaration::from_streams(&attributes)
 }
 
 fn as_fvf(elements: &[[u8; 8]]) -> Option<Fvf> {

@@ -24,6 +24,7 @@ use super::{
 
 const INVALID_CALL: u32 = 0x8876_086c;
 const NOT_AVAILABLE: u32 = 0x8876_086a;
+const MAX_VERTEX_STREAMS: usize = 16;
 
 pub struct Device {
     renderer: d3d9_wgpu::Device,
@@ -33,7 +34,7 @@ pub struct Device {
     textures: BTreeMap<u32, TextureResource>,
     surfaces: BTreeMap<u32, Surface>,
     buffers: BTreeMap<u32, Buffer>,
-    stream_id: Option<u32>,
+    stream_ids: [Option<u32>; MAX_VERTEX_STREAMS],
     index_id: Option<u32>,
     declaration: Option<declaration::Binding>,
     vertex_shaders: BTreeMap<u32, d3d9_wgpu::VertexShader>,
@@ -266,12 +267,12 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
         // Conservative bounds based on the capacity of an unindexed XYZ triangle list.
         caps[45] = (buffer_size / (3 * xyz_stride)) as u32; // MaxPrimitiveCount
         caps[46] = (buffer_size / xyz_stride).saturating_sub(1) as u32; // MaxVertexIndex
+        caps[47] = limits.max_vertex_buffers.min(MAX_VERTEX_STREAMS as u32); // MaxStreams
         caps[48] = limits.max_vertex_buffer_array_stride; // MaxStreamStride
     }
     caps[36] = 0x4f; // Disable, SelectArg1/2, Modulate and Add.
     caps[37] = 1; // MaxTextureBlendStages
     caps[38] = 1; // MaxSimultaneousTextures
-    caps[47] = 1; // MaxStreams
     caps[58] = 1; // NumberOfAdaptersInGroup
     caps[59] = 3; // UBYTE4 and UBYTE4N vertex declaration formats.
     caps[60] = 1; // NumSimultaneousRTs
@@ -393,7 +394,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             textures: BTreeMap::new(),
             surfaces: BTreeMap::new(),
             buffers: BTreeMap::new(),
-            stream_id: None,
+            stream_ids: [None; MAX_VERTEX_STREAMS],
             index_id: None,
             declaration: None,
             vertex_shaders: BTreeMap::new(),
@@ -1056,7 +1057,7 @@ fn set_stream_source(s: &mut Session) -> ApiResult {
     };
     let result = d.renderer.set_stream_source(stream, buffer, u64::from(offset), stride);
     if result.is_ok() {
-        d.stream_id = id;
+        d.stream_ids[stream as usize] = id;
     }
     status(result)
 }
@@ -1081,10 +1082,16 @@ fn is_buffer_locked(d: &Device, id: Option<u32>) -> bool {
     id.and_then(|id| d.buffers.get(&id)).is_some_and(|b| b.lock.is_some())
 }
 
+fn vertex_streams_locked(d: &Device) -> bool {
+    d.stream_ids.iter().enumerate().any(|(stream, &id)| {
+        is_buffer_locked(d, id) && d.renderer.uses_vertex_stream(stream as u32)
+    })
+}
+
 fn draw_primitive(s: &mut Session) -> ApiResult {
     let [_, kind, start, count] = s.args::<4>()?;
     let d = device(s)?;
-    if is_buffer_locked(d, d.stream_id) {
+    if vertex_streams_locked(d) {
         return ret(INVALID_CALL);
     }
     let result = PrimitiveType::try_from(kind).and_then(|kind| d.renderer.draw_primitive(kind, start, count));
@@ -1097,7 +1104,7 @@ fn draw_indexed_primitive(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     };
     let d = device(s)?;
-    if is_buffer_locked(d, d.stream_id) || is_buffer_locked(d, d.index_id) {
+    if vertex_streams_locked(d) || is_buffer_locked(d, d.index_id) {
         return ret(INVALID_CALL);
     }
     let result = PrimitiveType::try_from(kind).and_then(|kind| {
@@ -1351,6 +1358,10 @@ fn draw_primitive_up(s: &mut Session) -> ApiResult {
         Err(err) => return status(Err(err)),
     };
     let (kind, len) = len;
+    let d = device(s)?;
+    if (1..d.renderer.capabilities().vertex_streams).any(|stream| d.renderer.uses_vertex_stream(stream)) {
+        return ret(INVALID_CALL);
+    }
     if count == 0 {
         return status(device(s)?.renderer.draw_primitive(kind, 0, 0));
     }
@@ -1358,13 +1369,15 @@ fn draw_primitive_up(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let bytes = s.mem.read_vec(ptr, len)?;
-    let r = &mut device(s)?.renderer;
+    let d = device(s)?;
+    let r = &mut d.renderer;
     let result = (|| {
         let buffer = r.create_vertex_buffer(u64::from(len))?;
         r.write_vertex_buffer(&buffer, 0, &bytes)?;
         r.set_stream_source(0, Some(&buffer), 0, stride)?;
         let draw = r.draw_primitive(kind, 0, count);
         r.set_stream_source(0, None, 0, 0)?;
+        d.stream_ids[0] = None;
         draw
     })();
     status(result)
