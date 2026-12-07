@@ -63,8 +63,30 @@ void entry(void) {
     IDirect3DTexture9_Release(texture);
     if (IDirect3DDevice9_Clear(dev,0,0,D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER,0xff0000ff,1,0)) ExitProcess(13);
     if (IDirect3DDevice9_SetFVF(dev,D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)) ExitProcess(14);
+    IDirect3DVertexBuffer9 *vb;
+    IDirect3DIndexBuffer9 *ib;
+    if (IDirect3DDevice9_CreateVertexBuffer(dev,sizeof(tri),D3DUSAGE_WRITEONLY,0,D3DPOOL_MANAGED,
+                                            &vb,0)) ExitProcess(38);
+    if (IDirect3DDevice9_CreateIndexBuffer(dev,6,D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,D3DFMT_INDEX16,
+                                          D3DPOOL_DEFAULT,&ib,0)) ExitProcess(39);
+    D3DVERTEXBUFFER_DESC vb_desc;
+    if (IDirect3DVertexBuffer9_GetDesc(vb,&vb_desc) || vb_desc.Pool != D3DPOOL_MANAGED ||
+        vb_desc.Size != sizeof(tri)) ExitProcess(44);
+    Vertex *vertices;
+    WORD *indices;
+    if (IDirect3DVertexBuffer9_Lock(vb,0,0,(void **)&vertices,0)) ExitProcess(40);
+    if (IDirect3DIndexBuffer9_Lock(ib,0,0,(void **)&indices,D3DLOCK_DISCARD)) ExitProcess(41);
+    for (unsigned i=0; i<3; i++) {
+        vertices[i]=tri[i];
+        indices[i]=i;
+    }
+    if (IDirect3DVertexBuffer9_Unlock(vb) || IDirect3DIndexBuffer9_Unlock(ib)) ExitProcess(42);
+    if (IDirect3DDevice9_SetStreamSource(dev,0,vb,0,sizeof(Vertex)) || IDirect3DDevice9_SetIndices(dev,ib))
+        ExitProcess(43);
     if (IDirect3DDevice9_BeginScene(dev)) ExitProcess(15);
-    if (IDirect3DDevice9_DrawPrimitiveUP(dev,D3DPT_TRIANGLELIST,1,tri,sizeof(Vertex))) ExitProcess(16);
+    if (IDirect3DDevice9_DrawIndexedPrimitive(dev,D3DPT_TRIANGLELIST,0,0,3,0,1)) ExitProcess(16);
+    IDirect3DVertexBuffer9_Release(vb);
+    IDirect3DIndexBuffer9_Release(ib);
     if (IDirect3DDevice9_SetTexture(dev,0,0)) ExitProcess(36);
     for (unsigned i=0; i<3; i++) {
         tri[i].z=.75f;

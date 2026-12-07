@@ -1,5 +1,5 @@
 //! Win32 ABI adapter for the standalone D3D9 renderer.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 use crate::api::*;
 use crate::export;
@@ -7,11 +7,14 @@ use crate::session::Session;
 use crate::surface::Fmt;
 
 use d3d9_wgpu::{
-    Color, ColorFormat, CompareFunc, CullMode, DepthFormat, DepthSurface, DepthSurfaceDesc, Direct3D9, Fvf, Matrix,
-    PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, Transform, Viewport,
+    Color, ColorFormat, CompareFunc, CullMode, DepthFormat, DepthSurface, DepthSurfaceDesc, Direct3D9, Fvf,
+    IndexBuffer, IndexFormat, Matrix, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, Transform,
+    VertexBuffer, Viewport,
 };
 
-use super::{ComKind, E_NOINTERFACE, Guid, IID_IUNKNOWN, IfaceDef, S_OK, add_ref, guid, query_interface, release};
+use super::{
+    ComKind, E_NOINTERFACE, E_OUTOFMEMORY, Guid, IID_IUNKNOWN, IfaceDef, S_OK, add_ref, guid, query_interface, release,
+};
 
 const INVALID_CALL: u32 = 0x8876_086c;
 const NOT_AVAILABLE: u32 = 0x8876_086a;
@@ -22,6 +25,29 @@ pub struct Device {
     in_scene: bool,
     textures: BTreeMap<u32, (Texture, RenderTarget)>,
     surfaces: BTreeMap<u32, Surface>,
+    buffers: BTreeMap<u32, Buffer>,
+    stream_id: Option<u32>,
+    index_id: Option<u32>,
+}
+
+struct Buffer {
+    raw: BufferType,
+    guest: u32,
+    size: u32,
+    usage: u32,
+    pool: u32,
+    lock: Option<BufferLock>,
+}
+
+enum BufferType {
+    Vertex { buffer: VertexBuffer, fvf: u32 },
+    Index(IndexBuffer),
+}
+
+#[derive(Clone)]
+struct BufferLock {
+    range: Range<u32>,
+    read_only: bool,
 }
 
 enum Surface {
@@ -299,6 +325,9 @@ fn create_device(s: &mut Session) -> ApiResult {
             front: None,
             textures: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            buffers: BTreeMap::new(),
+            stream_id: None,
+            index_id: None,
         },
     );
     for (i, value) in [width, height, format as u32, 1].into_iter().enumerate() {
@@ -529,8 +558,9 @@ fn set_texture(s: &mut Session) -> ApiResult {
 fn resource_get_device(s: &mut Session) -> ApiResult {
     let [_, out] = s.args::<2>()?;
     let id = s.this_obj()?;
-    let Some(ComKind::D3D9Texture { device } | ComKind::D3D9Surface { device, .. }) =
-        s.com_obj(id).map(|obj| &obj.kind)
+    let Some(
+        ComKind::D3D9Texture { device } | ComKind::D3D9Surface { device, .. } | ComKind::D3D9Buffer { device, .. },
+    ) = s.com_obj(id).map(|obj| &obj.kind)
     else {
         return ret(INVALID_CALL);
     };
@@ -595,6 +625,7 @@ pub fn resource_query_interface(
     let resource = match kind {
         ComKind::D3D9Texture { .. } if *iid == RESOURCE_IID || *iid == BASE_TEXTURE_IID => &IDIRECT3DTEXTURE9,
         ComKind::D3D9Surface { .. } if *iid == RESOURCE_IID => &IDIRECT3DSURFACE9,
+        ComKind::D3D9Buffer { index, .. } if *iid == RESOURCE_IID => buffer_interface(*index),
         _ => return Ok(None),
     };
     s.out_iface(out, id, resource)?;
@@ -631,6 +662,276 @@ fn single_level(_: &mut Session) -> ApiResult {
 }
 fn resource_noop(_: &mut Session) -> ApiResult {
     ret(0)
+}
+
+const BUFFER_DYNAMIC: u32 = 0x200;
+const WRITE_ONLY: u32 = 0x08;
+const LOCK_READ_ONLY: u32 = 0x10;
+const LOCK_NO_OVERWRITE: u32 = 0x1000;
+const LOCK_DISCARD: u32 = 0x2000;
+
+fn create_vertex_buffer(s: &mut Session) -> ApiResult {
+    let [_, size, usage, fvf, pool, out, shared] = s.args::<7>()?;
+    if let Some(result) = buffer_creation_error(s, out, pool, shared, usage)? {
+        return ret(result);
+    }
+    if size == 0 {
+        return ret(INVALID_CALL);
+    }
+    let buffer = match device(s)?
+        .renderer
+        .create_vertex_buffer(u64::from(size).next_multiple_of(4))
+    {
+        Ok(buffer) => buffer,
+        Err(err) => return status(Err(err)),
+    };
+    create_buffer(s, out, size, usage, pool, BufferType::Vertex { buffer, fvf })
+}
+
+fn create_index_buffer(s: &mut Session) -> ApiResult {
+    let [_, size, usage, format, pool, out, shared] = s.args::<7>()?;
+    if let Some(result) = buffer_creation_error(s, out, pool, shared, usage)? {
+        return ret(result);
+    }
+    let Ok(format) = IndexFormat::try_from(format) else {
+        return ret(INVALID_CALL);
+    };
+    let buffer = match device(s)?.renderer.create_index_buffer(size, format) {
+        Ok(buffer) => buffer,
+        Err(err) => return status(Err(err)),
+    };
+    create_buffer(s, out, size, usage, pool, BufferType::Index(buffer))
+}
+
+fn buffer_creation_error(
+    s: &mut Session,
+    out: u32,
+    pool: u32,
+    shared: u32,
+    usage: u32,
+) -> Result<Option<u32>, ApiError> {
+    const BUFFER_USAGE: u32 = BUFFER_DYNAMIC | WRITE_ONLY | 0x10 | 0x20 | 0x40;
+    if out == 0 {
+        return Ok(Some(INVALID_CALL));
+    }
+    s.mem.write_u32(out, 0)?;
+    if pool == 1 && usage & BUFFER_DYNAMIC != 0 {
+        return Ok(Some(INVALID_CALL));
+    }
+    if !matches!(pool, 0 | 1) || shared != 0 || usage & !BUFFER_USAGE != 0 {
+        return Ok(Some(NOT_AVAILABLE));
+    }
+    Ok(None)
+}
+
+fn create_buffer(s: &mut Session, out: u32, size: u32, usage: u32, pool: u32, raw: BufferType) -> ApiResult {
+    let Some(aligned) = size.checked_next_multiple_of(4) else {
+        return ret(INVALID_CALL);
+    };
+    let Some(guest) = s.heaps.alloc(&mut s.mem, s.process.sys_heap, aligned, true) else {
+        return ret(E_OUTOFMEMORY);
+    };
+    let owner = s.this_obj()?;
+    let index = matches!(raw, BufferType::Index(_));
+    let id = s.com_new(ComKind::D3D9Buffer { device: owner, index });
+    s.com_addref(owner);
+    device(s)?.buffers.insert(
+        id,
+        Buffer {
+            raw,
+            guest,
+            size,
+            usage,
+            pool,
+            lock: None,
+        },
+    );
+    if let Err(err) = s.out_iface(out, id, buffer_interface(index)) {
+        s.com_release(id);
+        return Err(err);
+    }
+    ret(S_OK)
+}
+
+pub fn destroy_buffer(s: &mut Session, id: u32, owner: u32) {
+    if let Some(buffer) = s.host.d3d9_devices.get_mut(&owner).and_then(|d| d.buffers.remove(&id)) {
+        s.heaps.free(s.process.sys_heap, buffer.guest);
+    }
+    s.com_release(owner);
+}
+
+fn this_buffer(s: &Session) -> Result<(u32, u32), ApiError> {
+    let id = s.this_obj()?;
+    match s.com_obj(id).map(|o| &o.kind) {
+        Some(ComKind::D3D9Buffer { device, .. }) => Ok((*device, id)),
+        _ => Err(ApiError::Fatal("missing D3D9 buffer".into())),
+    }
+}
+
+fn buffer_lock(s: &mut Session) -> ApiResult {
+    let [_, offset, size, out, flags] = s.args::<5>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    s.mem.write_u32(out, 0)?;
+    let (owner, id) = this_buffer(s)?;
+    let b = &mut s
+        .host
+        .d3d9_devices
+        .get_mut(&owner)
+        .unwrap()
+        .buffers
+        .get_mut(&id)
+        .unwrap();
+    let end = if size == 0 { b.size } else { offset.saturating_add(size) };
+    let read_only = flags & LOCK_READ_ONLY != 0;
+    let streaming = flags & (LOCK_NO_OVERWRITE | LOCK_DISCARD);
+    if b.lock.is_some()
+        || offset >= end
+        || end > b.size
+        || flags & !(LOCK_READ_ONLY | LOCK_NO_OVERWRITE | LOCK_DISCARD | 0x800) != 0
+        || (streaming != 0 && (b.usage & BUFFER_DYNAMIC == 0 || read_only))
+        || (read_only && b.usage & WRITE_ONLY != 0)
+        || streaming == (LOCK_NO_OVERWRITE | LOCK_DISCARD)
+    {
+        return ret(INVALID_CALL);
+    }
+    if let BufferType::Index(buffer) = &b.raw {
+        let element = buffer.format().element_size() as u32;
+        if !offset.is_multiple_of(element) || !end.is_multiple_of(element) {
+            return ret(INVALID_CALL);
+        }
+    }
+    s.mem.write_u32(out, b.guest + offset)?;
+    b.lock = Some(BufferLock {
+        range: offset..end,
+        read_only,
+    });
+    ret(S_OK)
+}
+
+fn buffer_unlock(s: &mut Session) -> ApiResult {
+    let (owner, id) = this_buffer(s)?;
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    let b = d.buffers.get_mut(&id).unwrap();
+    let Some(lock) = b.lock.clone() else {
+        return ret(INVALID_CALL);
+    };
+    if !lock.read_only {
+        let result = match &b.raw {
+            BufferType::Vertex { buffer, .. } => {
+                let start = lock.range.start & !3;
+                let end = lock.range.end.next_multiple_of(4);
+                d.renderer
+                    .write_vertex_buffer(buffer, u64::from(start), s.mem.slice(b.guest + start, end - start)?)
+            }
+            BufferType::Index(buffer) => {
+                let start = lock.range.start;
+                d.renderer
+                    .write_index_buffer(buffer, start, s.mem.slice(b.guest + start, lock.range.end - start)?)
+            }
+        };
+        if let Err(err) = result {
+            return status(Err(err));
+        }
+    }
+    b.lock = None;
+    ret(S_OK)
+}
+
+fn buffer_desc(s: &mut Session) -> ApiResult {
+    let [_, out] = s.args::<2>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    let (owner, id) = this_buffer(s)?;
+    let b = &s.host.d3d9_devices[&owner].buffers[&id];
+    let (format, kind) = match &b.raw {
+        BufferType::Vertex { .. } => (100, 6), // D3DFMT_VERTEXDATA, D3DRTYPE_VERTEXBUFFER
+        BufferType::Index(buffer) => (buffer.format() as u32, 7),
+    };
+    for (i, value) in [format, kind, b.usage, b.pool, b.size].into_iter().enumerate() {
+        s.mem.write_u32(out + i as u32 * 4, value)?;
+    }
+    if let BufferType::Vertex { fvf, .. } = &b.raw {
+        s.mem.write_u32(out + 20, *fvf)?;
+    }
+    ret(S_OK)
+}
+
+fn set_stream_source(s: &mut Session) -> ApiResult {
+    let [_, stream, ptr, offset, stride] = s.args::<5>()?;
+    let id = s.obj_of(ptr);
+    let d = device(s)?;
+    let buffer = match id.and_then(|id| d.buffers.get(&id)).map(|b| &b.raw) {
+        Some(BufferType::Vertex { buffer, .. }) => Some(buffer),
+        _ if ptr == 0 => None,
+        _ => return ret(INVALID_CALL),
+    };
+    let result = d.renderer.set_stream_source(stream, buffer, u64::from(offset), stride);
+    if result.is_ok() {
+        d.stream_id = id;
+    }
+    status(result)
+}
+
+fn set_indices(s: &mut Session) -> ApiResult {
+    let [_, ptr] = s.args::<2>()?;
+    let id = s.obj_of(ptr);
+    let d = device(s)?;
+    let buffer = match id.and_then(|id| d.buffers.get(&id)).map(|b| &b.raw) {
+        Some(BufferType::Index(buffer)) => Some(buffer),
+        _ if ptr == 0 => None,
+        _ => return ret(INVALID_CALL),
+    };
+    let result = d.renderer.set_indices(buffer);
+    if result.is_ok() {
+        d.index_id = id;
+    }
+    status(result)
+}
+
+fn is_buffer_locked(d: &Device, id: Option<u32>) -> bool {
+    id.and_then(|id| d.buffers.get(&id)).is_some_and(|b| b.lock.is_some())
+}
+
+fn draw_primitive(s: &mut Session) -> ApiResult {
+    let [_, kind, start, count] = s.args::<4>()?;
+    let d = device(s)?;
+    if is_buffer_locked(d, d.stream_id) {
+        return ret(INVALID_CALL);
+    }
+    status(PrimitiveType::try_from(kind).and_then(|kind| d.renderer.draw_primitive(kind, start, count)))
+}
+
+fn draw_indexed_primitive(s: &mut Session) -> ApiResult {
+    let [_, kind, base, min, vertices, start, count] = s.args::<7>()?;
+    let Some(end) = min.checked_add(vertices) else {
+        return ret(INVALID_CALL);
+    };
+    let d = device(s)?;
+    if is_buffer_locked(d, d.stream_id) || is_buffer_locked(d, d.index_id) {
+        return ret(INVALID_CALL);
+    }
+    status(PrimitiveType::try_from(kind).and_then(|kind| {
+        d.renderer
+            .draw_indexed_primitive(kind, base as i32, min..end, start, count)
+    }))
+}
+
+fn vertex_buffer_type(_: &mut Session) -> ApiResult {
+    ret(6)
+}
+fn index_buffer_type(_: &mut Session) -> ApiResult {
+    ret(7)
+}
+
+pub fn buffer_interface(index: bool) -> &'static IfaceDef {
+    if index {
+        &IDIRECT3DINDEXBUFFER9
+    } else {
+        &IDIRECT3DVERTEXBUFFER9
+    }
 }
 
 fn get_d3d(s: &mut Session) -> ApiResult {
@@ -907,8 +1208,8 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("CreateTexture", 9, create_texture),
         export!("CreateVolumeTexture", 10, unsupported),
         export!("CreateCubeTexture", 8, unsupported),
-        export!("CreateVertexBuffer", 7, unsupported),
-        export!("CreateIndexBuffer", 7, unsupported),
+        export!("CreateVertexBuffer", 7, create_vertex_buffer),
+        export!("CreateIndexBuffer", 7, create_index_buffer),
         export!("CreateRenderTarget", 9, create_render_target),
         export!("CreateDepthStencilSurface", 9, create_depth_surface),
         export!("UpdateSurface", 5, unsupported),
@@ -962,8 +1263,8 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         unhandled!("GetSoftwareVertexProcessing", 1),
         export!("SetNPatchMode", 2, unsupported),
         unhandled!("GetNPatchMode", 1),
-        export!("DrawPrimitive", 4, unsupported),
-        export!("DrawIndexedPrimitive", 7, unsupported),
+        export!("DrawPrimitive", 4, draw_primitive),
+        export!("DrawIndexedPrimitive", 7, draw_indexed_primitive),
         export!("DrawPrimitiveUP", 5, draw_primitive_up),
         export!("DrawIndexedPrimitiveUP", 9, unsupported),
         export!("ProcessVertices", 7, unsupported),
@@ -981,11 +1282,11 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetVertexShaderConstantI", 4, unsupported),
         export!("SetVertexShaderConstantB", 4, unsupported),
         export!("GetVertexShaderConstantB", 4, unsupported),
-        export!("SetStreamSource", 5, unsupported),
+        export!("SetStreamSource", 5, set_stream_source),
         export!("GetStreamSource", 5, unsupported),
         export!("SetStreamSourceFreq", 3, unsupported),
         export!("GetStreamSourceFreq", 3, unsupported),
-        export!("SetIndices", 2, unsupported),
+        export!("SetIndices", 2, set_indices),
         export!("GetIndices", 2, unsupported),
         export!("CreatePixelShader", 3, unsupported),
         export!("SetPixelShader", 2, unsupported),
@@ -1055,5 +1356,49 @@ pub static IDIRECT3DSURFACE9: IfaceDef = IfaceDef {
         export!("UnlockRect", 1, unsupported),
         export!("GetDC", 2, unsupported),
         export!("ReleaseDC", 2, unsupported),
+    ],
+};
+
+pub static IDIRECT3DVERTEXBUFFER9: IfaceDef = IfaceDef {
+    name: "IDirect3DVertexBuffer9",
+    iid: guid("b64bb1b5-fd70-4df6-bf91-19d0a12455e3"),
+    module: "D3D9.DLL",
+    methods: &[
+        export!("QueryInterface", 3, query_interface),
+        export!("AddRef", 1, add_ref),
+        export!("Release", 1, release),
+        export!("GetDevice", 2, resource_get_device),
+        export!("SetPrivateData", 5, unsupported),
+        export!("GetPrivateData", 4, unsupported),
+        export!("FreePrivateData", 2, unsupported),
+        unhandled!("SetPriority", 2),
+        unhandled!("GetPriority", 1),
+        export!("PreLoad", 1, resource_noop),
+        export!("GetType", 1, vertex_buffer_type),
+        export!("Lock", 5, buffer_lock),
+        export!("Unlock", 1, buffer_unlock),
+        export!("GetDesc", 2, buffer_desc),
+    ],
+};
+
+pub static IDIRECT3DINDEXBUFFER9: IfaceDef = IfaceDef {
+    name: "IDirect3DIndexBuffer9",
+    iid: guid("7c9dd65e-d3f7-4529-acee-785830acde35"),
+    module: "D3D9.DLL",
+    methods: &[
+        export!("QueryInterface", 3, query_interface),
+        export!("AddRef", 1, add_ref),
+        export!("Release", 1, release),
+        export!("GetDevice", 2, resource_get_device),
+        export!("SetPrivateData", 5, unsupported),
+        export!("GetPrivateData", 4, unsupported),
+        export!("FreePrivateData", 2, unsupported),
+        unhandled!("SetPriority", 2),
+        unhandled!("GetPriority", 1),
+        export!("PreLoad", 1, resource_noop),
+        export!("GetType", 1, index_buffer_type),
+        export!("Lock", 5, buffer_lock),
+        export!("Unlock", 1, buffer_unlock),
+        export!("GetDesc", 2, buffer_desc),
     ],
 };

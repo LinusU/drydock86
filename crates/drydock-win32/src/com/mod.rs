@@ -129,6 +129,7 @@ pub enum ComKind {
     D3D9Device { parent: u32 },
     D3D9Texture { device: u32 },
     D3D9Surface { device: u32, texture: Option<u32> },
+    D3D9Buffer { device: u32, index: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,6 +266,7 @@ impl Session {
             ComKind::D3D9Device { parent } => d3d9::destroy_device(self, id, parent),
             ComKind::D3D9Texture { device } => d3d9::destroy_texture(self, id, device),
             ComKind::D3D9Surface { device, texture } => d3d9::destroy_surface(self, id, device, texture),
+            ComKind::D3D9Buffer { device, .. } => d3d9::destroy_buffer(self, id, device),
             ComKind::Surface(sf) => ddraw::surface_destroyed(self, id, sf),
             ComKind::DSBuffer(b) => dsound::buffer_destroyed(self, id, *b),
             ComKind::DInputDevice(d) => dinput::device_destroyed(self, id, *d),
@@ -331,6 +333,8 @@ pub static ALL_IFACES: &[&IfaceDef] = &[
     &d3d9::IDIRECT3DDEVICE9,
     &d3d9::IDIRECT3DTEXTURE9,
     &d3d9::IDIRECT3DSURFACE9,
+    &d3d9::IDIRECT3DVERTEXBUFFER9,
+    &d3d9::IDIRECT3DINDEXBUFFER9,
     &d3d::IDIRECT3D7,
     &d3d::IDIRECT3DDEVICE7,
     &d3d::IDIRECT3DVERTEXBUFFER7,
@@ -371,6 +375,7 @@ fn supported(kind: &ComKind) -> Vec<&'static IfaceDef> {
         ComKind::D3D9Device { .. } => vec![&d3d9::IDIRECT3DDEVICE9],
         ComKind::D3D9Texture { .. } => vec![&d3d9::IDIRECT3DTEXTURE9],
         ComKind::D3D9Surface { .. } => vec![&d3d9::IDIRECT3DSURFACE9],
+        ComKind::D3D9Buffer { index, .. } => vec![d3d9::buffer_interface(*index)],
         ComKind::DirectDraw(_) => ddraw::DDRAW_IFACES.to_vec(),
         ComKind::Surface(sf) => {
             let mut v = ddraw::SURFACE_IFACES.to_vec();
@@ -454,7 +459,7 @@ pub fn query_interface(s: &mut Session) -> ApiResult {
 
 fn special_qi(s: &mut Session, id: u32, kind: &ComKind, iid: &Guid, ppv: u32) -> Result<Option<u32>, ApiError> {
     match kind {
-        ComKind::D3D9Texture { .. } | ComKind::D3D9Surface { .. } => {
+        ComKind::D3D9Texture { .. } | ComKind::D3D9Surface { .. } | ComKind::D3D9Buffer { .. } => {
             d3d9::resource_query_interface(s, id, kind, iid, ppv)
         }
         ComKind::DirectDraw(_) => match d3d::ddraw_qi(s, id, iid, ppv)? {
