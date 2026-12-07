@@ -2,6 +2,7 @@
 pub(super) mod declaration;
 pub(super) mod shader;
 mod fragment_state;
+mod texture_transfer;
 mod vertex_state;
 
 use std::{collections::BTreeMap, ops::Range};
@@ -60,11 +61,33 @@ struct BufferLock {
 }
 
 struct TextureResource {
-    texture: Texture,
+    storage: TextureStorage,
     target: Option<RenderTarget>,
     pool: u32,
     guest: Option<u32>,
-    lock_read_only: Option<bool>,
+    lock: Option<texture_transfer::TextureLock>,
+    dirty: Vec<Rect>,
+}
+
+enum TextureStorage {
+    Gpu(Texture),
+    SystemMemory(TextureDesc<TextureFormat>),
+}
+
+impl TextureResource {
+    fn desc(&self) -> TextureDesc<TextureFormat> {
+        match &self.storage {
+            TextureStorage::Gpu(texture) => texture.desc(),
+            TextureStorage::SystemMemory(desc) => *desc,
+        }
+    }
+
+    fn gpu(&self) -> Option<&Texture> {
+        match &self.storage {
+            TextureStorage::Gpu(texture) => Some(texture),
+            TextureStorage::SystemMemory(_) => None,
+        }
+    }
 }
 
 enum Surface {
@@ -416,38 +439,62 @@ fn create_texture(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     s.mem.write_u32(out, 0)?;
-    if levels > 1 || shared != 0 || !matches!((usage, pool), (RENDER_TARGET, 0) | (0, 0 | 1)) {
+    if levels > 1 || shared != 0 || !matches!((usage, pool), (RENDER_TARGET, 0) | (0, 0..=2)) {
         return ret(NOT_AVAILABLE);
     }
     let renderer = &device(s)?.renderer;
-    let (texture, target) = if usage == RENDER_TARGET {
+    let (storage, target) = if usage == RENDER_TARGET {
         let Ok(format) = ColorFormat::try_from(format) else {
             return ret(NOT_AVAILABLE);
         };
         match renderer.create_render_target_texture(RenderTargetDesc { width, height, format }) {
-            Ok((texture, target)) => (texture, Some(target)),
+            Ok((texture, target)) => (TextureStorage::Gpu(texture), Some(target)),
             Err(err) => return status(Err(err)),
         }
     } else {
         let Ok(format) = TextureFormat::try_from(format) else {
             return ret(NOT_AVAILABLE);
         };
-        match renderer.create_texture(TextureDesc { width, height, format }) {
-            Ok(texture) => (texture, None),
-            Err(err) => return status(Err(err)),
+        let desc = TextureDesc { width, height, format };
+        if pool == 2 {
+            if width == 0 || height == 0 {
+                return ret(INVALID_CALL);
+            }
+            if width.max(height) > renderer.capabilities().max_texture_dimension_2d {
+                return ret(NOT_AVAILABLE);
+            }
+            (TextureStorage::SystemMemory(desc), None)
+        } else {
+            match renderer.create_texture(desc) {
+                Ok(texture) => (TextureStorage::Gpu(texture), None),
+                Err(err) => return status(Err(err)),
+            }
         }
     };
+    let mut guest = None;
+    let mut dirty = Vec::new();
+    if let TextureStorage::SystemMemory(desc) = storage {
+        let Some(size) = texture_transfer::layout(desc).size() else {
+            return ret(E_OUTOFMEMORY);
+        };
+        let Some(ptr) = s.heaps.alloc(&mut s.mem, s.process.sys_heap, size, true) else {
+            return ret(E_OUTOFMEMORY);
+        };
+        guest = Some(ptr);
+        dirty.push(texture_transfer::full_rect(desc));
+    }
     let owner = s.this_obj()?;
     let id = s.com_new(ComKind::D3D9Texture { device: owner });
     s.com_addref(owner);
     device(s)?.textures.insert(
         id,
         TextureResource {
-            texture,
+            storage,
             target,
             pool,
-            guest: None,
-            lock_read_only: None,
+            guest,
+            lock: None,
+            dirty,
         },
     );
     if let Err(err) = s.out_iface(out, id, &IDIRECT3DTEXTURE9) {
@@ -525,7 +572,7 @@ fn lock_texture(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let (owner, id) = this_texture(s)?;
-    lock_texture_level(s, owner, id, out, rect, flags)
+    texture_transfer::lock_texture_level(s, owner, id, out, rect, flags)
 }
 
 fn unlock_texture(s: &mut Session) -> ApiResult {
@@ -533,7 +580,7 @@ fn unlock_texture(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let (owner, id) = this_texture(s)?;
-    unlock_texture_level(s, owner, id)
+    texture_transfer::unlock_texture_level(s, owner, id)
 }
 
 fn lock_surface(s: &mut Session) -> ApiResult {
@@ -546,7 +593,7 @@ fn lock_surface(s: &mut Session) -> ApiResult {
     else {
         return ret(INVALID_CALL);
     };
-    lock_texture_level(s, *device, *texture, out, rect, flags)
+    texture_transfer::lock_texture_level(s, *device, *texture, out, rect, flags)
 }
 
 fn unlock_surface(s: &mut Session) -> ApiResult {
@@ -558,71 +605,7 @@ fn unlock_surface(s: &mut Session) -> ApiResult {
     else {
         return ret(INVALID_CALL);
     };
-    unlock_texture_level(s, *device, *texture)
-}
-
-fn lock_texture_level(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, flags: u32) -> ApiResult {
-    const NOSYSLOCK: u32 = 0x800;
-    if out == 0 || flags & !(LOCK_READ_ONLY | NOSYSLOCK) != 0 {
-        return ret(INVALID_CALL);
-    }
-    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
-    let resource = d.textures.get_mut(&id).unwrap();
-    if resource.pool != 1 || resource.lock_read_only.is_some() {
-        return ret(INVALID_CALL);
-    }
-    let desc = resource.texture.desc();
-    let [block_width, block_height] = desc.format.block_extent();
-    let block_bytes = desc.format.bytes_per_block();
-    let (x, y) = if rect != 0 {
-        let r = s.mem.slice(rect, 16)?;
-        let at = |i| u32::from_le_bytes(r[i..i + 4].try_into().unwrap());
-        let (left, top, right, bottom) = (at(0), at(4), at(8), at(12));
-        if left >= right || top >= bottom || right > desc.width || bottom > desc.height
-            || !left.is_multiple_of(block_width) || !top.is_multiple_of(block_height)
-            || (right != desc.width && !right.is_multiple_of(block_width))
-            || (bottom != desc.height && !bottom.is_multiple_of(block_height))
-        {
-            return ret(INVALID_CALL);
-        }
-        (left, top)
-    } else {
-        (0, 0)
-    };
-    let pitch = desc.width.div_ceil(block_width) * block_bytes;
-    if resource.guest.is_none() {
-        let Some(size) = pitch.checked_mul(desc.height.div_ceil(block_height)) else {
-            return ret(E_OUTOFMEMORY);
-        };
-        let Some(ptr) = s.heaps.alloc(&mut s.mem, s.process.sys_heap, size, true) else {
-            return ret(E_OUTOFMEMORY);
-        };
-        resource.guest = Some(ptr);
-    }
-    s.mem.write_u32(out, pitch)?;
-    let offset = y / block_height * pitch + x / block_width * block_bytes;
-    s.mem.write_u32(out + 4, resource.guest.unwrap() + offset)?;
-    resource.lock_read_only = Some(flags & LOCK_READ_ONLY != 0);
-    ret(S_OK)
-}
-
-fn unlock_texture_level(s: &mut Session, owner: u32, id: u32) -> ApiResult {
-    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
-    let resource = d.textures.get_mut(&id).unwrap();
-    let Some(read_only) = resource.lock_read_only else {
-        return ret(INVALID_CALL);
-    };
-    if !read_only {
-        let desc = resource.texture.desc();
-        let [block_width, block_height] = desc.format.block_extent();
-        let pitch = desc.width.div_ceil(block_width) * desc.format.bytes_per_block();
-        let data = s.mem.slice(resource.guest.unwrap(), pitch * desc.height.div_ceil(block_height))?;
-        if let Err(err) = d.renderer.write_texture(&resource.texture, pitch, data) {
-            return status(Err(err));
-        }
-    }
-    resource.lock_read_only = None;
-    ret(S_OK)
+    texture_transfer::unlock_texture_level(s, *device, *texture)
 }
 
 fn create_render_target(s: &mut Session) -> ApiResult {
@@ -721,7 +704,7 @@ fn set_texture(s: &mut Session) -> ApiResult {
     let [_, index, ptr] = s.args::<3>()?;
     let id = s.obj_of(ptr);
     let d = device(s)?;
-    let texture = id.and_then(|id| d.textures.get(&id)).map(|resource| &resource.texture);
+    let texture = id.and_then(|id| d.textures.get(&id)).and_then(TextureResource::gpu);
     if ptr != 0 && texture.is_none() {
         return ret(INVALID_CALL);
     }
@@ -767,7 +750,7 @@ fn get_level_desc(s: &mut Session) -> ApiResult {
 
 fn write_texture_desc(s: &mut Session, owner: u32, id: u32, out: u32) -> ApiResult {
     let t = &s.host.d3d9_devices[&owner].textures[&id];
-    let desc = t.texture.desc();
+    let desc = t.desc();
     let usage = if t.target.is_some() { RENDER_TARGET } else { 0 };
     surface_desc(s, out, desc.format as u32, usage, t.pool, desc.width, desc.height)
 }
@@ -1166,8 +1149,9 @@ fn available_texture_memory(s: &mut Session) -> ApiResult {
     used += d
         .textures
         .values()
+        .filter(|t| t.gpu().is_some())
         .map(|t| {
-            let desc = t.texture.desc();
+            let desc = t.desc();
             u64::from(desc.width) * u64::from(desc.height) * 4
         })
         .sum::<u64>();
@@ -1472,8 +1456,8 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("CreateIndexBuffer", 7, create_index_buffer),
         export!("CreateRenderTarget", 9, create_render_target),
         export!("CreateDepthStencilSurface", 9, create_depth_surface),
-        export!("UpdateSurface", 5, unsupported),
-        export!("UpdateTexture", 3, unsupported),
+        export!("UpdateSurface", 5, texture_transfer::update_surface),
+        export!("UpdateTexture", 3, texture_transfer::update_texture),
         export!("GetRenderTargetData", 3, unsupported),
         export!("GetFrontBufferData", 3, unsupported),
         export!("StretchRect", 6, unsupported),
@@ -1590,7 +1574,7 @@ pub static IDIRECT3DTEXTURE9: IfaceDef = IfaceDef {
         export!("GetSurfaceLevel", 3, get_surface_level),
         export!("LockRect", 5, lock_texture),
         export!("UnlockRect", 2, unlock_texture),
-        export!("AddDirtyRect", 2, unsupported),
+        export!("AddDirtyRect", 2, texture_transfer::add_dirty_rect),
     ],
 };
 

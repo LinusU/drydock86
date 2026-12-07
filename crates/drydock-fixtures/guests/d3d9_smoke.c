@@ -173,6 +173,43 @@ void entry(void) {
     tri[1].x=9;
     tri[2].y=32;
     if (IDirect3DDevice9_DrawPrimitiveUP(dev,D3DPT_TRIANGLELIST,1,tri,sizeof(Vertex))) ExitProcess(61);
+    IDirect3DTexture9 *staging, *gpu;
+    if (IDirect3DDevice9_CreateTexture(dev,2,2,1,0,D3DFMT_A8R8G8B8,D3DPOOL_SYSTEMMEM,&staging,0) ||
+        IDirect3DDevice9_CreateTexture(dev,2,2,1,0,D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&gpu,0) ||
+        IDirect3DDevice9_SetTexture(dev,0,(IDirect3DBaseTexture9 *)staging) != D3DERR_INVALIDCALL)
+        ExitProcess(62);
+    if (IDirect3DTexture9_LockRect(staging,0,&locked,0,0)) ExitProcess(63);
+    for (unsigned y=0; y<2; y++) {
+        DWORD *row=(DWORD *)((char *)locked.pBits+y*locked.Pitch);
+        row[0]=row[1]=0xff0000ff;
+    }
+    if (IDirect3DTexture9_UnlockRect(staging,0) ||
+        IDirect3DDevice9_UpdateTexture(dev,(IDirect3DBaseTexture9 *)staging,(IDirect3DBaseTexture9 *)gpu))
+        ExitProcess(64);
+    if (IDirect3DTexture9_LockRect(staging,0,&locked,0,D3DLOCK_NO_DIRTY_UPDATE)) ExitProcess(65);
+    ((DWORD *)locked.pBits)[0]=0xff00ffff;
+    ((DWORD *)((char *)locked.pBits+locked.Pitch))[1]=0xffffff00;
+    const RECT top_left = {0,0,1,1};
+    if (IDirect3DTexture9_UnlockRect(staging,0) || IDirect3DTexture9_AddDirtyRect(staging,&top_left) ||
+        IDirect3DDevice9_UpdateTexture(dev,(IDirect3DBaseTexture9 *)staging,(IDirect3DBaseTexture9 *)gpu))
+        ExitProcess(66);
+    IDirect3DSurface9 *source_level, *gpu_level;
+    const RECT bottom_right = {1,1,2,2};
+    const POINT bottom_left = {0,1};
+    if (IDirect3DTexture9_GetSurfaceLevel(staging,0,&source_level) ||
+        IDirect3DTexture9_GetSurfaceLevel(gpu,0,&gpu_level) ||
+        IDirect3DDevice9_UpdateSurface(dev,source_level,&bottom_right,gpu_level,&bottom_left))
+        ExitProcess(67);
+    IDirect3DSurface9_Release(source_level);
+    IDirect3DSurface9_Release(gpu_level);
+    IDirect3DTexture9_Release(staging);
+    if (IDirect3DDevice9_SetTexture(dev,0,(IDirect3DBaseTexture9 *)gpu)) ExitProcess(68);
+    IDirect3DTexture9_Release(gpu);
+    const Vertex quad[] = {
+        {16,20,.125f,1,0xffffffff,0,0}, {24,20,.125f,1,0xffffffff,1,0},
+        {16,32,.125f,1,0xffffffff,0,1}, {24,32,.125f,1,0xffffffff,1,1},
+    };
+    if (IDirect3DDevice9_DrawPrimitiveUP(dev,D3DPT_TRIANGLESTRIP,2,quad,sizeof(Vertex))) ExitProcess(69);
     if (IDirect3DDevice9_EndScene(dev)) ExitProcess(17);
     if (IDirect3DDevice9_Present(dev,0,0,0,0)) ExitProcess(18);
     ExitProcess(0);
