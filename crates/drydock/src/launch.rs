@@ -215,6 +215,11 @@ pub fn build_session(a: &RunArgs) -> Result<Session> {
         }
         s.restore(&cp, true).map_err(anyhow::Error::msg)?;
     }
+    if !a.trace.is_empty() {
+        s.diag.trace = Some(Default::default());
+        s.diag.trace_cap = a.trace_cap;
+        s.diag.trace_filter.include = a.trace.iter().filter(|t| *t != "*").cloned().collect();
+    }
     Ok(s)
 }
 
@@ -367,11 +372,6 @@ pub fn report(d: &crate::driver::Driver, stop: &RunStop) -> serde_json::Value {
 
 pub fn run(a: RunArgs) -> Result<()> {
     let mut s = build_session(&a)?;
-    if !a.trace.is_empty() {
-        s.diag.trace = Some(Default::default());
-        s.diag.trace_cap = a.trace_cap;
-        s.diag.trace_filter.include = a.trace.iter().filter(|t| *t != "*").cloned().collect();
-    }
     s.user.auto_dismiss_dialogs = a.auto_dismiss_dialogs;
     configure_host(&mut s, &a)?;
     if let Some(p) = &a.replay_input {

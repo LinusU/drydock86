@@ -428,12 +428,20 @@ fn write_artifacts(d: &mut Driver, args: &RunArgs, stop: &RunStop) {
     if !args.no_persist {
         let _ = d.s.persist();
     }
+    if args.no_artifacts && !args.json {
+        return;
+    }
+    let rep = crate::launch::report(d, stop);
+    if args.json
+        && let Ok(json) = serde_json::to_string_pretty(&rep)
+    {
+        println!("{json}");
+    }
     if args.no_artifacts {
         return;
     }
     let dir = args.artifacts.clone().unwrap_or_else(|| "local/artifacts/play".into());
     let _ = std::fs::create_dir_all(&dir);
-    let rep = crate::launch::report(d, stop);
     let _ = std::fs::write(
         dir.join("report.json"),
         serde_json::to_vec_pretty(&rep).unwrap_or_default(),

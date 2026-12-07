@@ -514,11 +514,6 @@ impl Server {
         let mut s = launch::build_session(&args)?;
         s.user.auto_dismiss_dialogs = args.auto_dismiss_dialogs;
         launch::configure_host(&mut s, &args)?;
-        if !args.trace.is_empty() {
-            s.diag.trace = Some(Default::default());
-            s.diag.trace_cap = args.trace_cap;
-            s.diag.trace_filter.include = args.trace.iter().filter(|t| *t != "*").cloned().collect();
-        }
         if let Some(path) = &args.replay_input {
             launch::schedule_replay(&mut s, path)?;
         }
