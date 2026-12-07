@@ -20,6 +20,13 @@ void entry(void) {
     params.hDeviceWindow=wnd;
     IDirect3D9 *d3d=Direct3DCreate9(D3D_SDK_VERSION);
     if (!d3d || IDirect3D9_GetAdapterCount(d3d)!=1) ExitProcess(11);
+    D3DCAPS9 caps;
+    const DWORD filtering = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
+                            D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR;
+    if (IDirect3D9_GetDeviceCaps(d3d,0,D3DDEVTYPE_HAL,&caps) ||
+        (caps.TextureCaps & (D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA)) !=
+        (D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA) ||
+        (caps.TextureFilterCaps & filtering) != filtering) ExitProcess(70);
     struct { D3DADAPTER_IDENTIFIER9 info; volatile DWORD canary; } adapter;
     adapter.canary=0x5a5a1234;
     if (IDirect3D9_GetAdapterIdentifier(d3d,0,0,&adapter.info) || adapter.canary!=0x5a5a1234) ExitProcess(19);

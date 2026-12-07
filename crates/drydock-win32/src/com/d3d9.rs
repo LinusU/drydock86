@@ -251,6 +251,9 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[11] = 0x7ff; // Source factors from ZERO through SRCALPHASAT.
     caps[12] = 0x3ff; // Destination factors from ZERO through INVDESTCOLOR.
     caps[13] = 0xff; // All eight alpha comparison functions.
+    caps[15] = 0x5; // Perspective-correct textures and texture alpha.
+    caps[16] = 0x0300_0300; // Point and linear minification and magnification.
+    caps[19] = 0x17; // Wrap, mirror, clamp and independent U/V addressing.
     let max_texture_size = s
         .renderer()
         .map_or(0, |renderer| renderer.gpu.device.limits().max_texture_dimension_2d);
@@ -263,6 +266,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[47] = 1; // MaxStreams
     caps[48] = s.renderer().map_or(0, |renderer| renderer.gpu.device.limits().max_vertex_buffer_array_stride);
     caps[58] = 1; // NumberOfAdaptersInGroup
+    caps[59] = 3; // UBYTE4 and UBYTE4N vertex declaration formats.
     caps[60] = 1; // NumSimultaneousRTs
     for (i, value) in caps.into_iter().enumerate() {
         s.mem.write_u32(out + i as u32 * 4, value)?;
