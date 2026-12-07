@@ -591,9 +591,11 @@ impl Session {
         } else {
             args.extend((0..nargs).map(|i| self.mem.read_u32(esp + 4 + 4 * i as u32).unwrap_or(0)));
         }
+        let t_ns = self.clock.now_ns();
+        let tid = self.tid();
         self.diag.record_call(ApiTraceEntry {
-            t_ns: self.clock.now_ns(),
-            tid: self.tid(),
+            t_ns,
+            tid,
             api: full.clone(),
             args,
             caller: self.caller(),
@@ -603,6 +605,15 @@ impl Session {
             Some(h) => h(self),
             None => Err(ApiError::Unimplemented(full.to_string())),
         };
+        // The filtered trace owns a separate copy of the call recorded above.
+        if let Ok(ApiRet::Ret(value)) = &r
+            && let Some(entry) = self.diag.trace.as_mut().and_then(|trace| trace.back_mut())
+            && entry.t_ns == t_ns
+            && entry.tid == tid
+            && entry.api == full
+        {
+            entry.ret = Some(*value);
+        }
         self.finish_api(thunk, r);
     }
 
