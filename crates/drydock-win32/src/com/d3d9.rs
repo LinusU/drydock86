@@ -1,4 +1,6 @@
 //! Win32 ABI adapter for the standalone D3D9 renderer.
+pub(super) mod declaration;
+
 use std::{collections::BTreeMap, ops::Range};
 
 use crate::api::*;
@@ -28,6 +30,7 @@ pub struct Device {
     buffers: BTreeMap<u32, Buffer>,
     stream_id: Option<u32>,
     index_id: Option<u32>,
+    declaration: Option<declaration::Binding>,
 }
 
 struct Buffer {
@@ -206,7 +209,9 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[5] = 0x8000_0000; // D3DPRESENT_INTERVAL_IMMEDIATE
     caps[10] = 0xff; // All eight depth comparison functions.
     caps[47] = 1; // MaxStreams
-    caps[48] = Fvf::from_bits(0x144).vertex_size().unwrap();
+    caps[48] = (Fvf::XYZ | Fvf::NORMAL | Fvf::DIFFUSE | Fvf::TEX1)
+        .vertex_size()
+        .unwrap();
     caps[58] = 1; // NumberOfAdaptersInGroup
     caps[60] = 1; // NumSimultaneousRTs
     for (i, value) in caps.into_iter().enumerate() {
@@ -328,6 +333,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             buffers: BTreeMap::new(),
             stream_id: None,
             index_id: None,
+            declaration: None,
         },
     );
     for (i, value) in [width, height, format as u32, 1].into_iter().enumerate() {
@@ -1050,9 +1056,18 @@ fn clear(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
+fn set_fixed_function_shader(s: &mut Session) -> ApiResult {
+    ret(if s.arg(1)? == 0 { S_OK } else { NOT_AVAILABLE })
+}
+
 fn set_fvf(s: &mut Session) -> ApiResult {
     let fvf = Fvf::from_bits(s.arg(1)?);
-    status(device(s)?.renderer.set_fvf(fvf))
+    let d = device(s)?;
+    let result = d.renderer.set_fvf(fvf);
+    if result.is_ok() {
+        d.declaration = None;
+    }
+    status(result)
 }
 
 fn set_viewport(s: &mut Session) -> ApiResult {
@@ -1127,7 +1142,7 @@ fn draw_primitive_up(s: &mut Session) -> ApiResult {
     if count == 0 {
         return status(device(s)?.renderer.draw_primitive(kind, 0, 0));
     }
-    if ptr == 0 || stride == 0 || stride > 28 {
+    if ptr == 0 || stride == 0 || stride > device(s)?.renderer.capabilities().max_stream_stride {
         return ret(INVALID_CALL);
     }
     let bytes = s.mem.read_vec(ptr, len)?;
@@ -1311,13 +1326,13 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("DrawPrimitiveUP", 5, draw_primitive_up),
         export!("DrawIndexedPrimitiveUP", 9, unsupported),
         export!("ProcessVertices", 7, unsupported),
-        export!("CreateVertexDeclaration", 3, unsupported),
-        export!("SetVertexDeclaration", 2, unsupported),
-        export!("GetVertexDeclaration", 2, unsupported),
+        export!("CreateVertexDeclaration", 3, declaration::create),
+        export!("SetVertexDeclaration", 2, declaration::set),
+        export!("GetVertexDeclaration", 2, declaration::get),
         export!("SetFVF", 2, set_fvf),
         export!("GetFVF", 2, unsupported),
         export!("CreateVertexShader", 3, unsupported),
-        export!("SetVertexShader", 2, unsupported),
+        export!("SetVertexShader", 2, set_fixed_function_shader),
         export!("GetVertexShader", 2, unsupported),
         export!("SetVertexShaderConstantF", 4, unsupported),
         export!("GetVertexShaderConstantF", 4, unsupported),
@@ -1332,7 +1347,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("SetIndices", 2, set_indices),
         export!("GetIndices", 2, unsupported),
         export!("CreatePixelShader", 3, unsupported),
-        export!("SetPixelShader", 2, unsupported),
+        export!("SetPixelShader", 2, set_fixed_function_shader),
         export!("GetPixelShader", 2, unsupported),
         export!("SetPixelShaderConstantF", 4, unsupported),
         export!("GetPixelShaderConstantF", 4, unsupported),

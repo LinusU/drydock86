@@ -126,10 +126,25 @@ pub enum ComKind {
     MediaStream(amstream::MediaStream),
     StreamSample(amstream::StreamSample),
     D3D9,
-    D3D9Device { parent: u32 },
-    D3D9Texture { device: u32 },
-    D3D9Surface { device: u32, texture: Option<u32> },
-    D3D9Buffer { device: u32, index: bool },
+    D3D9Device {
+        parent: u32,
+    },
+    D3D9Texture {
+        device: u32,
+    },
+    D3D9Surface {
+        device: u32,
+        texture: Option<u32>,
+    },
+    D3D9Buffer {
+        device: u32,
+        index: bool,
+    },
+    D3D9Declaration {
+        device: u32,
+        elements: Vec<[u8; 8]>,
+        fvf: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +282,9 @@ impl Session {
             ComKind::D3D9Texture { device } => d3d9::destroy_texture(self, id, device),
             ComKind::D3D9Surface { device, texture } => d3d9::destroy_surface(self, id, device, texture),
             ComKind::D3D9Buffer { device, .. } => d3d9::destroy_buffer(self, id, device),
+            ComKind::D3D9Declaration { device, .. } => {
+                self.com_release(device);
+            }
             ComKind::Surface(sf) => ddraw::surface_destroyed(self, id, sf),
             ComKind::DSBuffer(b) => dsound::buffer_destroyed(self, id, *b),
             ComKind::DInputDevice(d) => dinput::device_destroyed(self, id, *d),
@@ -335,6 +353,7 @@ pub static ALL_IFACES: &[&IfaceDef] = &[
     &d3d9::IDIRECT3DSURFACE9,
     &d3d9::IDIRECT3DVERTEXBUFFER9,
     &d3d9::IDIRECT3DINDEXBUFFER9,
+    &d3d9::declaration::IDIRECT3DVERTEXDECLARATION9,
     &d3d::IDIRECT3D7,
     &d3d::IDIRECT3DDEVICE7,
     &d3d::IDIRECT3DVERTEXBUFFER7,
@@ -376,6 +395,7 @@ fn supported(kind: &ComKind) -> Vec<&'static IfaceDef> {
         ComKind::D3D9Texture { .. } => vec![&d3d9::IDIRECT3DTEXTURE9],
         ComKind::D3D9Surface { .. } => vec![&d3d9::IDIRECT3DSURFACE9],
         ComKind::D3D9Buffer { index, .. } => vec![d3d9::buffer_interface(*index)],
+        ComKind::D3D9Declaration { .. } => vec![&d3d9::declaration::IDIRECT3DVERTEXDECLARATION9],
         ComKind::DirectDraw(_) => ddraw::DDRAW_IFACES.to_vec(),
         ComKind::Surface(sf) => {
             let mut v = ddraw::SURFACE_IFACES.to_vec();

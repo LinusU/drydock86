@@ -64,7 +64,21 @@ void entry(void) {
     IDirect3DSurface9_Release(back);
     IDirect3DTexture9_Release(texture);
     if (IDirect3DDevice9_Clear(dev,0,0,D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER,0xff0000ff,1,0)) ExitProcess(13);
-    if (IDirect3DDevice9_SetFVF(dev,D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)) ExitProcess(14);
+    const D3DVERTEXELEMENT9 elements[] = {
+        {0,0,D3DDECLTYPE_FLOAT4,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_POSITIONT,0},
+        {0,16,D3DDECLTYPE_D3DCOLOR,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_COLOR,0},
+        {0,20,D3DDECLTYPE_FLOAT2,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_TEXCOORD,0},
+        D3DDECL_END()
+    };
+    IDirect3DVertexDeclaration9 *decl;
+    if (IDirect3DDevice9_CreateVertexDeclaration(dev,elements,&decl) ||
+        IDirect3DDevice9_SetVertexDeclaration(dev,decl)) ExitProcess(14);
+    IDirect3DVertexDeclaration9_Release(decl);
+    if (IDirect3DDevice9_GetVertexDeclaration(dev,&decl) || !decl) ExitProcess(46);
+    UINT element_count=0;
+    if (IDirect3DVertexDeclaration9_GetDeclaration(decl,0,&element_count) || element_count!=4)
+        ExitProcess(47);
+    IDirect3DVertexDeclaration9_Release(decl);
     IDirect3DVertexBuffer9 *vb;
     IDirect3DIndexBuffer9 *ib;
     if (IDirect3DDevice9_CreateVertexBuffer(dev,sizeof(tri),D3DUSAGE_WRITEONLY,0,D3DPOOL_MANAGED,
