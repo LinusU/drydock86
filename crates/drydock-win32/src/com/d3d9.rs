@@ -61,12 +61,42 @@ fn adapter_identifier(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
+fn adapter_modes(s: &Session, adapter: u32, format: u32) -> Vec<crate::dll::user32::DisplayMode> {
+    if adapter != 0 || format != ColorFormat::X8R8G8B8 as u32 {
+        return Vec::new();
+    }
+    crate::dll::user32::supported_modes(s.config.windows.refresh_hz)
+        .into_iter()
+        .filter(|mode| mode.bpp == 32)
+        .collect()
+}
+
+fn adapter_mode_count(s: &mut Session) -> ApiResult {
+    let [_, adapter, format] = s.args::<3>()?;
+    ret(adapter_modes(s, adapter, format).len() as u32)
+}
+
+fn enum_adapter_modes(s: &mut Session) -> ApiResult {
+    let [_, adapter, format, index, out] = s.args::<5>()?;
+    let Some(mode) = adapter_modes(s, adapter, format).get(index as usize).copied() else {
+        return ret(INVALID_CALL);
+    };
+    write_display_mode(s, out, mode)
+}
+
 fn adapter_display_mode(s: &mut Session) -> ApiResult {
     let [_, adapter, out] = s.args::<3>()?;
-    if adapter != 0 || out == 0 {
+    if adapter != 0 {
         return ret(INVALID_CALL);
     }
-    for (i, value) in [s.user.mode.width, s.user.mode.height, 60, ColorFormat::X8R8G8B8 as u32]
+    write_display_mode(s, out, s.user.mode)
+}
+
+fn write_display_mode(s: &mut Session, out: u32, mode: crate::dll::user32::DisplayMode) -> ApiResult {
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    for (i, value) in [mode.width, mode.height, mode.refresh, ColorFormat::X8R8G8B8 as u32]
         .into_iter()
         .enumerate()
     {
@@ -436,8 +466,8 @@ pub static IDIRECT3D9: IfaceDef = IfaceDef {
         export!("RegisterSoftwareDevice", 2, unsupported),
         export!("GetAdapterCount", 1, adapter_count),
         export!("GetAdapterIdentifier", 4, adapter_identifier),
-        unhandled!("GetAdapterModeCount", 3),
-        export!("EnumAdapterModes", 5, unsupported),
+        export!("GetAdapterModeCount", 3, adapter_mode_count),
+        export!("EnumAdapterModes", 5, enum_adapter_modes),
         export!("GetAdapterDisplayMode", 3, adapter_display_mode),
         export!("CheckDeviceType", 6, check_device_type),
         export!("CheckDeviceFormat", 7, unsupported),

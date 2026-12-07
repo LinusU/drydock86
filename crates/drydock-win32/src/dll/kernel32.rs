@@ -1932,6 +1932,7 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("SetErrorMode", 1, set_error_mode),
     export!("SetEvent", 1, set_event),
     export!("SetFileAttributesA", 2, set_file_attributes_a),
+    export!("SetFileAttributesW", 2, set_file_attributes_w),
     export!("SetFilePointer", 4, set_file_pointer),
     export!("SetHandleCount", 1, set_handle_count),
     export!("SetLastError", 1, set_last_error),

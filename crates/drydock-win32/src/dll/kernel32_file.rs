@@ -373,7 +373,17 @@ fn get_file_attributes(s: &mut Session, name: &str) -> ApiResult {
 pub fn set_file_attributes_a(s: &mut Session) -> ApiResult {
     let [p, attrs] = s.args::<2>()?;
     let name = s.read_str(p)?;
-    let Some(gp) = s.guest_path(&name) else {
+    set_file_attributes(s, &name, attrs)
+}
+
+pub fn set_file_attributes_w(s: &mut Session) -> ApiResult {
+    let [p, attrs] = s.args::<2>()?;
+    let name = s.read_wstr(p)?;
+    set_file_attributes(s, &name, attrs)
+}
+
+fn set_file_attributes(s: &mut Session, name: &str, attrs: u32) -> ApiResult {
+    let Some(gp) = s.guest_path(name) else {
         s.set_last_error(3);
         return Ok(ApiRet::Ret(0));
     };
