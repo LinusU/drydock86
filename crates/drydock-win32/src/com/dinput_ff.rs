@@ -677,14 +677,15 @@ pub fn dev_create_effect(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(DI_OK))
 }
 
-fn effect_info(g: &Guid, b: Base, name: &str) -> Vec<u8> {
-    let mut v = vec![0u8; 292];
-    v[0..4].copy_from_slice(&292u32.to_le_bytes());
+fn effect_info(g: &Guid, b: Base, name: &str, wide: bool) -> Vec<u8> {
+    let size = 32 + dinput::name_bytes(wide);
+    let mut v = vec![0u8; size];
+    v[0..4].copy_from_slice(&(size as u32).to_le_bytes());
     v[4..20].copy_from_slice(g);
     v[20..24].copy_from_slice(&eff_type(b).to_le_bytes());
     v[24..28].copy_from_slice(&DIEP_ALLPARAMS.to_le_bytes());
     v[28..32].copy_from_slice(&DIEP_ALLPARAMS.to_le_bytes());
-    v[32..32 + name.len()].copy_from_slice(name.as_bytes());
+    dinput::write_name(&mut v[32..], name, wide);
     v
 }
 
@@ -694,10 +695,11 @@ pub fn dev_enum_effects(s: &mut Session) -> ApiResult {
     if d.kind != DevKind::Joystick {
         return Ok(ApiRet::Ret(DI_OK));
     }
+    let wide = dinput::wide_interface(s)?;
     let items = EFFECTS
         .iter()
         .filter(|(_, b, _)| ty & 0xff == 0 || eff_type(*b) & 0xff == ty & 0xff)
-        .map(|(g, b, n)| vec![CallArg::Buf(effect_info(g, *b, n)), CallArg::Val(ctx)])
+        .map(|(g, b, n)| vec![CallArg::Buf(effect_info(g, *b, n, wide)), CallArg::Val(ctx)])
         .collect();
     enum_callbacks(cb, items, 0, DI_OK)
 }
@@ -709,10 +711,11 @@ pub fn dev_get_effect_info(s: &mut Session) -> ApiResult {
     let found = EFFECTS.iter().find(|(eg, _, _)| *eg == g);
     match found {
         Some((g, b, n)) if d.kind == DevKind::Joystick => {
-            if s.mem.read_u32(p)? != 292 {
+            let bytes = effect_info(g, *b, n, dinput::wide_interface(s)?);
+            if s.mem.read_u32(p)? != bytes.len() as u32 {
                 return Ok(ApiRet::Ret(DIERR_INVALIDPARAM));
             }
-            s.mem.write(p, &effect_info(g, *b, n))?;
+            s.mem.write(p, &bytes)?;
             Ok(ApiRet::Ret(DI_OK))
         }
         _ => Ok(ApiRet::Ret(DIERR_DEVICENOTREG)),

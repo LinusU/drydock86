@@ -126,7 +126,7 @@ pub fn device_destroyed(_s: &mut Session, _id: u32, _d: DiDevice) {}
 fn create(s: &mut Session, version: u32, pp: u32, def: &'static IfaceDef) -> ApiResult {
     let id = s.com_new(ComKind::DInput(DInputObj {
         version,
-        api8: def.name == IDIRECTINPUT8A.name,
+        api8: DINPUT8_IFACES.iter().any(|iface| iface.iid == def.iid),
     }));
     s.out_iface(pp, id, def)?;
     Ok(ApiRet::Ret(DI_OK))
@@ -168,13 +168,14 @@ fn direct_input8_create(s: &mut Session) -> ApiResult {
     if hinst == 0 || riid == 0 {
         return Ok(ApiRet::Ret(E_INVALIDARG));
     }
-    if s.read_guid(riid)? != IDIRECTINPUT8A.iid {
+    let iid = s.read_guid(riid)?;
+    let Some(def) = DINPUT8_IFACES.iter().copied().find(|def| def.iid == iid) else {
         return Ok(ApiRet::Ret(E_NOINTERFACE));
-    }
+    };
     if let Err(hr) = check_version8(version) {
         return Ok(ApiRet::Ret(hr));
     }
-    create(s, version, pp, &IDIRECTINPUT8A)
+    create(s, version, pp, def)
 }
 
 fn check_version8(version: u32) -> Result<(), u32> {
@@ -232,9 +233,41 @@ fn dev_type(k: DevKind, api8: bool) -> u32 {
     }
 }
 
-fn device_instance(k: DevKind, api8: bool) -> Vec<u8> {
-    let mut b = vec![0u8; 580];
-    b[0..4].copy_from_slice(&580u32.to_le_bytes());
+pub(super) fn wide_interface(s: &Session) -> Result<bool, ApiError> {
+    let ptr = s.arg(0)?;
+    let interfaces = &s.com_obj(s.this_obj()?).unwrap().ifaces;
+    Ok([IDIRECTINPUT8W.name, IDIRECTINPUTDEVICE8W.name]
+        .into_iter()
+        .any(|name| interfaces.get(name) == Some(&ptr)))
+}
+
+pub(super) fn name_bytes(wide: bool) -> usize {
+    if wide { 520 } else { 260 }
+}
+
+pub(super) fn write_name(bytes: &mut [u8], name: &str, wide: bool) {
+    if wide {
+        let chars = bytes.len() / 2 - 1;
+        for (pair, code) in bytes[..chars * 2]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(name.encode_utf16())
+        {
+            *pair = code.to_le_bytes();
+        }
+    } else {
+        let size = name.len().min(bytes.len() - 1);
+        bytes[..size].copy_from_slice(&name.as_bytes()[..size]);
+    }
+}
+
+fn device_instance(k: DevKind, api8: bool, wide: bool) -> Vec<u8> {
+    let name_width = name_bytes(wide);
+    let tail = 40 + 2 * name_width;
+    let size = tail + 20;
+    let mut b = vec![0u8; size];
+    b[0..4].copy_from_slice(&(size as u32).to_le_bytes());
     b[4..20].copy_from_slice(&instance_guid(k));
     let product = match k {
         DevKind::Joystick => GUID_SIDEWINDER_FF2,
@@ -242,18 +275,17 @@ fn device_instance(k: DevKind, api8: bool) -> Vec<u8> {
     };
     b[20..36].copy_from_slice(&product);
     b[36..40].copy_from_slice(&dev_type(k, api8).to_le_bytes());
-    let name: &[u8] = match k {
-        DevKind::Keyboard => b"Keyboard",
-        DevKind::Mouse => b"Mouse",
-        DevKind::Joystick => b"SideWinder Force Feedback 2 Joystick",
+    let name = match k {
+        DevKind::Keyboard => "Keyboard",
+        DevKind::Mouse => "Mouse",
+        DevKind::Joystick => "SideWinder Force Feedback 2 Joystick",
     };
-    b[40..40 + name.len()].copy_from_slice(name);
-    b[300..300 + name.len()].copy_from_slice(name);
+    write_name(&mut b[40..40 + name_width], name, wide);
+    write_name(&mut b[40 + name_width..tail], name, wide);
     if k == DevKind::Joystick {
-        // guidFFDriver, wUsagePage, wUsage.
-        b[560..576].copy_from_slice(&GUID_PID_DRIVER);
-        b[576..578].copy_from_slice(&1u16.to_le_bytes());
-        b[578..580].copy_from_slice(&4u16.to_le_bytes());
+        b[tail..tail + 16].copy_from_slice(&GUID_PID_DRIVER);
+        b[tail + 16..tail + 18].copy_from_slice(&1u16.to_le_bytes());
+        b[tail + 18..tail + 20].copy_from_slice(&4u16.to_le_bytes());
     }
     b
 }
@@ -269,7 +301,12 @@ fn di8_create_device(s: &mut Session) -> ApiResult {
         return Ok(ApiRet::Ret(E_POINTER));
     }
     s.mem.write_u32(pp, 0)?;
-    create_device(s, rguid, &IDIRECTINPUTDEVICE8A, pp, outer)
+    let def = if wide_interface(s)? {
+        &IDIRECTINPUTDEVICE8W
+    } else {
+        &IDIRECTINPUTDEVICE8A
+    };
+    create_device(s, rguid, def, pp, outer)
 }
 
 fn di_create_device_ex(s: &mut Session) -> ApiResult {
@@ -293,7 +330,7 @@ fn create_device(s: &mut Session, rguid: u32, def: &'static IfaceDef, pp: u32, o
         return Ok(ApiRet::Ret(DIERR_DEVICENOTREG));
     }
     let mut device = new_device(kind);
-    device.api8 = def.name == IDIRECTINPUTDEVICE8A.name;
+    device.api8 = DEVICE8_IFACES.iter().any(|iface| iface.iid == def.iid);
     let id = s.com_new(ComKind::DInputDevice(Box::new(device)));
     s.out_iface(pp, id, def)?;
     Ok(ApiRet::Ret(DI_OK))
@@ -328,6 +365,7 @@ pub(super) fn new_device(kind: DevKind) -> DiDevice {
 fn di_enum_devices(s: &mut Session) -> ApiResult {
     let [_this, ty, cb, ctx, flags] = s.args::<5>()?;
     let api8 = matches!(s.com_obj(s.this_obj()?).map(|o| &o.kind), Some(ComKind::DInput(o)) if o.api8);
+    let wide = wide_interface(s)?;
     if api8 && cb == 0 {
         return Ok(ApiRet::Ret(E_INVALIDARG));
     }
@@ -348,7 +386,7 @@ fn di_enum_devices(s: &mut Session) -> ApiResult {
             continue;
         }
         if ty == 0 || ty == t || (api8 && ty == class) {
-            items.push(vec![CallArg::Buf(device_instance(k, api8)), CallArg::Val(ctx)]);
+            items.push(vec![CallArg::Buf(device_instance(k, api8, wide)), CallArg::Val(ctx)]);
         }
     }
     enum_callbacks(cb, items, 0, DI_OK)
@@ -937,8 +975,9 @@ fn dev_get_capabilities(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(DI_OK))
 }
 
-fn object_instance(k: DevKind, o: Obj, rel: bool, ofs: u32, size: u32) -> Vec<u8> {
-    let mut b = vec![0u8; size.max(316) as usize];
+fn object_instance(k: DevKind, o: Obj, rel: bool, ofs: u32, size: u32, wide: bool) -> Vec<u8> {
+    let tail = 32 + name_bytes(wide);
+    let mut b = vec![0u8; tail + 24];
     b[0..4].copy_from_slice(&size.to_le_bytes());
     b[4..20].copy_from_slice(&obj_guid(o));
     b[20..24].copy_from_slice(&ofs.to_le_bytes());
@@ -947,8 +986,8 @@ fn object_instance(k: DevKind, o: Obj, rel: bool, ofs: u32, size: u32) -> Vec<u8
     if ty & DIDFT_FFACTUATOR != 0 {
         // dwFlags, dwFFMaxForce, dwFFForceResolution.
         b[28..32].copy_from_slice(&(DIDOI_FFACTUATOR | DIDOI_ASPECTPOSITION).to_le_bytes());
-        b[292..296].copy_from_slice(&10000u32.to_le_bytes());
-        b[296..300].copy_from_slice(&1u32.to_le_bytes());
+        b[tail..tail + 4].copy_from_slice(&10000u32.to_le_bytes());
+        b[tail + 4..tail + 8].copy_from_slice(&1u32.to_le_bytes());
     }
     let name = match o {
         Obj::Axis(0) => "X-axis".to_string(),
@@ -963,8 +1002,7 @@ fn object_instance(k: DevKind, o: Obj, rel: bool, ofs: u32, size: u32) -> Vec<u8
             .to_string(),
         Obj::Pov(_) => "POV".to_string(),
     };
-    let n = name.as_bytes();
-    b[32..32 + n.len().min(259)].copy_from_slice(&n[..n.len().min(259)]);
+    write_name(&mut b[32..tail], &name, wide);
     b.truncate(size as usize);
     b
 }
@@ -972,6 +1010,8 @@ fn object_instance(k: DevKind, o: Obj, rel: bool, ofs: u32, size: u32) -> Vec<u8
 fn dev_enum_objects(s: &mut Session) -> ApiResult {
     let [_this, cb, ctx, flags] = s.args::<4>()?;
     let (_id, d) = dev_self(s)?;
+    let wide = wide_interface(s)?;
+    let size = (56 + name_bytes(wide)) as u32;
     let mut items = Vec::new();
     for o in objects(d.kind) {
         let t = obj_type(d.kind, o, d.rel_axes);
@@ -981,7 +1021,7 @@ fn dev_enum_objects(s: &mut Session) -> ApiResult {
         }
         let ofs = d.format.iter().find(|f| f.obj == o).map(|f| f.ofs).unwrap_or(0);
         items.push(vec![
-            CallArg::Buf(object_instance(d.kind, o, d.rel_axes, ofs, 316)),
+            CallArg::Buf(object_instance(d.kind, o, d.rel_axes, ofs, size, wide)),
             CallArg::Val(ctx),
         ]);
     }
@@ -999,7 +1039,7 @@ fn dev_get_object_info(s: &mut Session) -> ApiResult {
     };
     match o {
         Some(o) => {
-            let b = object_instance(d.kind, o, d.rel_axes, obj, size);
+            let b = object_instance(d.kind, o, d.rel_axes, obj, size, wide_interface(s)?);
             s.mem.write(p, &b)?;
             Ok(ApiRet::Ret(DI_OK))
         }
@@ -1011,8 +1051,8 @@ fn dev_get_device_info(s: &mut Session) -> ApiResult {
     let [_this, p] = s.args::<2>()?;
     let (_id, d) = dev_self(s)?;
     let size = s.mem.read_u32(p)?;
-    let mut b = device_instance(d.kind, d.api8);
-    b.truncate(size.clamp(4, 580) as usize);
+    let mut b = device_instance(d.kind, d.api8, wide_interface(s)?);
+    b.truncate(size.max(4) as usize);
     b[0..4].copy_from_slice(&size.to_le_bytes());
     s.mem.write(p, &b)?;
     Ok(ApiRet::Ret(DI_OK))
@@ -1189,25 +1229,36 @@ pub static IDIRECTINPUT7A: IfaceDef = IfaceDef {
     ],
 };
 
+const INPUT8_METHODS: &[crate::api::ExportDef] = &[
+    iunknown!()[0],
+    iunknown!()[1],
+    iunknown!()[2],
+    export!("CreateDevice", 4, di8_create_device),
+    export!("EnumDevices", 5, di_enum_devices),
+    export!("GetDeviceStatus", 2, di_get_device_status),
+    unimpl_method!("RunControlPanel", 3),
+    export!("Initialize", 3, di8_initialize),
+    unimpl_method!("FindDevice", 4),
+    unimpl_method!("EnumDevicesBySemantics", 6),
+    unimpl_method!("ConfigureDevices", 5),
+];
+
 /// DirectInput 8 uses a different IID and vtable from the legacy interfaces.
 pub static IDIRECTINPUT8A: IfaceDef = IfaceDef {
     name: "IDirectInput8A",
     iid: guid("bf798030-483a-4da2-aa99-5d64ed369700"),
     module: "DINPUT8.DLL",
-    methods: &[
-        iunknown!()[0],
-        iunknown!()[1],
-        iunknown!()[2],
-        export!("CreateDevice", 4, di8_create_device),
-        export!("EnumDevices", 5, di_enum_devices),
-        export!("GetDeviceStatus", 2, di_get_device_status),
-        unimpl_method!("RunControlPanel", 3),
-        export!("Initialize", 3, di8_initialize),
-        unimpl_method!("FindDevice", 4),
-        unimpl_method!("EnumDevicesBySemantics", 6),
-        unimpl_method!("ConfigureDevices", 5),
-    ],
+    methods: INPUT8_METHODS,
 };
+
+pub static IDIRECTINPUT8W: IfaceDef = IfaceDef {
+    name: "IDirectInput8W",
+    iid: guid("bf798031-483a-4da2-aa99-5d64ed369700"),
+    module: "DINPUT8.DLL",
+    methods: INPUT8_METHODS,
+};
+
+pub static DINPUT8_IFACES: &[&IfaceDef] = &[&IDIRECTINPUT8A, &IDIRECTINPUT8W];
 
 pub static DINPUT_IFACES: &[&IfaceDef] = &[&IDIRECTINPUTA, &IDIRECTINPUT2A, &IDIRECTINPUT7A];
 
@@ -1288,31 +1339,42 @@ pub static IDIRECTINPUTDEVICE7A: IfaceDef = IfaceDef {
     ),
 };
 
+const DEVICE8_METHODS: &[crate::api::ExportDef] = device_methods!(
+    export!("CreateEffect", 5, super::dinput_ff::dev_create_effect),
+    export!("EnumEffects", 4, super::dinput_ff::dev_enum_effects),
+    export!("GetEffectInfo", 3, super::dinput_ff::dev_get_effect_info),
+    export!("GetForceFeedbackState", 2, super::dinput_ff::dev_get_ff_state),
+    export!("SendForceFeedbackCommand", 2, super::dinput_ff::dev_send_ff_command),
+    export!(
+        "EnumCreatedEffectObjects",
+        4,
+        super::dinput_ff::dev_enum_created_effects
+    ),
+    export!("Escape", 2, dev_escape),
+    export!("Poll", 1, dev_poll),
+    unimpl_method!("SendDeviceData", 5),
+    unimpl_method!("EnumEffectsInFile", 5),
+    unimpl_method!("WriteEffectToFile", 5),
+    unimpl_method!("BuildActionMap", 4),
+    unimpl_method!("SetActionMap", 4),
+    unimpl_method!("GetImageInfo", 2)
+);
+
 pub static IDIRECTINPUTDEVICE8A: IfaceDef = IfaceDef {
     name: "IDirectInputDevice8A",
     iid: guid("54d41080-dc15-4833-a41b-748f73a38179"),
     module: "DINPUT8.DLL",
-    methods: device_methods!(
-        export!("CreateEffect", 5, super::dinput_ff::dev_create_effect),
-        export!("EnumEffects", 4, super::dinput_ff::dev_enum_effects),
-        export!("GetEffectInfo", 3, super::dinput_ff::dev_get_effect_info),
-        export!("GetForceFeedbackState", 2, super::dinput_ff::dev_get_ff_state),
-        export!("SendForceFeedbackCommand", 2, super::dinput_ff::dev_send_ff_command),
-        export!(
-            "EnumCreatedEffectObjects",
-            4,
-            super::dinput_ff::dev_enum_created_effects
-        ),
-        export!("Escape", 2, dev_escape),
-        export!("Poll", 1, dev_poll),
-        unimpl_method!("SendDeviceData", 5),
-        unimpl_method!("EnumEffectsInFile", 5),
-        unimpl_method!("WriteEffectToFile", 5),
-        unimpl_method!("BuildActionMap", 4),
-        unimpl_method!("SetActionMap", 4),
-        unimpl_method!("GetImageInfo", 2)
-    ),
+    methods: DEVICE8_METHODS,
 };
+
+pub static IDIRECTINPUTDEVICE8W: IfaceDef = IfaceDef {
+    name: "IDirectInputDevice8W",
+    iid: guid("54d41081-dc15-4833-a41b-748f73a38179"),
+    module: "DINPUT8.DLL",
+    methods: DEVICE8_METHODS,
+};
+
+pub static DEVICE8_IFACES: &[&IfaceDef] = &[&IDIRECTINPUTDEVICE8A, &IDIRECTINPUTDEVICE8W];
 
 pub static DEVICE_IFACES: &[&IfaceDef] = &[&IDIRECTINPUTDEVICEA, &IDIRECTINPUTDEVICE2A, &IDIRECTINPUTDEVICE7A];
 

@@ -14,12 +14,14 @@ i686-w64-mingw32-gcc -Os -fno-stack-protector -nostdlib -Wl,--entry,_entry \
 i686-w64-mingw32-gcc -Os -fno-stack-protector -nostdlib -Wl,--entry,_entry \
   "$fixtures/dinput8_smoke.c" -ldinput8 -ldxguid -lkernel32 -o "$out/dinput8.exe"
 i686-w64-mingw32-gcc -Os -fno-stack-protector -nostdlib -Wl,--entry,_entry \
+  "$fixtures/dinput8_wide_smoke.c" -ldinput8 -ldxguid -lkernel32 -o "$out/dinput8_wide.exe"
+i686-w64-mingw32-gcc -Os -fno-stack-protector -nostdlib -Wl,--entry,_entry \
   "$fixtures/rpc_uuid_smoke.c" -lrpcrt4 -lkernel32 -o "$out/rpc.exe"
 
 i686-w64-mingw32-gcc -Os -fno-stack-protector -nostdlib -Wl,--entry,_entry \
   "$fixtures/flush_instruction_cache_smoke.c" -lkernel32 -o "$out/flush.exe"
 
-for fixture in d3d9 d3d9_vs dinput8 rpc flush; do
+for fixture in d3d9 d3d9_vs dinput8 dinput8_wide rpc flush; do
   drydock run --mode headless --root "$out" --exe "$fixture.exe" \
     --seconds 3 --audio none --artifacts "$out/$fixture"
 done
