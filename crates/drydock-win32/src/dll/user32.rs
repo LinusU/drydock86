@@ -520,7 +520,14 @@ pub(crate) fn class_key(s: &Session, name: &StrOrId) -> String {
     }
 }
 
-fn register_class_common(s: &mut Session, p: u32, ex: bool) -> ApiResult {
+fn read_class_name(s: &Session, ptr: u32, wide: bool) -> Result<StrOrId, ApiError> {
+    if wide && ptr >= 0x10000 {
+        return Ok(StrOrId::Str(s.read_wstr(ptr)?));
+    }
+    s.read_str_or_id(ptr)
+}
+
+fn register_class_common(s: &mut Session, p: u32, ex: bool, wide: bool) -> ApiResult {
     let o = if ex { 4 } else { 0 };
     let style = s.mem.read_u32(p + o)?;
     let wndproc = s.mem.read_u32(p + o + 4)?;
@@ -532,7 +539,7 @@ fn register_class_common(s: &mut Session, p: u32, ex: bool) -> ApiResult {
     let brush = s.mem.read_u32(p + o + 28)?;
     let menu = s.mem.read_u32(p + o + 32)?;
     let name_p = s.mem.read_u32(p + o + 36)?;
-    let name = match s.read_str_or_id(name_p)? {
+    let name = match read_class_name(s, name_p, wide)? {
         StrOrId::Str(n) => n,
         StrOrId::Id(a) => format!("#{a}"),
     };
@@ -564,16 +571,32 @@ fn register_class_common(s: &mut Session, p: u32, ex: bool) -> ApiResult {
 
 fn register_class_a(s: &mut Session) -> ApiResult {
     let [p] = s.args::<1>()?;
-    register_class_common(s, p, false)
+    register_class_common(s, p, false, false)
+}
+fn register_class_w(s: &mut Session) -> ApiResult {
+    let [p] = s.args::<1>()?;
+    register_class_common(s, p, false, true)
 }
 fn register_class_ex_a(s: &mut Session) -> ApiResult {
     let [p] = s.args::<1>()?;
-    register_class_common(s, p, true)
+    register_class_common(s, p, true, false)
+}
+fn register_class_ex_w(s: &mut Session) -> ApiResult {
+    let [p] = s.args::<1>()?;
+    register_class_common(s, p, true, true)
 }
 
 fn unregister_class_a(s: &mut Session) -> ApiResult {
+    unregister_class(s, false)
+}
+
+fn unregister_class_w(s: &mut Session) -> ApiResult {
+    unregister_class(s, true)
+}
+
+fn unregister_class(s: &mut Session, wide: bool) -> ApiResult {
     let [name, _hinst] = s.args::<2>()?;
-    let n = s.read_str_or_id(name)?;
+    let n = read_class_name(s, name, wide)?;
     let key = class_key(s, &n);
     if s.user.windows.values().any(|w| w.class == key) {
         s.set_last_error(1412); // ERROR_CLASS_HAS_WINDOWS
@@ -1058,14 +1081,18 @@ pub(crate) fn cbt_create_step(s: &Session, hwnd: u32, cs: &[u8]) -> Option<Step>
 }
 
 fn create_window_ex_a(s: &mut Session) -> ApiResult {
+    create_window_ex(s, false)
+}
+
+fn create_window_ex_w(s: &mut Session) -> ApiResult {
+    create_window_ex(s, true)
+}
+
+fn create_window_ex(s: &mut Session, wide: bool) -> ApiResult {
     let [ex, cls_p, name_p, style, x, y, w, h, parent, menu, hinst, param] = s.args::<12>()?;
-    let cls = s.read_str_or_id(cls_p)?;
+    let cls = read_class_name(s, cls_p, wide)?;
     let key = class_key(s, &cls);
-    let title = if name_p != 0 && name_p >= 0x10000 {
-        s.read_str(name_p)?
-    } else {
-        String::new()
-    };
+    let title = window_title(s, name_p, wide)?;
     let Some(class) = s.user.classes.get(&key).cloned() else {
         s.event(Severity::Warning, "CreateWindow", format!("unknown class {cls:?}"));
         s.set_last_error(1407); // ERROR_CANNOT_FIND_WND_CLASS
@@ -1850,18 +1877,27 @@ fn def_window_proc_a(s: &mut Session) -> ApiResult {
     def_window_proc(s, hwnd, msg, wp, lp)
 }
 
+fn window_title(s: &Session, ptr: u32, wide: bool) -> Result<String, ApiError> {
+    match read_class_name(s, ptr, wide)? {
+        StrOrId::Str(title) => Ok(title),
+        StrOrId::Id(_) => Ok(String::new()),
+    }
+}
+
+fn def_nc_create(s: &mut Session, hwnd: u32, lp: u32, wide: bool) -> ApiResult {
+    let name_p = s.mem.read_u32(lp + 36)?;
+    if name_p >= 0x10000 {
+        let title = window_title(s, name_p, wide)?;
+        if let Some(w) = s.user.windows.get_mut(&hwnd) {
+            w.title = title;
+        }
+    }
+    Ok(ApiRet::Ret(1))
+}
+
 pub fn def_window_proc(s: &mut Session, hwnd: u32, msg: u32, wp: u32, lp: u32) -> ApiResult {
     match msg {
-        WM_NCCREATE => {
-            let name_p = s.mem.read_u32(lp + 36)?;
-            if name_p >= 0x10000 {
-                let t = s.read_str(name_p)?;
-                if let Some(w) = s.user.windows.get_mut(&hwnd) {
-                    w.title = t;
-                }
-            }
-            Ok(ApiRet::Ret(1))
-        }
+        WM_NCCREATE => def_nc_create(s, hwnd, lp, false),
         WM_NCCALCSIZE => {
             if let Some(w) = s.window(hwnd).cloned() {
                 let r = s.read_rect(lp)?;
@@ -2094,6 +2130,7 @@ fn send_message_w(s: &mut Session) -> ApiResult {
 fn def_window_proc_w(s: &mut Session) -> ApiResult {
     let [hwnd, msg, wp, lp] = s.args::<4>()?;
     match msg {
+        WM_NCCREATE => def_nc_create(s, hwnd, lp, true),
         WM_SETTEXT => {
             let title = s.read_wstr_opt(lp)?.unwrap_or_default();
             if let Some(w) = s.user.windows.get_mut(&hwnd) {
@@ -3550,6 +3587,7 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("ClipCursor", 1, clip_cursor),
     export!("CopyRect", 2, copy_rect),
     export!("CreateWindowExA", 12, create_window_ex_a),
+    export!("CreateWindowExW", 12, create_window_ex_w),
     export!("DefWindowProcA", 4, def_window_proc_a),
     export!("DefWindowProcW", 4, def_window_proc_w),
     export!("DestroyWindow", 1, destroy_window),
@@ -3625,7 +3663,9 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("PostThreadMessageA", 4, post_thread_message_a),
     export!("PtInRect", 3, pt_in_rect),
     export!("RegisterClassA", 1, register_class_a),
+    export!("RegisterClassW", 1, register_class_w),
     export!("RegisterClassExA", 1, register_class_ex_a),
+    export!("RegisterClassExW", 1, register_class_ex_w),
     export!("ReleaseCapture", 0, release_capture),
     export!("ReleaseDC", 2, crate::dll::gdi32::release_dc),
     export!("RemovePropA", 2, remove_prop_a),
@@ -3653,6 +3693,7 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("TranslateMessage", 1, translate_message),
     export!("UnionRect", 3, union_rect),
     export!("UnregisterClassA", 2, unregister_class_a),
+    export!("UnregisterClassW", 2, unregister_class_w),
     export!("UpdateWindow", 1, update_window),
     export!("ValidateRect", 2, validate_rect),
     export!("WaitMessage", 0, wait_message),
