@@ -223,10 +223,11 @@ fn parse_template(b: &[u8]) -> Option<DlgTemplate> {
     let ex = u16_at(0)? == 1 && u16_at(2)? == 0xffff;
     let (style, exstyle, n);
     if ex {
-        exstyle = u32_at(12)?;
-        style = u32_at(16)?;
-        n = u16_at(20)?;
-        o = 22;
+        // DLGTEMPLATEEX has one DWORD of help ID after the version and signature.
+        exstyle = u32_at(8)?;
+        style = u32_at(12)?;
+        n = u16_at(16)?;
+        o = 18;
     } else {
         style = u32_at(0)?;
         exstyle = u32_at(4)?;
@@ -1052,7 +1053,7 @@ fn dialog_box_param_a(s: &mut Session) -> ApiResult {
     let [hinst, tmpl, owner, proc_, param] = s.args::<5>()?;
     create_dialog_common(s, hinst, tmpl, owner, proc_, param, true, true)
 }
-fn dialog_box_indirect_param_a(s: &mut Session) -> ApiResult {
+fn dialog_box_indirect_param(s: &mut Session) -> ApiResult {
     let [hinst, tmpl, owner, proc_, param] = s.args::<5>()?;
     create_dialog_common(s, hinst, tmpl, owner, proc_, param, true, false)
 }
@@ -1060,7 +1061,7 @@ fn create_dialog_param_a(s: &mut Session) -> ApiResult {
     let [hinst, tmpl, owner, proc_, param] = s.args::<5>()?;
     create_dialog_common(s, hinst, tmpl, owner, proc_, param, false, true)
 }
-fn create_dialog_indirect_param_a(s: &mut Session) -> ApiResult {
+fn create_dialog_indirect_param(s: &mut Session) -> ApiResult {
     let [hinst, tmpl, owner, proc_, param] = s.args::<5>()?;
     create_dialog_common(s, hinst, tmpl, owner, proc_, param, false, false)
 }
@@ -2417,10 +2418,12 @@ pub static DIALOG_EXPORTS: &[ExportDef] = &[
     export!("ButtonWndProcA", 4, button_wnd_proc_a),
     export!("CheckDlgButton", 3, check_dlg_button),
     export!("ComboBoxWndProcA", 4, combo_box_wnd_proc_a),
-    export!("CreateDialogIndirectParamA", 5, create_dialog_indirect_param_a),
+    export!("CreateDialogIndirectParamA", 5, create_dialog_indirect_param),
+    export!("CreateDialogIndirectParamW", 5, create_dialog_indirect_param),
     export!("CreateDialogParamA", 5, create_dialog_param_a),
     export!("DefDlgProcA", 4, def_dlg_proc_a),
-    export!("DialogBoxIndirectParamA", 5, dialog_box_indirect_param_a),
+    export!("DialogBoxIndirectParamA", 5, dialog_box_indirect_param),
+    export!("DialogBoxIndirectParamW", 5, dialog_box_indirect_param),
     export!("DialogBoxParamA", 5, dialog_box_param_a),
     export!("EditWndProcA", 4, edit_wnd_proc_a),
     export!("EndDialog", 2, end_dialog),
@@ -2429,6 +2432,7 @@ pub static DIALOG_EXPORTS: &[ExportDef] = &[
     export!("GetDlgItem", 2, get_dlg_item),
     export!("GetDlgItemTextA", 4, get_dlg_item_text_a),
     export!("IsDialogMessageA", 2, is_dialog_message_a),
+    export!("IsDialogMessageW", 2, is_dialog_message_a),
     export!("IsDlgButtonChecked", 2, is_dlg_button_checked),
     export!("ListBoxWndProcA", 4, list_box_wnd_proc_a),
     export!("MapDialogRect", 2, map_dialog_rect),

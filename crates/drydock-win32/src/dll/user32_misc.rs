@@ -136,7 +136,7 @@ pub fn first_hook(s: &Session, kind: i32) -> Option<u32> {
         .map(|h| h.proc_)
 }
 
-fn set_windows_hook_ex_a(s: &mut Session) -> ApiResult {
+fn set_windows_hook_ex(s: &mut Session) -> ApiResult {
     let [kind, proc_, _hmod, tid] = s.args::<4>()?;
     let kind = kind as i32;
     if proc_ == 0 || !(-1..=14).contains(&kind) {
@@ -694,6 +694,7 @@ pub static USER32_MISC_EXPORTS: &[ExportDef] = &[
     export!("DrawIconEx", 9, draw_icon_ex),
     export!("DrawTextExA", 6, draw_text_ex_a),
     export!("LoadBitmapA", 2, crate::dll::gdi32_bitmap::load_bitmap_a),
+    export!("LoadBitmapW", 2, crate::dll::gdi32_bitmap::load_bitmap_w),
     export!("MessageBoxExA", 5, message_box_ex_a),
     export!("OpenIcon", 1, open_icon),
     export!("ToAscii", 5, to_ascii),
@@ -721,7 +722,8 @@ pub static USER32_MISC_EXPORTS: &[ExportDef] = &[
     export!("OemToCharA", 2, oem_to_char_a),
     export!("RegisterClipboardFormatA", 1, register_window_message_a),
     export!("RegisterWindowMessageA", 1, register_window_message_a),
-    export!("SetWindowsHookExA", 4, set_windows_hook_ex_a),
+    export!("SetWindowsHookExA", 4, set_windows_hook_ex),
+    export!("SetWindowsHookExW", 4, set_windows_hook_ex),
     export!("TranslateAcceleratorA", 3, translate_accelerator_a),
     export!("UnhookWindowsHookEx", 1, unhook_windows_hook_ex),
     export!("WinHelpA", 4, win_help_a),

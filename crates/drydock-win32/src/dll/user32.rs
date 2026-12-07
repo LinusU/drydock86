@@ -1727,12 +1727,22 @@ fn set_window_long_a(s: &mut Session) -> ApiResult {
 fn set_window_text_a(s: &mut Session) -> ApiResult {
     let [h, p] = s.args::<2>()?;
     let t = s.read_str_opt(p)?.unwrap_or_default();
+    set_window_text(s, h, &t)
+}
+
+fn set_window_text_w(s: &mut Session) -> ApiResult {
+    let [h, p] = s.args::<2>()?;
+    let t = s.read_wstr_opt(p)?.unwrap_or_default();
+    set_window_text(s, h, &t)
+}
+
+fn set_window_text(s: &mut Session, h: u32, t: &str) -> ApiResult {
     if s.window(h).is_none() {
         s.set_last_error(1400);
         return Ok(ApiRet::Ret(0));
     }
     // SetWindowText sends WM_SETTEXT; DefWindowProc stores the text.
-    let mut b = crate::strings::encode_ansi(&t);
+    let mut b = crate::strings::encode_ansi(t);
     b.push(0);
     let steps = VecDeque::from(vec![Step::Send {
         hwnd: h,
@@ -2021,6 +2031,56 @@ fn call_window_proc_a(s: &mut Session) -> ApiResult {
 }
 
 // ---------------------------------------------------------------- messages
+
+fn get_wide_window_text(s: &mut Session, hwnd: u32, ptr: u32, capacity: u32) -> ApiResult {
+    if capacity == 0 {
+        return Ok(ApiRet::Ret(0));
+    }
+    let text = s.window(hwnd).map(|w| w.title.as_str()).unwrap_or_default();
+    let mut bytes: Vec<_> = text
+        .encode_utf16()
+        .take(capacity as usize - 1)
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let len = bytes.len() as u32 / 2;
+    bytes.extend([0, 0]);
+    s.mem.write(ptr, &bytes)?;
+    Ok(ApiRet::Ret(len))
+}
+
+fn get_wide_window_text_length(s: &Session, hwnd: u32) -> ApiResult {
+    let len = s.window(hwnd).map(|w| w.title.encode_utf16().count()).unwrap_or(0);
+    Ok(ApiRet::Ret(len as u32))
+}
+
+fn send_message_w(s: &mut Session) -> ApiResult {
+    let [hwnd, msg, wp, lp] = s.args::<4>()?;
+    match msg {
+        WM_SETTEXT => {
+            let text = s.read_wstr_opt(lp)?.unwrap_or_default();
+            set_window_text(s, hwnd, &text)
+        }
+        WM_GETTEXT => get_wide_window_text(s, hwnd, lp, wp),
+        WM_GETTEXTLENGTH => get_wide_window_text_length(s, hwnd),
+        _ => send_message_a(s),
+    }
+}
+
+fn def_window_proc_w(s: &mut Session) -> ApiResult {
+    let [hwnd, msg, wp, lp] = s.args::<4>()?;
+    match msg {
+        WM_SETTEXT => {
+            let title = s.read_wstr_opt(lp)?.unwrap_or_default();
+            if let Some(w) = s.user.windows.get_mut(&hwnd) {
+                w.title = title;
+            }
+            Ok(ApiRet::Ret(1))
+        }
+        WM_GETTEXT => get_wide_window_text(s, hwnd, lp, wp),
+        WM_GETTEXTLENGTH => get_wide_window_text_length(s, hwnd),
+        _ => def_window_proc(s, hwnd, msg, wp, lp),
+    }
+}
 
 fn send_message_a(s: &mut Session) -> ApiResult {
     let [hwnd, msg, wp, lp] = s.args::<4>()?;
@@ -3455,6 +3515,7 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("AdjustWindowRectEx", 4, adjust_window_rect_ex),
     export!("BeginPaint", 2, begin_paint),
     export!("CallWindowProcA", 5, call_window_proc_a),
+    export!("CallWindowProcW", 5, call_window_proc_a),
     export!("ChangeDisplaySettingsA", 2, change_display_settings_a),
     export!("CharLowerA", 1, char_lower_a),
     export!("CharNextA", 1, char_next_a),
@@ -3465,8 +3526,10 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("CopyRect", 2, copy_rect),
     export!("CreateWindowExA", 12, create_window_ex_a),
     export!("DefWindowProcA", 4, def_window_proc_a),
+    export!("DefWindowProcW", 4, def_window_proc_w),
     export!("DestroyWindow", 1, destroy_window),
     export!("DispatchMessageA", 1, dispatch_message_a),
+    export!("DispatchMessageW", 1, dispatch_message_a),
     export!("DrawTextA", 5, crate::dll::gdi32::draw_text_a),
     export!("EnableWindow", 2, enable_window),
     export!("EndPaint", 2, end_paint),
@@ -3489,6 +3552,7 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("GetKeyState", 1, get_key_state),
     export!("GetKeyboardState", 1, get_keyboard_state),
     export!("GetMessageA", 4, get_message_a),
+    export!("GetMessageW", 4, get_message_a),
     export!("GetMessagePos", 0, get_message_pos),
     export!("GetMessageTime", 0, get_message_time),
     export!("GetParent", 1, get_parent),
@@ -3499,6 +3563,7 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("GetUpdateRect", 3, get_update_rect),
     export!("GetWindowDC", 1, crate::dll::gdi32::get_window_dc),
     export!("GetWindowLongA", 2, get_window_long_a),
+    export!("GetWindowLongW", 2, get_window_long_a),
     export!("GetWindowRect", 2, get_window_rect),
     export!("GetWindowTextA", 3, get_window_text_a),
     export!("InflateRect", 3, inflate_rect),
@@ -3525,7 +3590,9 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("MsgWaitForMultipleObjects", 5, msg_wait_for_multiple_objects),
     export!("OffsetRect", 3, offset_rect),
     export!("PeekMessageA", 5, peek_message_a),
+    export!("PeekMessageW", 5, peek_message_a),
     export!("PostMessageA", 4, post_message_a),
+    export!("PostMessageW", 4, post_message_a),
     export!("PostQuitMessage", 1, post_quit_message),
     export!("PostThreadMessageA", 4, post_thread_message_a),
     export!("PtInRect", 3, pt_in_rect),
@@ -3536,6 +3603,7 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("RemovePropA", 2, remove_prop_a),
     export!("ScreenToClient", 2, screen_to_client),
     export!("SendMessageA", 4, send_message_a),
+    export!("SendMessageW", 4, send_message_w),
     export!("SetActiveWindow", 1, set_active_window),
     export!("SetCapture", 1, set_capture),
     export!("SetCursor", 1, set_cursor),
@@ -3547,8 +3615,10 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("SetRectEmpty", 1, set_rect_empty),
     export!("SetTimer", 4, set_timer),
     export!("SetWindowLongA", 3, set_window_long_a),
+    export!("SetWindowLongW", 3, set_window_long_a),
     export!("SetWindowPos", 7, set_window_pos),
     export!("SetWindowTextA", 2, set_window_text_a),
+    export!("SetWindowTextW", 2, set_window_text_w),
     export!("ShowCursor", 1, show_cursor),
     export!("ShowWindow", 2, show_window),
     export!("SystemParametersInfoA", 4, system_parameters_info_a),

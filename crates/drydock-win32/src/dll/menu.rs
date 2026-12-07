@@ -363,7 +363,7 @@ fn check_menu_item(s: &mut Session) -> ApiResult {
 }
 
 /// A new item from AppendMenu/InsertMenu/ModifyMenu arguments.
-fn new_item(s: &Session, flags: u32, id: u32, data: u32) -> Result<MenuItem, ApiError> {
+fn new_item(s: &Session, flags: u32, id: u32, data: u32, wide: bool) -> Result<MenuItem, ApiError> {
     let mut it = MenuItem {
         flags: flags & ITEM_FLAGS,
         ..Default::default()
@@ -374,7 +374,7 @@ fn new_item(s: &Session, flags: u32, id: u32, data: u32) -> Result<MenuItem, Api
         it.id = id & 0xffff;
     }
     if flags & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR) == 0 && data != 0 {
-        it.text = s.read_str(data)?;
+        it.text = if wide { s.read_wstr(data)? } else { s.read_str(data)? };
     }
     Ok(it)
 }
@@ -489,8 +489,16 @@ fn get_menu_item_info_a(s: &mut Session) -> ApiResult {
 }
 
 fn append_menu_a(s: &mut Session) -> ApiResult {
+    append_menu(s, false)
+}
+
+fn append_menu_w(s: &mut Session) -> ApiResult {
+    append_menu(s, true)
+}
+
+fn append_menu(s: &mut Session, wide: bool) -> ApiResult {
     let [h, flags, id, data] = s.args::<4>()?;
-    let it = new_item(s, flags, id, data)?;
+    let it = new_item(s, flags, id, data, wide)?;
     match s.user.menus.get_mut(&h) {
         Some(m) => {
             m.items.push(it);
@@ -505,7 +513,7 @@ fn append_menu_a(s: &mut Session) -> ApiResult {
 
 fn insert_menu_a(s: &mut Session) -> ApiResult {
     let [h, pos, flags, id, data] = s.args::<5>()?;
-    let it = new_item(s, flags, id, data)?;
+    let it = new_item(s, flags, id, data, false)?;
     if !s.user.menus.contains_key(&h) {
         s.set_last_error(1401);
         return Ok(ApiRet::Ret(0));
@@ -522,7 +530,7 @@ fn insert_menu_a(s: &mut Session) -> ApiResult {
 
 fn modify_menu_a(s: &mut Session) -> ApiResult {
     let [h, pos, flags, id, data] = s.args::<5>()?;
-    let it = new_item(s, flags, id, data)?;
+    let it = new_item(s, flags, id, data, false)?;
     let Some((m, i)) = s.find_item(h, pos, flags) else {
         return Ok(ApiRet::Ret(0));
     };
@@ -571,6 +579,7 @@ fn track_popup_menu(s: &mut Session) -> ApiResult {
 
 pub static MENU_EXPORTS: &[ExportDef] = &[
     export!("AppendMenuA", 4, append_menu_a),
+    export!("AppendMenuW", 4, append_menu_w),
     export!("CheckMenuItem", 3, check_menu_item),
     export!("CreateMenu", 0, create_menu),
     export!("CreatePopupMenu", 0, create_menu),

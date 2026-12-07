@@ -356,12 +356,20 @@ fn create_bitmap_common(s: &mut Session, w: u32, h: u32, planes: u32, bpp: u32, 
 
 /// LoadBitmap: RT_BITMAP resources are packed DIBs.
 pub fn load_bitmap_a(s: &mut Session) -> ApiResult {
+    load_bitmap(s, false)
+}
+
+pub fn load_bitmap_w(s: &mut Session) -> ApiResult {
+    load_bitmap(s, true)
+}
+
+fn load_bitmap(s: &mut Session, wide: bool) -> ApiResult {
     let [hinst, name] = s.args::<2>()?;
     if hinst == 0 {
         s.missing("LoadBitmap", format!("system bitmap {name:#x}"));
         return Ok(ApiRet::Ret(0));
     }
-    let id = crate::dll::kernel32::res_id(s, name)?;
+    let id = crate::dll::kernel32::res_id_encoded(s, name, wide)?;
     let Some((ptr, _)) = crate::dll::kernel32::find_resource(s, hinst, drydock_core::pe::ResId::Id(2), id) else {
         s.set_last_error(1814);
         return Ok(ApiRet::Ret(0));
