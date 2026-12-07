@@ -29,6 +29,7 @@ pub mod user32_monitor;
 pub mod version;
 pub mod waveout;
 pub mod winmm;
+pub mod winspool;
 pub mod winsock;
 
 use crate::api::ExportDef;
@@ -123,6 +124,7 @@ pub static BUILTINS: &[BuiltinDll] = &[
     dll!("WS2_32.DLL", winsock::WS2_32_EXPORTS),
     dll!("URL.DLL", winsock::URL_EXPORTS),
     dll!("WININET.DLL", &[]),
+    dll!("WINSPOOL.DRV", winspool::WINSPOOL_EXPORTS),
     dll!("RPCRT4.DLL", rpcrt4::RPCRT4_EXPORTS),
     BuiltinDll {
         name: "COMCTL32.DLL",
