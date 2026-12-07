@@ -179,6 +179,9 @@ pub struct Window {
     pub extra: Vec<u8>,
     pub tid: u32,
     pub visible: bool,
+    /// Overlapped windows send their initial size and move on first show.
+    #[serde(default)]
+    pub initial_size_pending: bool,
     pub invalid: Option<Rect>,
     pub erase_pending: bool,
     pub props: BTreeMap<String, u32>,
@@ -664,7 +667,7 @@ pub enum Check {
 pub enum Act {
     /// Remove a window record (end of DestroyWindow).
     Remove(u32),
-    /// WM_SIZE + WM_MOVE after creation.
+    /// Initial WM_SIZE and WM_MOVE.
     PostCreate(u32),
     /// Show a window that was created with WS_VISIBLE.
     ShowNew(u32),
@@ -1149,6 +1152,7 @@ fn create_window_ex(s: &mut Session, wide: bool) -> ApiResult {
         extra: vec![0; class.wnd_extra as usize],
         tid,
         visible: false,
+        initial_size_pending: style & (WS_CHILD | WS_POPUP) == 0,
         invalid: None,
         erase_pending: false,
         props: BTreeMap::new(),
@@ -1216,7 +1220,9 @@ fn create_window_ex(s: &mut Session, wide: bool) -> ApiResult {
         lp: LParam::Buf(cs),
         check: Check::Create(hwnd),
     });
-    steps.push_back(Step::Act(Act::PostCreate(hwnd)));
+    if style & (WS_CHILD | WS_POPUP) != 0 {
+        steps.push_back(Step::Act(Act::PostCreate(hwnd)));
+    }
     if style & WS_VISIBLE != 0 {
         steps.push_back(Step::Act(Act::ShowNew(hwnd)));
     }
@@ -1267,6 +1273,12 @@ fn show_steps(s: &mut Session, hwnd: u32, cmd: u32) -> Result<Vec<Step>, ApiErro
     let activate = show && !matches!(cmd, 4 | 7 | 8) && w.style & WS_CHILD == 0;
     if activate {
         v.push(Step::Act(Act::Activate(hwnd)));
+    }
+    if show && w.initial_size_pending {
+        if let Some(window) = s.user.windows.get_mut(&hwnd) {
+            window.initial_size_pending = false;
+        }
+        v.push(Step::Act(Act::PostCreate(hwnd)));
     }
     if !show && s.user.active == hwnd {
         // Hiding the active window activates another top-level window (or none).

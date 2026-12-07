@@ -394,6 +394,7 @@ fn new_window(
         extra: vec![0; cls.wnd_extra as usize],
         tid,
         visible: false,
+        initial_size_pending: false,
         invalid: None,
         erase_pending: false,
         props: Default::default(),
