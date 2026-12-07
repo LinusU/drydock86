@@ -156,6 +156,23 @@ void entry(void) {
         tri[i].color=0xffffffff;
     }
     if (IDirect3DDevice9_DrawPrimitiveUP(dev,D3DPT_TRIANGLELIST,1,tri,sizeof(Vertex))) ExitProcess(54);
+    IDirect3DTexture9 *dxt1;
+    if (IDirect3D9_CheckDeviceFormat(d3d,0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DUSAGE_QUERY_FILTER,
+                                    D3DRTYPE_TEXTURE,D3DFMT_DXT1) ||
+        IDirect3DDevice9_CreateTexture(dev,4,4,1,0,D3DFMT_DXT1,D3DPOOL_MANAGED,&dxt1,0))
+        ExitProcess(58);
+    if (IDirect3DTexture9_LockRect(dxt1,0,&locked,0,0) || locked.Pitch != 8)
+        ExitProcess(59);
+    ((DWORD *)locked.pBits)[0]=0x0000ffe0; /* yellow endpoint, then black */
+    ((DWORD *)locked.pBits)[1]=0;          /* first endpoint in every texel */
+    if (IDirect3DTexture9_UnlockRect(dxt1,0) ||
+        IDirect3DDevice9_SetTexture(dev,0,(IDirect3DBaseTexture9 *)dxt1)) ExitProcess(60);
+    IDirect3DTexture9_Release(dxt1);
+    tri[0].x=tri[2].x=1;
+    tri[0].y=tri[1].y=24;
+    tri[1].x=9;
+    tri[2].y=32;
+    if (IDirect3DDevice9_DrawPrimitiveUP(dev,D3DPT_TRIANGLELIST,1,tri,sizeof(Vertex))) ExitProcess(61);
     if (IDirect3DDevice9_EndScene(dev)) ExitProcess(17);
     if (IDirect3DDevice9_Present(dev,0,0,0,0)) ExitProcess(18);
     ExitProcess(0);

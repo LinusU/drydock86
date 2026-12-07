@@ -13,7 +13,7 @@ use crate::surface::Fmt;
 
 use d3d9_wgpu::{
     Color, ColorFormat, CompareFunc, CullMode, DepthFormat, DepthSurface, DepthSurfaceDesc, Direct3D9, Fvf,
-    IndexBuffer, IndexFormat, Matrix, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, TextureDesc,
+    IndexBuffer, IndexFormat, Matrix, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, TextureDesc, TextureFormat,
     Transform, VertexBuffer, Viewport,
 };
 
@@ -192,7 +192,8 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let supported = match (usage, resource) {
-        (RENDER_TARGET, SURFACE | TEXTURE) | (0, TEXTURE) => ColorFormat::try_from(format).is_ok(),
+        (RENDER_TARGET, SURFACE | TEXTURE) => ColorFormat::try_from(format).is_ok(),
+        (0 | 0x20000, TEXTURE) => TextureFormat::try_from(format).is_ok(),
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
         _ => false,
     };
@@ -418,16 +419,19 @@ fn create_texture(s: &mut Session) -> ApiResult {
     if levels > 1 || shared != 0 || !matches!((usage, pool), (RENDER_TARGET, 0) | (0, 0 | 1)) {
         return ret(NOT_AVAILABLE);
     }
-    let Ok(format) = ColorFormat::try_from(format) else {
-        return ret(NOT_AVAILABLE);
-    };
     let renderer = &device(s)?.renderer;
     let (texture, target) = if usage == RENDER_TARGET {
+        let Ok(format) = ColorFormat::try_from(format) else {
+            return ret(NOT_AVAILABLE);
+        };
         match renderer.create_render_target_texture(RenderTargetDesc { width, height, format }) {
             Ok((texture, target)) => (texture, Some(target)),
             Err(err) => return status(Err(err)),
         }
     } else {
+        let Ok(format) = TextureFormat::try_from(format) else {
+            return ret(NOT_AVAILABLE);
+        };
         match renderer.create_texture(TextureDesc { width, height, format }) {
             Ok(texture) => (texture, None),
             Err(err) => return status(Err(err)),
@@ -568,20 +572,26 @@ fn lock_texture_level(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32,
         return ret(INVALID_CALL);
     }
     let desc = resource.texture.desc();
+    let [block_width, block_height] = desc.format.block_extent();
+    let block_bytes = desc.format.bytes_per_block();
     let (x, y) = if rect != 0 {
         let r = s.mem.slice(rect, 16)?;
         let at = |i| u32::from_le_bytes(r[i..i + 4].try_into().unwrap());
         let (left, top, right, bottom) = (at(0), at(4), at(8), at(12));
-        if left >= right || top >= bottom || right > desc.width || bottom > desc.height {
+        if left >= right || top >= bottom || right > desc.width || bottom > desc.height
+            || !left.is_multiple_of(block_width) || !top.is_multiple_of(block_height)
+            || (right != desc.width && !right.is_multiple_of(block_width))
+            || (bottom != desc.height && !bottom.is_multiple_of(block_height))
+        {
             return ret(INVALID_CALL);
         }
         (left, top)
     } else {
         (0, 0)
     };
-    let pitch = desc.width * 4;
+    let pitch = desc.width.div_ceil(block_width) * block_bytes;
     if resource.guest.is_none() {
-        let Some(size) = pitch.checked_mul(desc.height) else {
+        let Some(size) = pitch.checked_mul(desc.height.div_ceil(block_height)) else {
             return ret(E_OUTOFMEMORY);
         };
         let Some(ptr) = s.heaps.alloc(&mut s.mem, s.process.sys_heap, size, true) else {
@@ -590,7 +600,8 @@ fn lock_texture_level(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32,
         resource.guest = Some(ptr);
     }
     s.mem.write_u32(out, pitch)?;
-    s.mem.write_u32(out + 4, resource.guest.unwrap() + y * pitch + x * 4)?;
+    let offset = y / block_height * pitch + x / block_width * block_bytes;
+    s.mem.write_u32(out + 4, resource.guest.unwrap() + offset)?;
     resource.lock_read_only = Some(flags & LOCK_READ_ONLY != 0);
     ret(S_OK)
 }
@@ -603,8 +614,9 @@ fn unlock_texture_level(s: &mut Session, owner: u32, id: u32) -> ApiResult {
     };
     if !read_only {
         let desc = resource.texture.desc();
-        let pitch = desc.width * 4;
-        let data = s.mem.slice(resource.guest.unwrap(), pitch * desc.height)?;
+        let [block_width, block_height] = desc.format.block_extent();
+        let pitch = desc.width.div_ceil(block_width) * desc.format.bytes_per_block();
+        let data = s.mem.slice(resource.guest.unwrap(), pitch * desc.height.div_ceil(block_height))?;
         if let Err(err) = d.renderer.write_texture(&resource.texture, pitch, data) {
             return status(Err(err));
         }
