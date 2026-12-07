@@ -58,6 +58,8 @@ pub enum DevKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DInputObj {
     pub version: u32,
+    #[serde(default)]
+    pub api8: bool,
 }
 
 /// One object of a device: an axis, button or key.
@@ -79,6 +81,8 @@ pub struct FormatEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiDevice {
     pub kind: DevKind,
+    #[serde(default)]
+    pub api8: bool,
     pub acquired: bool,
     pub coop: u32,
     pub hwnd: u32,
@@ -120,7 +124,10 @@ pub fn resume(_s: &mut Session, c: DiCont, _v: Resume) -> ApiResult {
 pub fn device_destroyed(_s: &mut Session, _id: u32, _d: DiDevice) {}
 
 fn create(s: &mut Session, version: u32, pp: u32, def: &'static IfaceDef) -> ApiResult {
-    let id = s.com_new(ComKind::DInput(DInputObj { version }));
+    let id = s.com_new(ComKind::DInput(DInputObj {
+        version,
+        api8: def.name == IDIRECTINPUT8A.name,
+    }));
     s.out_iface(pp, id, def)?;
     Ok(ApiRet::Ret(DI_OK))
 }
@@ -146,6 +153,36 @@ fn direct_input_create_ex(s: &mut Session) -> ApiResult {
     match def {
         Some(d) => create(s, ver, pp, d),
         None => Ok(ApiRet::Ret(E_NOINTERFACE)),
+    }
+}
+
+fn direct_input8_create(s: &mut Session) -> ApiResult {
+    let [hinst, version, riid, pp, outer] = s.args::<5>()?;
+    if pp == 0 {
+        return Ok(ApiRet::Ret(E_POINTER));
+    }
+    s.mem.write_u32(pp, 0)?;
+    if outer != 0 {
+        return Ok(ApiRet::Ret(0x8004_0110)); // CLASS_E_NOAGGREGATION
+    }
+    if hinst == 0 || riid == 0 {
+        return Ok(ApiRet::Ret(E_INVALIDARG));
+    }
+    if s.read_guid(riid)? != IDIRECTINPUT8A.iid {
+        return Ok(ApiRet::Ret(E_NOINTERFACE));
+    }
+    if let Err(hr) = check_version8(version) {
+        return Ok(ApiRet::Ret(hr));
+    }
+    create(s, version, pp, &IDIRECTINPUT8A)
+}
+
+fn check_version8(version: u32) -> Result<(), u32> {
+    match version {
+        0 => Err(0x8007_0015), // DIERR_NOTINITIALIZED
+        0x800 => Ok(()),
+        ..0x800 => Err(0x8007_047e), // DIERR_OLDDIRECTINPUTVERSION
+        _ => Err(0x8007_0481),       // DIERR_BETADIRECTINPUTVERSION
     }
 }
 
@@ -179,7 +216,14 @@ fn instance_guid(k: DevKind) -> Guid {
     }
 }
 
-fn dev_type(k: DevKind) -> u32 {
+fn dev_type(k: DevKind, api8: bool) -> u32 {
+    if api8 {
+        return match k {
+            DevKind::Mouse => 0x12 | (2 << 8),
+            DevKind::Keyboard => 0x13 | (4 << 8),
+            DevKind::Joystick => 0x14 | (2 << 8) | 0x1_0000,
+        };
+    }
     match k {
         DevKind::Mouse => 2 | (1 << 8),
         DevKind::Keyboard => 3 | (4 << 8),
@@ -188,7 +232,7 @@ fn dev_type(k: DevKind) -> u32 {
     }
 }
 
-fn device_instance(k: DevKind) -> Vec<u8> {
+fn device_instance(k: DevKind, api8: bool) -> Vec<u8> {
     let mut b = vec![0u8; 580];
     b[0..4].copy_from_slice(&580u32.to_le_bytes());
     b[4..20].copy_from_slice(&instance_guid(k));
@@ -197,7 +241,7 @@ fn device_instance(k: DevKind) -> Vec<u8> {
         _ => instance_guid(k),
     };
     b[20..36].copy_from_slice(&product);
-    b[36..40].copy_from_slice(&dev_type(k).to_le_bytes());
+    b[36..40].copy_from_slice(&dev_type(k, api8).to_le_bytes());
     let name: &[u8] = match k {
         DevKind::Keyboard => b"Keyboard",
         DevKind::Mouse => b"Mouse",
@@ -217,6 +261,15 @@ fn device_instance(k: DevKind) -> Vec<u8> {
 fn di_create_device(s: &mut Session) -> ApiResult {
     let [_this, rguid, pp, outer] = s.args::<4>()?;
     create_device(s, rguid, &IDIRECTINPUTDEVICE7A, pp, outer)
+}
+
+fn di8_create_device(s: &mut Session) -> ApiResult {
+    let [_, rguid, pp, outer] = s.args::<4>()?;
+    if pp == 0 || rguid == 0 {
+        return Ok(ApiRet::Ret(E_POINTER));
+    }
+    s.mem.write_u32(pp, 0)?;
+    create_device(s, rguid, &IDIRECTINPUTDEVICE8A, pp, outer)
 }
 
 fn di_create_device_ex(s: &mut Session) -> ApiResult {
@@ -239,7 +292,9 @@ fn create_device(s: &mut Session, rguid: u32, def: &'static IfaceDef, pp: u32, o
     if kind == DevKind::Joystick && !s.user.input.joy_present {
         return Ok(ApiRet::Ret(DIERR_DEVICENOTREG));
     }
-    let id = s.com_new(ComKind::DInputDevice(Box::new(new_device(kind))));
+    let mut device = new_device(kind);
+    device.api8 = def.name == IDIRECTINPUTDEVICE8A.name;
+    let id = s.com_new(ComKind::DInputDevice(Box::new(device)));
     s.out_iface(pp, id, def)?;
     Ok(ApiRet::Ret(DI_OK))
 }
@@ -247,6 +302,7 @@ fn create_device(s: &mut Session, rguid: u32, def: &'static IfaceDef, pp: u32, o
 pub(super) fn new_device(kind: DevKind) -> DiDevice {
     DiDevice {
         kind,
+        api8: false,
         acquired: false,
         // DISCL_NONEXCLUSIVE | DISCL_BACKGROUND until the application sets a level.
         coop: 0x2 | 0x8,
@@ -271,19 +327,28 @@ pub(super) fn new_device(kind: DevKind) -> DiDevice {
 
 fn di_enum_devices(s: &mut Session) -> ApiResult {
     let [_this, ty, cb, ctx, flags] = s.args::<5>()?;
+    let api8 = matches!(s.com_obj(s.this_obj()?).map(|o| &o.kind), Some(ComKind::DInput(o)) if o.api8);
+    if api8 && cb == 0 {
+        return Ok(ApiRet::Ret(E_INVALIDARG));
+    }
     let mut items = Vec::new();
     let mut kinds = vec![DevKind::Mouse, DevKind::Keyboard];
     if s.user.input.joy_present {
         kinds.push(DevKind::Joystick);
     }
     for k in kinds {
-        let t = dev_type(k) & 0xff;
+        let t = dev_type(k, api8) & 0xff;
+        let class = match k {
+            DevKind::Mouse => 2,
+            DevKind::Keyboard => 3,
+            DevKind::Joystick => 4,
+        };
         // DIEDFL_FORCEFEEDBACK: only devices with force feedback.
         if flags & 0x100 != 0 && k != DevKind::Joystick {
             continue;
         }
-        if ty == 0 || ty == t {
-            items.push(vec![CallArg::Buf(device_instance(k)), CallArg::Val(ctx)]);
+        if ty == 0 || ty == t || (api8 && ty == class) {
+            items.push(vec![CallArg::Buf(device_instance(k, api8)), CallArg::Val(ctx)]);
         }
     }
     enum_callbacks(cb, items, 0, DI_OK)
@@ -297,6 +362,14 @@ fn di_get_device_status(s: &mut Session) -> ApiResult {
         Some(_) => DI_OK,
         None => DIERR_DEVICENOTREG,
     }))
+}
+
+fn di8_initialize(s: &mut Session) -> ApiResult {
+    let [_, hinst, version] = s.args::<3>()?;
+    if hinst == 0 {
+        return Ok(ApiRet::Ret(E_INVALIDARG));
+    }
+    Ok(ApiRet::Ret(check_version8(version).err().unwrap_or(DI_OK)))
 }
 
 fn di_initialize(s: &mut Session) -> ApiResult {
@@ -845,7 +918,7 @@ fn dev_get_capabilities(s: &mut Session) -> ApiResult {
     let caps = [
         size,
         flags,
-        dev_type(d.kind),
+        dev_type(d.kind, d.api8),
         axes,
         buttons,
         povs,
@@ -938,7 +1011,7 @@ fn dev_get_device_info(s: &mut Session) -> ApiResult {
     let [_this, p] = s.args::<2>()?;
     let (_id, d) = dev_self(s)?;
     let size = s.mem.read_u32(p)?;
-    let mut b = device_instance(d.kind);
+    let mut b = device_instance(d.kind, d.api8);
     b.truncate(size.clamp(4, 580) as usize);
     b[0..4].copy_from_slice(&size.to_le_bytes());
     s.mem.write(p, &b)?;
@@ -1116,6 +1189,26 @@ pub static IDIRECTINPUT7A: IfaceDef = IfaceDef {
     ],
 };
 
+/// DirectInput 8 uses a different IID and vtable from the legacy interfaces.
+pub static IDIRECTINPUT8A: IfaceDef = IfaceDef {
+    name: "IDirectInput8A",
+    iid: guid("bf798030-483a-4da2-aa99-5d64ed369700"),
+    module: "DINPUT8.DLL",
+    methods: &[
+        iunknown!()[0],
+        iunknown!()[1],
+        iunknown!()[2],
+        export!("CreateDevice", 4, di8_create_device),
+        export!("EnumDevices", 5, di_enum_devices),
+        export!("GetDeviceStatus", 2, di_get_device_status),
+        unimpl_method!("RunControlPanel", 3),
+        export!("Initialize", 3, di8_initialize),
+        unimpl_method!("FindDevice", 4),
+        unimpl_method!("EnumDevicesBySemantics", 6),
+        unimpl_method!("ConfigureDevices", 5),
+    ],
+};
+
 pub static DINPUT_IFACES: &[&IfaceDef] = &[&IDIRECTINPUTA, &IDIRECTINPUT2A, &IDIRECTINPUT7A];
 
 macro_rules! device_methods {
@@ -1195,9 +1288,37 @@ pub static IDIRECTINPUTDEVICE7A: IfaceDef = IfaceDef {
     ),
 };
 
+pub static IDIRECTINPUTDEVICE8A: IfaceDef = IfaceDef {
+    name: "IDirectInputDevice8A",
+    iid: guid("54d41080-dc15-4833-a41b-748f73a38179"),
+    module: "DINPUT8.DLL",
+    methods: device_methods!(
+        export!("CreateEffect", 5, super::dinput_ff::dev_create_effect),
+        export!("EnumEffects", 4, super::dinput_ff::dev_enum_effects),
+        export!("GetEffectInfo", 3, super::dinput_ff::dev_get_effect_info),
+        export!("GetForceFeedbackState", 2, super::dinput_ff::dev_get_ff_state),
+        export!("SendForceFeedbackCommand", 2, super::dinput_ff::dev_send_ff_command),
+        export!(
+            "EnumCreatedEffectObjects",
+            4,
+            super::dinput_ff::dev_enum_created_effects
+        ),
+        export!("Escape", 2, dev_escape),
+        export!("Poll", 1, dev_poll),
+        unimpl_method!("SendDeviceData", 5),
+        unimpl_method!("EnumEffectsInFile", 5),
+        unimpl_method!("WriteEffectToFile", 5),
+        unimpl_method!("BuildActionMap", 4),
+        unimpl_method!("SetActionMap", 4),
+        unimpl_method!("GetImageInfo", 2)
+    ),
+};
+
 pub static DEVICE_IFACES: &[&IfaceDef] = &[&IDIRECTINPUTDEVICEA, &IDIRECTINPUTDEVICE2A, &IDIRECTINPUTDEVICE7A];
 
 pub static DINPUT_EXPORTS: &[ExportDef] = &[
     export!("DirectInputCreateA", 4, direct_input_create_a),
     export!("DirectInputCreateEx", 5, direct_input_create_ex),
 ];
+
+pub static DINPUT8_EXPORTS: &[ExportDef] = &[export!("DirectInput8Create", 5, direct_input8_create)];

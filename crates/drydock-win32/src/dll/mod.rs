@@ -105,6 +105,7 @@ pub static BUILTINS: &[BuiltinDll] = &[
     dll!("DDRAW.DLL", crate::com::DDRAW_EXPORTS),
     dll!("D3D9.DLL", crate::com::d3d9::D3D9_EXPORTS),
     dll!("DINPUT.DLL", crate::com::DINPUT_EXPORTS),
+    dll!("DINPUT8.DLL", crate::com::dinput::DINPUT8_EXPORTS),
     dll!("DSOUND.DLL", crate::com::DSOUND_EXPORTS),
     dll!(
         "DPLAYX.DLL",
