@@ -1289,14 +1289,17 @@ fn get_module_handle_common(s: &mut Session, name: &str) -> ApiResult {
     }
 }
 
+fn module_path(s: &Session, handle: u32) -> Option<&str> {
+    let base = if handle == 0 { s.process.image_base } else { handle };
+    s.modules.get(base).map(|module| module.path.as_str())
+}
+
 fn get_module_file_name_a(s: &mut Session) -> ApiResult {
     let [h, buf, n] = s.args::<3>()?;
-    let h = if h == 0 { s.process.image_base } else { h };
-    let Some(m) = s.modules.get(h) else {
+    let Some(path) = module_path(s, h).map(str::to_owned) else {
         s.set_last_error(ERROR_MOD_NOT_FOUND);
         return Ok(ApiRet::Ret(0));
     };
-    let path = m.path.clone();
     match s.write_str_buf(buf, n, &path)? {
         Ok(len) => Ok(ApiRet::Ret(len)),
         Err(_) => {
@@ -1305,6 +1308,35 @@ fn get_module_file_name_a(s: &mut Session) -> ApiResult {
             Ok(ApiRet::Ret(n))
         }
     }
+}
+
+fn get_module_file_name_w(s: &mut Session) -> ApiResult {
+    let [handle, buffer, capacity] = s.args::<3>()?;
+    let Some(path) = module_path(s, handle) else {
+        s.set_last_error(ERROR_MOD_NOT_FOUND);
+        return Ok(ApiRet::Ret(0));
+    };
+    let mut name: Vec<u16> = path.encode_utf16().collect();
+    let len = name.len() as u32;
+    let result = if len < capacity {
+        name.push(0);
+        len
+    } else {
+        // XP copies up to the full character capacity and preserves last error.
+        name.truncate(capacity as usize);
+        if s.config.windows.major >= 6 {
+            if let Some(last) = name.last_mut() {
+                *last = 0;
+            }
+            s.set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        }
+        capacity
+    };
+    if !name.is_empty() {
+        let bytes: Vec<_> = name.into_iter().flat_map(u16::to_le_bytes).collect();
+        s.mem.write(buffer, &bytes)?;
+    }
+    Ok(ApiRet::Ret(result))
 }
 
 fn load_library_common(s: &mut Session, name: &str) -> ApiResult {
@@ -1772,6 +1804,7 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("GetLocaleInfoA", 4, get_locale_info_a),
     export!("GetLogicalDrives", 0, get_logical_drives),
     export!("GetModuleFileNameA", 3, get_module_file_name_a),
+    export!("GetModuleFileNameW", 3, get_module_file_name_w),
     export!("GetModuleHandleA", 1, get_module_handle_a),
     export!("GetModuleHandleW", 1, get_module_handle_w),
     export!("GetOEMCP", 0, get_oemcp),
