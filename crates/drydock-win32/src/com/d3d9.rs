@@ -255,17 +255,23 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[15] = 0x5; // Perspective-correct textures and texture alpha.
     caps[16] = 0x0300_0300; // Point and linear minification and magnification.
     caps[19] = 0x17; // Wrap, mirror, clamp and independent U/V addressing.
-    let max_texture_size = s
-        .renderer()
-        .map_or(0, |renderer| renderer.gpu.device.limits().max_texture_dimension_2d);
-    caps[22] = max_texture_size; // MaxTextureWidth
-    caps[23] = max_texture_size; // MaxTextureHeight
-    caps[26] = max_texture_size; // MaxTextureAspectRatio
+    if let Ok(renderer) = s.renderer() {
+        let limits = renderer.gpu.device.limits();
+        let texture_size = limits.max_texture_dimension_2d;
+        let buffer_size = limits.max_buffer_size.min(u64::from(u32::MAX));
+        let xyz_stride = u64::from(Fvf::XYZ.vertex_size().unwrap());
+        caps[22] = texture_size; // MaxTextureWidth
+        caps[23] = texture_size; // MaxTextureHeight
+        caps[26] = texture_size; // MaxTextureAspectRatio
+        // Conservative bounds based on the capacity of an unindexed XYZ triangle list.
+        caps[45] = (buffer_size / (3 * xyz_stride)) as u32; // MaxPrimitiveCount
+        caps[46] = (buffer_size / xyz_stride).saturating_sub(1) as u32; // MaxVertexIndex
+        caps[48] = limits.max_vertex_buffer_array_stride; // MaxStreamStride
+    }
     caps[36] = 0x4f; // Disable, SelectArg1/2, Modulate and Add.
     caps[37] = 1; // MaxTextureBlendStages
     caps[38] = 1; // MaxSimultaneousTextures
     caps[47] = 1; // MaxStreams
-    caps[48] = s.renderer().map_or(0, |renderer| renderer.gpu.device.limits().max_vertex_buffer_array_stride);
     caps[58] = 1; // NumberOfAdaptersInGroup
     caps[59] = 3; // UBYTE4 and UBYTE4N vertex declaration formats.
     caps[60] = 1; // NumSimultaneousRTs

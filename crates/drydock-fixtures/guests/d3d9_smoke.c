@@ -26,7 +26,8 @@ void entry(void) {
     if (IDirect3D9_GetDeviceCaps(d3d,0,D3DDEVTYPE_HAL,&caps) ||
         (caps.TextureCaps & (D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA)) !=
         (D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA) ||
-        (caps.TextureFilterCaps & filtering) != filtering) ExitProcess(70);
+        (caps.TextureFilterCaps & filtering) != filtering ||
+        caps.MaxPrimitiveCount < 1 || caps.MaxVertexIndex < 3) ExitProcess(70);
     struct { D3DADAPTER_IDENTIFIER9 info; volatile DWORD canary; } adapter;
     adapter.canary=0x5a5a1234;
     if (IDirect3D9_GetAdapterIdentifier(d3d,0,0,&adapter.info) || adapter.canary!=0x5a5a1234) ExitProcess(19);
