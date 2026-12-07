@@ -1108,8 +1108,15 @@ fn draw_indexed_primitive(s: &mut Session) -> ApiResult {
 }
 
 fn draw_status(s: &mut Session, api: &str, result: d3d9_wgpu::Result<()>) -> ApiResult {
-    if let Err(d3d9_wgpu::Error::Unsupported(feature)) = &result {
-        s.missing(api, feature.to_string());
+    match &result {
+        Err(d3d9_wgpu::Error::Unsupported(feature)) => s.missing(api, feature.to_string()),
+        Err(d3d9_wgpu::Error::InvalidCall(reason))
+            if s.diag.trace.is_some()
+                && s.diag.recent.back().is_some_and(|call| s.diag.trace_filter.matches(&call.api)) =>
+        {
+            s.event(crate::diag::Severity::Warning, api, reason.to_string());
+        }
+        _ => {}
     }
     status(result)
 }
