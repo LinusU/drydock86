@@ -17,6 +17,9 @@ void entry(void) {
     params.hDeviceWindow=wnd;
     IDirect3D9 *d3d=Direct3DCreate9(D3D_SDK_VERSION);
     if (!d3d || IDirect3D9_GetAdapterCount(d3d)!=1) ExitProcess(11);
+    struct { D3DADAPTER_IDENTIFIER9 info; volatile DWORD canary; } adapter;
+    adapter.canary=0x5a5a1234;
+    if (IDirect3D9_GetAdapterIdentifier(d3d,0,0,&adapter.info) || adapter.canary!=0x5a5a1234) ExitProcess(19);
     IDirect3DDevice9 *dev=0;
     if (IDirect3D9_CreateDevice(d3d,0,D3DDEVTYPE_HAL,wnd,D3DCREATE_SOFTWARE_VERTEXPROCESSING,&params,&dev)) ExitProcess(12);
     if (IDirect3DDevice9_Clear(dev,0,0,D3DCLEAR_TARGET,0xff0000ff,1,0)) ExitProcess(13);

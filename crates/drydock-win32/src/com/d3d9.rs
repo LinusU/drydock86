@@ -52,7 +52,8 @@ fn adapter_identifier(s: &mut Session) -> ApiResult {
     if adapter != 0 || flags & !2 != 0 || out == 0 {
         return ret(INVALID_CALL);
     }
-    let mut data = [0; 1104];
+    // The Win32 structure is 1100 bytes. Win64 adds four tail padding bytes.
+    let mut data = [0; 1100];
     data[..11].copy_from_slice(b"drydock.dll");
     data[512..523].copy_from_slice(b"Drydock GPU");
     data[1024..1036].copy_from_slice(b"\\\\.\\DISPLAY1");
