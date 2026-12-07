@@ -18,6 +18,7 @@ pub mod menu;
 pub mod misc;
 pub mod midi;
 pub mod mmio;
+pub mod rpcrt4;
 pub mod msacm32;
 pub mod msvfw32;
 pub mod shell32_folders;
@@ -122,6 +123,7 @@ pub static BUILTINS: &[BuiltinDll] = &[
     dll!("WS2_32.DLL", winsock::WS2_32_EXPORTS),
     dll!("URL.DLL", winsock::URL_EXPORTS),
     dll!("WININET.DLL", &[]),
+    dll!("RPCRT4.DLL", rpcrt4::RPCRT4_EXPORTS),
     BuiltinDll {
         name: "COMCTL32.DLL",
         parts: &[misc::COMCTL32_EXPORTS, dialog::COMCTL32_CLASS_EXPORTS],

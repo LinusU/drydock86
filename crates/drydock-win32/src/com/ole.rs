@@ -121,11 +121,14 @@ fn string_from_clsid(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(S_OK))
 }
 
-/// Version 4 GUIDs from a counter, so runs that make GUIDs stay reproducible.
-fn co_create_guid(s: &mut Session) -> ApiResult {
-    let [out] = s.args::<1>()?;
+pub(crate) fn next_guid_serial(s: &mut Session) -> u64 {
     s.com.guids_made += 1;
-    let mut x = 0x6472_7964_6f63_6b00u64 ^ s.com.guids_made as u64;
+    u64::from(s.com.guids_made)
+}
+
+/// Version 4 GUIDs from a counter, so runs that make GUIDs stay reproducible.
+pub(crate) fn generate_guid(s: &mut Session) -> Guid {
+    let mut x = 0x6472_7964_6f63_6b00u64 ^ next_guid_serial(s);
     let mut g = [0u8; 16];
     for chunk in g.chunks_mut(8) {
         // splitmix64
@@ -137,7 +140,13 @@ fn co_create_guid(s: &mut Session) -> ApiResult {
     }
     g[7] = (g[7] & 0x0f) | 0x40;
     g[8] = (g[8] & 0x3f) | 0x80;
-    s.mem.write(out, &g)?;
+    g
+}
+
+fn co_create_guid(s: &mut Session) -> ApiResult {
+    let out = s.arg(0)?;
+    let guid = generate_guid(s);
+    s.mem.write(out, &guid)?;
     Ok(ApiRet::Ret(S_OK))
 }
 
