@@ -64,6 +64,9 @@ pub struct RunArgs {
     /// Directory for reports, screenshots and captures.
     #[arg(long)]
     pub artifacts: Option<PathBuf>,
+    /// Skip capture files, including the input timeline and screenshot.
+    #[arg(long, conflicts_with = "scenario")]
+    pub no_artifacts: bool,
     /// Audio output: none (virtual device only), discard (mix and drop), device, or
     /// wav:<path> (capture). Several may be combined with '+'. Default: device in play
     /// mode, none headless.
@@ -378,7 +381,9 @@ pub fn run(a: RunArgs) -> Result<()> {
         .artifacts
         .clone()
         .unwrap_or_else(|| PathBuf::from("local/artifacts/last"));
-    std::fs::create_dir_all(&artifacts)?;
+    if !a.no_artifacts {
+        std::fs::create_dir_all(&artifacts)?;
+    }
     let mut d = crate::driver::Driver::new(s, a.pacing);
     let (stop, scenario_log, ok) = if let Some(sp) = &a.scenario {
         let sc: crate::scenario::Scenario = serde_json::from_slice(&std::fs::read(sp)?)?;
@@ -394,14 +399,16 @@ pub fn run(a: RunArgs) -> Result<()> {
     let mut rep = report(&d, &stop);
     rep["scenario_ok"] = serde_json::json!(ok);
     rep["scenario_log"] = serde_json::json!(scenario_log);
-    let prov = provenance(&d.s, &a);
-    std::fs::write(artifacts.join("report.json"), serde_json::to_vec_pretty(&rep)?)?;
-    std::fs::write(artifacts.join("provenance.json"), serde_json::to_vec_pretty(&prov)?)?;
-    if let Some((w, h, px)) = d.s.capture_front() {
-        std::fs::write(
-            artifacts.join("final.png"),
-            drydock_win32::observe::encode_png(w, h, &px),
-        )?;
+    if !a.no_artifacts {
+        let prov = provenance(&d.s, &a);
+        std::fs::write(artifacts.join("report.json"), serde_json::to_vec_pretty(&rep)?)?;
+        std::fs::write(artifacts.join("provenance.json"), serde_json::to_vec_pretty(&prov)?)?;
+        if let Some((w, h, px)) = d.s.capture_front() {
+            std::fs::write(
+                artifacts.join("final.png"),
+                drydock_win32::observe::encode_png(w, h, &px),
+            )?;
+        }
     }
     println!("{}", serde_json::to_string_pretty(&rep)?);
     if d.s.diag.halt.is_some() {

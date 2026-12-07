@@ -428,6 +428,9 @@ fn write_artifacts(d: &mut Driver, args: &RunArgs, stop: &RunStop) {
     if !args.no_persist {
         let _ = d.s.persist();
     }
+    if args.no_artifacts {
+        return;
+    }
     let dir = args.artifacts.clone().unwrap_or_else(|| "local/artifacts/play".into());
     let _ = std::fs::create_dir_all(&dir);
     let rep = crate::launch::report(d, stop);
