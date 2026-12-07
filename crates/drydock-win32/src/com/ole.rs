@@ -23,6 +23,7 @@ fn co_uninitialize(s: &mut Session) -> ApiResult {
 fn class_object(clsid: &Guid) -> Option<&'static str> {
     let known: &[(&str, Guid)] = &[
         ("DirectSound", guid("47d4d946-62e8-11cf-93bc-444553540000")),
+        ("DirectSound8", guid("3901cc3f-84b5-4fa4-ba35-aa8172b8a09b")),
         ("DirectInput", guid("25e609e0-b259-11cf-bfc7-444553540000")),
         ("DirectDraw7", guid("3c305196-50db-11d3-9cfe-00c04fd930c5")),
     ];
@@ -55,7 +56,8 @@ fn co_create_instance(s: &mut Session) -> ApiResult {
         return super::amstream::create_via_com(s, &iid, ppv);
     }
     match class_object(&clsid) {
-        Some("DirectSound") => super::dsound::create_via_com(s, &iid, ppv),
+        Some("DirectSound") => super::dsound::create_via_com(s, &iid, ppv, false),
+        Some("DirectSound8") => super::dsound::create_via_com(s, &iid, ppv, true),
         Some("DirectInput") => super::dinput::create_via_com(s, &iid, ppv),
         Some(other) => {
             s.missing("CoCreateInstance", format!("class {other} via COM activation"));

@@ -151,6 +151,8 @@ pub struct DSoundObj {
     /// Created through CoCreateInstance and not yet given a device by Initialize.
     #[serde(default)]
     pub uninitialized: bool,
+    #[serde(default)]
+    pub version8: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -580,7 +582,7 @@ fn mix_to(s: &mut Session, now: u64) {
 
 // ---------------------------------------------------------------- creation
 
-fn ds_new(s: &mut Session) -> u32 {
+fn ds_new(s: &mut Session, version8: bool) -> u32 {
     if !s.com.dsound.created {
         let timeline_running = mixer_on(s);
         s.com.dsound.created = true;
@@ -596,31 +598,60 @@ fn ds_new(s: &mut Session) -> u32 {
         }
         s.com.dsound.speaker = 0x0004; // DSSPEAKER_STEREO
     }
-    s.com_new(ComKind::DSound(DSoundObj { uninitialized: false }))
+    s.com_new(ComKind::DSound(DSoundObj {
+        uninitialized: false,
+        version8,
+    }))
 }
 
 fn direct_sound_create(s: &mut Session) -> ApiResult {
+    create_device(s, false)
+}
+
+fn direct_sound_create8(s: &mut Session) -> ApiResult {
+    create_device(s, true)
+}
+
+fn create_device(s: &mut Session, version8: bool) -> ApiResult {
     let [guid_p, pp, outer] = s.args::<3>()?;
+    if pp == 0 {
+        return Ok(ApiRet::Ret(DSERR_INVALIDPARAM));
+    }
+    s.mem.write_u32(pp, 0)?;
     if outer != 0 {
         return Ok(ApiRet::Ret(0x8004_0110));
     }
     if !known_device(s, guid_p)? {
         return Ok(ApiRet::Ret(DSERR_NODRIVER));
     }
-    let id = ds_new(s);
-    s.out_iface(pp, id, &IDIRECTSOUND)?;
+    let id = ds_new(s, version8);
+    let iface = if version8 { &IDIRECTSOUND8 } else { &IDIRECTSOUND };
+    if let Err(err) = s.out_iface(pp, id, iface) {
+        s.com_release(id);
+        return Err(err);
+    }
     Ok(ApiRet::Ret(DS_OK))
 }
 
-pub fn create_via_com(s: &mut Session, iid: &Guid, ppv: u32) -> ApiResult {
-    if *iid != IDIRECTSOUND.iid && *iid != IID_IUNKNOWN {
-        return Ok(ApiRet::Ret(E_NOINTERFACE));
+pub fn create_via_com(s: &mut Session, iid: &Guid, ppv: u32, version8: bool) -> ApiResult {
+    if ppv == 0 {
+        return Ok(ApiRet::Ret(E_POINTER));
     }
-    let id = ds_new(s);
+    let iface = if *iid == IDIRECTSOUND.iid || *iid == IID_IUNKNOWN {
+        &IDIRECTSOUND
+    } else if version8 && *iid == IDIRECTSOUND8.iid {
+        &IDIRECTSOUND8
+    } else {
+        return Ok(ApiRet::Ret(E_NOINTERFACE));
+    };
+    let id = ds_new(s, version8);
     if let Some(ComKind::DSound(d)) = s.com_obj_mut(id).map(|o| &mut o.kind) {
         d.uninitialized = true;
     }
-    s.out_iface(ppv, id, &IDIRECTSOUND)?;
+    if let Err(err) = s.out_iface(ppv, id, iface) {
+        s.com_release(id);
+        return Err(err);
+    }
     Ok(ApiRet::Ret(S_OK))
 }
 
@@ -708,6 +739,13 @@ fn ds_create_sound_buffer(s: &mut Session) -> ApiResult {
         return Ok(ApiRet::Ret(DSERR_INVALIDPARAM));
     }
     let flags = s.mem.read_u32(pdesc + 4)?;
+    let id = s.this_obj()?;
+    if let Some(ComKind::DSound(d)) = s.com_obj(id).map(|o| &o.kind)
+        && d.version8
+        && flags & (DSBCAPS_CTRL3D | DSBCAPS_CTRLPAN) == (DSBCAPS_CTRL3D | DSBCAPS_CTRLPAN)
+    {
+        return Ok(ApiRet::Ret(DSERR_INVALIDPARAM));
+    }
     let bytes = s.mem.read_u32(pdesc + 8)?;
     let pwfx = s.mem.read_u32(pdesc + 16)?;
     let primary = flags & DSBCAPS_PRIMARYBUFFER != 0;
@@ -1466,6 +1504,35 @@ pub static IDIRECTSOUND: IfaceDef = IfaceDef {
     ],
 };
 
+fn verify_certification(s: &mut Session) -> ApiResult {
+    let [_, out] = s.args::<2>()?;
+    if out == 0 {
+        return Ok(ApiRet::Ret(DSERR_INVALIDPARAM));
+    }
+    s.mem.write_u32(out, 1)?; // DS_UNCERTIFIED
+    Ok(ApiRet::Ret(DS_OK))
+}
+
+pub static IDIRECTSOUND8: IfaceDef = IfaceDef {
+    name: "IDirectSound8",
+    iid: guid("c50a7e93-f395-4834-9ef6-7fa99de50966"),
+    module: "DSOUND.DLL",
+    methods: &[
+        IDIRECTSOUND.methods[0],
+        IDIRECTSOUND.methods[1],
+        IDIRECTSOUND.methods[2],
+        IDIRECTSOUND.methods[3],
+        IDIRECTSOUND.methods[4],
+        IDIRECTSOUND.methods[5],
+        IDIRECTSOUND.methods[6],
+        IDIRECTSOUND.methods[7],
+        IDIRECTSOUND.methods[8],
+        IDIRECTSOUND.methods[9],
+        IDIRECTSOUND.methods[10],
+        export!("VerifyCertification", 2, verify_certification),
+    ],
+};
+
 pub static IDIRECTSOUNDBUFFER: IfaceDef = IfaceDef {
     name: "IDirectSoundBuffer",
     iid: guid("279afa85-4981-11ce-a521-0020af0be560"),
@@ -1566,6 +1633,7 @@ pub static BUFFER_IFACES: &[&IfaceDef] = &[&IDIRECTSOUNDBUFFER];
 
 pub static DSOUND_EXPORTS: &[ExportDef] = &[
     export!("DirectSoundCreate" @ 1, 3, direct_sound_create),
+    export!("DirectSoundCreate8", 3, direct_sound_create8),
     export!("DirectSoundEnumerateA" @ 2, 2, direct_sound_enumerate_a),
 ];
 
