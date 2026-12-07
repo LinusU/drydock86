@@ -1,0 +1,248 @@
+//! Numeric D3D9 render, texture-stage and sampler states for fragment processing.
+
+use super::*;
+use d3d9_wgpu::{
+    AddressMode, AlphaTest, BlendFactor, BlendOperation, BlendState, Filter, SamplerState, StageArgument, StageOp,
+    TextureStageState,
+};
+
+#[derive(Default)]
+pub(super) struct State {
+    alpha_enabled: bool,
+    alpha: AlphaTest,
+    blend_enabled: bool,
+    blend: BlendState,
+    stage: TextureStageState,
+    sampler: SamplerState,
+    mip_filter: u32,
+}
+
+impl State {
+    pub(super) fn set_render_state(
+        &mut self,
+        renderer: &mut d3d9_wgpu::Device,
+        state: u32,
+        value: u32,
+    ) -> Option<d3d9_wgpu::Result<()>> {
+        let result = match state {
+            15 => {
+                self.alpha_enabled = value != 0;
+                Ok(())
+            }
+            24 => {
+                self.alpha.reference = value as u8;
+                Ok(())
+            }
+            25 => CompareFunc::try_from(value).map(|compare| self.alpha.compare = compare),
+            27 => {
+                self.blend_enabled = value != 0;
+                Ok(())
+            }
+            19 => BlendFactor::try_from(value).map(|factor| self.blend.source = factor),
+            20 => BlendFactor::try_from(value).and_then(|factor| {
+                if factor == BlendFactor::SourceAlphaSaturate {
+                    return Err(d3d9_wgpu::Error::InvalidCall("destination blend factor"));
+                }
+                self.blend.destination = factor;
+                Ok(())
+            }),
+            171 => BlendOperation::try_from(value).map(|operation| self.blend.operation = operation),
+            _ => return None,
+        };
+        if result.is_ok() {
+            renderer.set_alpha_test(self.alpha_enabled.then_some(self.alpha));
+            renderer.set_blend_state(self.blend_enabled.then_some(self.blend));
+        }
+        Some(result)
+    }
+}
+
+pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
+    let [_, state, out] = s.args::<3>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    let d = device(s)?;
+    let state_data = &d.fragment_state;
+    let value = match state {
+        15 => u32::from(state_data.alpha_enabled),
+        19 => state_data.blend.source as u32,
+        20 => state_data.blend.destination as u32,
+        24 => u32::from(state_data.alpha.reference),
+        25 => state_data.alpha.compare as u32,
+        27 => u32::from(state_data.blend_enabled),
+        171 => state_data.blend.operation as u32,
+        _ => match super::vertex_state::render_state(&d.renderer, state) {
+            Some(value) => value,
+            None => return ret(NOT_AVAILABLE),
+        },
+    };
+    s.mem.write_u32(out, value)?;
+    ret(S_OK)
+}
+
+fn stage_op(value: u32) -> d3d9_wgpu::Result<StageOp> {
+    match value {
+        1 => Ok(StageOp::Disable),
+        2 => Ok(StageOp::SelectArg1),
+        3 => Ok(StageOp::SelectArg2),
+        4 => Ok(StageOp::Modulate),
+        7 => Ok(StageOp::Add),
+        _ => Err(d3d9_wgpu::Error::Unsupported("texture stage operation")),
+    }
+}
+
+fn stage_op_bits(value: StageOp) -> u32 {
+    match value {
+        StageOp::Disable => 1,
+        StageOp::SelectArg1 => 2,
+        StageOp::SelectArg2 => 3,
+        StageOp::Modulate => 4,
+        StageOp::Add => 7,
+    }
+}
+
+fn stage_argument(value: u32) -> d3d9_wgpu::Result<StageArgument> {
+    match value {
+        0 => Ok(StageArgument::Diffuse),
+        1 => Ok(StageArgument::Current),
+        2 => Ok(StageArgument::Texture),
+        _ => Err(d3d9_wgpu::Error::Unsupported("texture stage argument")),
+    }
+}
+
+fn stage_arg_bits(value: StageArgument) -> u32 {
+    match value {
+        StageArgument::Diffuse => 0,
+        StageArgument::Current => 1,
+        StageArgument::Texture => 2,
+    }
+}
+
+pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
+    let [_, index, state, value] = s.args::<4>()?;
+    if index != 0 {
+        return ret(NOT_AVAILABLE);
+    }
+    let d = device(s)?;
+    let mut stage = d.fragment_state.stage;
+    let result = match (state, value) {
+        (1, _) => stage_op(value).map(|op| stage.color_op = op),
+        (2, _) => stage_argument(value).map(|arg| stage.color_arg1 = arg),
+        (3, _) => stage_argument(value).map(|arg| stage.color_arg2 = arg),
+        (4, _) => stage_op(value).map(|op| stage.alpha_op = op),
+        (5, _) => stage_argument(value).map(|arg| stage.alpha_arg1 = arg),
+        (6, _) => stage_argument(value).map(|arg| stage.alpha_arg2 = arg),
+        // Pass through vertex UV set zero without generation or a matrix.
+        (11 | 24, 0) | (28, 1) => Ok(()),
+        _ => return ret(NOT_AVAILABLE),
+    };
+    status(result.and_then(|()| {
+        d.renderer.set_texture_stage_state(index, stage)?;
+        d.fragment_state.stage = stage;
+        Ok(())
+    }))
+}
+
+pub(super) fn get_texture_stage_state(s: &mut Session) -> ApiResult {
+    let [_, index, state, out] = s.args::<4>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    if index != 0 {
+        return ret(NOT_AVAILABLE);
+    }
+    let stage = device(s)?.fragment_state.stage;
+    let value = match state {
+        1 => stage_op_bits(stage.color_op),
+        2 => stage_arg_bits(stage.color_arg1),
+        3 => stage_arg_bits(stage.color_arg2),
+        4 => stage_op_bits(stage.alpha_op),
+        5 => stage_arg_bits(stage.alpha_arg1),
+        6 => stage_arg_bits(stage.alpha_arg2),
+        11 | 24 => 0,
+        28 => 1,
+        _ => return ret(NOT_AVAILABLE),
+    };
+    s.mem.write_u32(out, value)?;
+    ret(S_OK)
+}
+
+fn address(value: u32) -> d3d9_wgpu::Result<AddressMode> {
+    match value {
+        1 => Ok(AddressMode::Wrap),
+        2 => Ok(AddressMode::Mirror),
+        3 => Ok(AddressMode::Clamp),
+        _ => Err(d3d9_wgpu::Error::Unsupported("sampler address mode")),
+    }
+}
+
+fn address_bits(value: AddressMode) -> u32 {
+    match value {
+        AddressMode::Wrap => 1,
+        AddressMode::Mirror => 2,
+        AddressMode::Clamp => 3,
+    }
+}
+
+fn filter(value: u32) -> d3d9_wgpu::Result<Filter> {
+    match value {
+        1 => Ok(Filter::Point),
+        2 => Ok(Filter::Linear),
+        _ => Err(d3d9_wgpu::Error::Unsupported("sampler filter")),
+    }
+}
+
+fn filter_bits(value: Filter) -> u32 {
+    match value {
+        Filter::Point => 1,
+        Filter::Linear => 2,
+    }
+}
+
+pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
+    let [_, index, state, value] = s.args::<4>()?;
+    let d = device(s)?;
+    if index != 0 {
+        return ret(NOT_AVAILABLE);
+    }
+    let mut sampler = d.fragment_state.sampler;
+    let result = match (state, value) {
+        (1, _) => address(value).map(|mode| sampler.address_u = mode),
+        (2, _) => address(value).map(|mode| sampler.address_v = mode),
+        (5, _) => filter(value).map(|filter| sampler.mag_filter = filter),
+        (6, _) => filter(value).map(|filter| sampler.min_filter = filter),
+        // All supported images have exactly one mip level.
+        (7, 0..=2) => {
+            d.fragment_state.mip_filter = value;
+            Ok(())
+        }
+        _ => return ret(NOT_AVAILABLE),
+    };
+    status(result.and_then(|()| {
+        d.renderer.set_sampler_state(index, sampler)?;
+        d.fragment_state.sampler = sampler;
+        Ok(())
+    }))
+}
+
+pub(super) fn get_sampler_state(s: &mut Session) -> ApiResult {
+    let [_, index, state, out] = s.args::<4>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    if index != 0 {
+        return ret(NOT_AVAILABLE);
+    }
+    let state_data = &device(s)?.fragment_state;
+    let value = match state {
+        1 => address_bits(state_data.sampler.address_u),
+        2 => address_bits(state_data.sampler.address_v),
+        5 => filter_bits(state_data.sampler.mag_filter),
+        6 => filter_bits(state_data.sampler.min_filter),
+        7 => state_data.mip_filter,
+        _ => return ret(NOT_AVAILABLE),
+    };
+    s.mem.write_u32(out, value)?;
+    ret(S_OK)
+}

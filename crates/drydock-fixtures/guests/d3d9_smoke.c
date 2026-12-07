@@ -64,6 +64,28 @@ void entry(void) {
     IDirect3DSurface9_Release(back);
     IDirect3DTexture9_Release(texture);
     if (IDirect3DDevice9_Clear(dev,0,0,D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER,0xff0000ff,1,0)) ExitProcess(13);
+    DWORD state;
+    if (IDirect3DDevice9_SetRenderState(dev,D3DRS_ALPHATESTENABLE,TRUE) ||
+        IDirect3DDevice9_SetRenderState(dev,D3DRS_ALPHAFUNC,D3DCMP_GREATER) ||
+        IDirect3DDevice9_SetRenderState(dev,D3DRS_ALPHAREF,127) ||
+        IDirect3DDevice9_GetRenderState(dev,D3DRS_ALPHAREF,&state) || state != 127 ||
+        IDirect3DDevice9_SetRenderState(dev,D3DRS_ALPHABLENDENABLE,TRUE) ||
+        IDirect3DDevice9_SetRenderState(dev,D3DRS_SRCBLEND,D3DBLEND_SRCALPHA) ||
+        IDirect3DDevice9_SetRenderState(dev,D3DRS_DESTBLEND,D3DBLEND_INVSRCALPHA))
+        ExitProcess(55);
+    if (IDirect3DDevice9_SetTextureStageState(dev,0,D3DTSS_COLOROP,D3DTOP_SELECTARG1) ||
+        IDirect3DDevice9_SetTextureStageState(dev,0,D3DTSS_COLORARG1,D3DTA_TEXTURE) ||
+        IDirect3DDevice9_GetTextureStageState(dev,0,D3DTSS_COLOROP,&state) || state != D3DTOP_SELECTARG1 ||
+        IDirect3DDevice9_SetSamplerState(dev,0,D3DSAMP_ADDRESSU,D3DTADDRESS_CLAMP) ||
+        IDirect3DDevice9_GetSamplerState(dev,0,D3DSAMP_ADDRESSU,&state) || state != D3DTADDRESS_CLAMP)
+        ExitProcess(56);
+    const D3DMATERIAL9 material = {.Diffuse = {1,0,1,1}, .Ambient = {0,0,1,1}, .Power = 4};
+    D3DMATERIAL9 current_material;
+    if (IDirect3DDevice9_SetMaterial(dev,&material) || IDirect3DDevice9_GetMaterial(dev,&current_material) ||
+        current_material.Diffuse.r != 1 || current_material.Ambient.b != 1 || current_material.Power != 4 ||
+        IDirect3DDevice9_SetRenderState(dev,D3DRS_AMBIENT,0xff123456) ||
+        IDirect3DDevice9_GetRenderState(dev,D3DRS_AMBIENT,&state) || state != 0xff123456)
+        ExitProcess(57);
     const D3DVERTEXELEMENT9 elements[] = {
         {0,0,D3DDECLTYPE_FLOAT4,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_POSITIONT,0},
         {0,16,D3DDECLTYPE_D3DCOLOR,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_COLOR,0},

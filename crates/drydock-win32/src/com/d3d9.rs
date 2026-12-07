@@ -1,6 +1,8 @@
 //! Win32 ABI adapter for the standalone D3D9 renderer.
 pub(super) mod declaration;
 pub(super) mod shader;
+mod fragment_state;
+mod vertex_state;
 
 use std::{collections::BTreeMap, ops::Range};
 
@@ -34,6 +36,7 @@ pub struct Device {
     declaration: Option<declaration::Binding>,
     vertex_shaders: BTreeMap<u32, d3d9_wgpu::VertexShader>,
     vertex_shader: Option<shader::Binding>,
+    fragment_state: fragment_state::State,
 }
 
 struct Buffer {
@@ -221,12 +224,16 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[0] = 1; // D3DDEVTYPE_HAL
     caps[5] = 0x8000_0000; // D3DPRESENT_INTERVAL_IMMEDIATE
     caps[10] = 0xff; // All eight depth comparison functions.
+    caps[11] = 0x7ff; // Source factors from ZERO through SRCALPHASAT.
+    caps[12] = 0x3ff; // Destination factors from ZERO through INVDESTCOLOR.
+    caps[13] = 0xff; // All eight alpha comparison functions.
     let max_texture_size = s
         .renderer()
         .map_or(0, |renderer| renderer.gpu.device.limits().max_texture_dimension_2d);
     caps[22] = max_texture_size; // MaxTextureWidth
     caps[23] = max_texture_size; // MaxTextureHeight
     caps[26] = max_texture_size; // MaxTextureAspectRatio
+    caps[36] = 0x4f; // Disable, SelectArg1/2, Modulate and Add.
     caps[37] = 1; // MaxTextureBlendStages
     caps[38] = 1; // MaxSimultaneousTextures
     caps[47] = 1; // MaxStreams
@@ -355,6 +362,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             declaration: None,
             vertex_shaders: BTreeMap::new(),
             vertex_shader: None,
+            fragment_state: fragment_state::State::default(),
         },
     );
     for (i, value) in [width, height, format as u32, 1].into_iter().enumerate() {
@@ -1065,7 +1073,8 @@ fn draw_primitive(s: &mut Session) -> ApiResult {
     if is_buffer_locked(d, d.stream_id) {
         return ret(INVALID_CALL);
     }
-    status(PrimitiveType::try_from(kind).and_then(|kind| d.renderer.draw_primitive(kind, start, count)))
+    let result = PrimitiveType::try_from(kind).and_then(|kind| d.renderer.draw_primitive(kind, start, count));
+    draw_status(s, "DrawPrimitive", result)
 }
 
 fn draw_indexed_primitive(s: &mut Session) -> ApiResult {
@@ -1077,10 +1086,18 @@ fn draw_indexed_primitive(s: &mut Session) -> ApiResult {
     if is_buffer_locked(d, d.stream_id) || is_buffer_locked(d, d.index_id) {
         return ret(INVALID_CALL);
     }
-    status(PrimitiveType::try_from(kind).and_then(|kind| {
+    let result = PrimitiveType::try_from(kind).and_then(|kind| {
         d.renderer
             .draw_indexed_primitive(kind, base as i32, min..end, start, count)
-    }))
+    });
+    draw_status(s, "DrawIndexedPrimitive", result)
+}
+
+fn draw_status(s: &mut Session, api: &str, result: d3d9_wgpu::Result<()>) -> ApiResult {
+    if let Err(d3d9_wgpu::Error::Unsupported(feature)) = &result {
+        s.missing(api, feature.to_string());
+    }
+    status(result)
 }
 
 fn vertex_buffer_type(_: &mut Session) -> ApiResult {
@@ -1273,7 +1290,14 @@ fn set_transform(s: &mut Session) -> ApiResult {
 
 fn set_render_state(s: &mut Session) -> ApiResult {
     let [_, state, value] = s.args::<3>()?;
-    let r = &mut device(s)?.renderer;
+    let d = device(s)?;
+    if let Some(result) = d.fragment_state.set_render_state(&mut d.renderer, state, value) {
+        return status(result);
+    }
+    if let Some(result) = vertex_state::set_render_state(&mut d.renderer, state, value) {
+        return status(result);
+    }
+    let r = &mut d.renderer;
     match (state, value) {
         (22, 1) => r.set_cull_mode(CullMode::None),
         (22, 2) => r.set_cull_mode(CullMode::Clockwise),
@@ -1286,7 +1310,7 @@ fn set_render_state(s: &mut Session) -> ApiResult {
             Ok(compare) => r.set_depth_compare(compare),
             Err(err) => return status(Err(err)),
         },
-        (15 | 27 | 28, 0) => (), // Alpha test/blend and fog are disabled.
+        (28, 0) => (), // Fog is disabled.
         _ => return ret(NOT_AVAILABLE),
     }
     ret(S_OK)
@@ -1455,8 +1479,8 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("MultiplyTransform", 3, unsupported),
         export!("SetViewport", 2, set_viewport),
         export!("GetViewport", 2, unsupported),
-        export!("SetMaterial", 2, unsupported),
-        export!("GetMaterial", 2, unsupported),
+        export!("SetMaterial", 2, vertex_state::set_material),
+        export!("GetMaterial", 2, vertex_state::get_material),
         export!("SetLight", 3, unsupported),
         export!("GetLight", 3, unsupported),
         export!("LightEnable", 3, unsupported),
@@ -1464,7 +1488,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("SetClipPlane", 3, unsupported),
         export!("GetClipPlane", 3, unsupported),
         export!("SetRenderState", 3, set_render_state),
-        export!("GetRenderState", 3, unsupported),
+        export!("GetRenderState", 3, fragment_state::get_render_state),
         export!("CreateStateBlock", 3, unsupported),
         export!("BeginStateBlock", 1, unsupported),
         export!("EndStateBlock", 2, unsupported),
@@ -1472,10 +1496,10 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetClipStatus", 2, unsupported),
         export!("GetTexture", 3, unsupported),
         export!("SetTexture", 3, set_texture),
-        export!("GetTextureStageState", 4, unsupported),
-        export!("SetTextureStageState", 4, unsupported),
-        export!("GetSamplerState", 4, unsupported),
-        export!("SetSamplerState", 4, unsupported),
+        export!("GetTextureStageState", 4, fragment_state::get_texture_stage_state),
+        export!("SetTextureStageState", 4, fragment_state::set_texture_stage_state),
+        export!("GetSamplerState", 4, fragment_state::get_sampler_state),
+        export!("SetSamplerState", 4, fragment_state::set_sampler_state),
         export!("ValidateDevice", 2, unsupported),
         export!("SetPaletteEntries", 3, unsupported),
         export!("GetPaletteEntries", 3, unsupported),
