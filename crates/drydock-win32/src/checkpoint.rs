@@ -190,7 +190,16 @@ impl Session {
                 cp.info.format
             ));
         }
+        if cp
+            .com
+            .objs
+            .values()
+            .any(|obj| matches!(obj.kind, crate::com::ComKind::D3D9Device { .. }))
+        {
+            return Err("restoring checkpoints that contain active Direct3D 9 devices is unsupported".into());
+        }
         let thunks = rebind(&cp.thunks, cp.thunk_specials)?;
+        self.host.d3d9_devices.clear();
         self.mem.restore(&cp.mem);
         self.cpu.flush_mem_ops(&mut self.mem)?;
         self.cpu.flush_all_code()?;

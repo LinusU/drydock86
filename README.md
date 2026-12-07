@@ -31,6 +31,13 @@ cargo build --release
 
 The binary is `target/release/drydock`.
 
+The Direct3D 9 adapter uses the standalone `d3d9-wgpu` crate from a
+sibling checkout named `d3d9-wgpu`. It currently supports windowed, single-sample
+device creation without a depth buffer, color clears, and fixed-function
+`DrawPrimitiveUP` rendering. Restoring a checkpoint containing an active D3D9
+device is unsupported. See that crate's dependency license audit before distributing
+a combined build.
+
 ## Running a program
 
 Point `--root` at the installation directory and `--exe` at the executable inside it.

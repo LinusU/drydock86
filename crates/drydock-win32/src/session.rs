@@ -186,6 +186,7 @@ pub struct Host {
     pub gpu_options: drydock_gfx::GpuOptions,
     pub renderer: Option<drydock_gfx::Renderer>,
     pub gpu_error: Option<String>,
+    pub d3d9_devices: std::collections::BTreeMap<u32, crate::com::d3d9::Device>,
     /// Guest-memory version last uploaded per surface.
     pub gpu_versions: std::collections::HashMap<u32, u64>,
     /// Where mixed audio goes (host device, file, or nothing).

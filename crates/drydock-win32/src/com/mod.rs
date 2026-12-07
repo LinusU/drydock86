@@ -9,6 +9,7 @@ pub mod amstream;
 pub mod d3d;
 pub mod d3d5;
 pub mod d3d6;
+pub mod d3d9;
 pub mod ddraw;
 pub mod dinput;
 pub mod dinput_ff;
@@ -124,6 +125,8 @@ pub enum ComKind {
     MmStream(Box<amstream::MmStream>),
     MediaStream(amstream::MediaStream),
     StreamSample(amstream::StreamSample),
+    D3D9,
+    D3D9Device { parent: u32 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +260,7 @@ impl Session {
             self.heaps.free(sh, *p);
         }
         match o.kind {
+            ComKind::D3D9Device { parent } => d3d9::destroy_device(self, id, parent),
             ComKind::Surface(sf) => ddraw::surface_destroyed(self, id, sf),
             ComKind::DSBuffer(b) => dsound::buffer_destroyed(self, id, *b),
             ComKind::DInputDevice(d) => dinput::device_destroyed(self, id, *d),
@@ -317,6 +321,8 @@ pub static ALL_IFACES: &[&IfaceDef] = &[
     &dmusic::IDIRECTMUSICPERFORMANCE2,
     &dmusic::IDIRECTMUSICLOADER,
     &dmusic::IDIRECTMUSICCOMPOSER,
+    &d3d9::IDIRECT3D9,
+    &d3d9::IDIRECT3DDEVICE9,
     &d3d::IDIRECT3D7,
     &d3d::IDIRECT3DDEVICE7,
     &d3d::IDIRECT3DVERTEXBUFFER7,
@@ -353,6 +359,8 @@ pub static ALL_IFACES: &[&IfaceDef] = &[
 /// Interfaces each object kind answers to QueryInterface with.
 fn supported(kind: &ComKind) -> Vec<&'static IfaceDef> {
     match kind {
+        ComKind::D3D9 => vec![&d3d9::IDIRECT3D9],
+        ComKind::D3D9Device { .. } => vec![&d3d9::IDIRECT3DDEVICE9],
         ComKind::DirectDraw(_) => ddraw::DDRAW_IFACES.to_vec(),
         ComKind::Surface(sf) => {
             let mut v = ddraw::SURFACE_IFACES.to_vec();

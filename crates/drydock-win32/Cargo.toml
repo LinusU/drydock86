@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Local development checkout of the standalone renderer.
+d3d9-wgpu = { path = "../../../d3d9-wgpu" }
 drydock-core.workspace = true
 drydock-gfx.workspace = true
 drydock-audio.workspace = true
