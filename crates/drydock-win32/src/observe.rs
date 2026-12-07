@@ -199,6 +199,12 @@ impl Session {
         Some((w, h, px))
     }
 
+    /// Guest screen rectangle occupied by the current windowed graphics front buffer.
+    /// Full-screen and desktop front buffers use the image dimensions at the screen origin.
+    pub fn presented_client_rect(&self) -> Option<[i32; 4]> {
+        crate::com::d3d9::presented_client_rect(self)
+    }
+
     /// Identity and write version of the front surface; changes whenever the CPU
     /// writes to it (GDI drawing) or the front surface is replaced.
     pub fn present_stamp(&mut self) -> (u32, u64) {

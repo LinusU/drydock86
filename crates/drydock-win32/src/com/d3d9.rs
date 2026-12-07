@@ -28,6 +28,7 @@ const NOT_AVAILABLE: u32 = 0x8876_086a;
 pub struct Device {
     renderer: d3d9_wgpu::Device,
     front: Option<u32>,
+    presentation_window: u32,
     in_scene: bool,
     textures: BTreeMap<u32, TextureResource>,
     surfaces: BTreeMap<u32, Surface>,
@@ -382,6 +383,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             renderer: device,
             in_scene: false,
             front: None,
+            presentation_window: hwnd,
             textures: BTreeMap::new(),
             surfaces: BTreeMap::new(),
             buffers: BTreeMap::new(),
@@ -415,6 +417,13 @@ fn device(s: &mut Session) -> Result<&mut Device, ApiError> {
         .d3d9_devices
         .get_mut(&id)
         .ok_or_else(|| ApiError::Fatal("missing host D3D9 device".into()))
+}
+
+pub(crate) fn presented_client_rect(s: &Session) -> Option<[i32; 4]> {
+    let device = s.host.d3d9_devices.values().find(|d| d.front == Some(s.display.front))?;
+    let rect = s.window(device.presentation_window)?.client;
+    (rect.left < rect.right && rect.top < rect.bottom)
+        .then_some([rect.left, rect.top, rect.right, rect.bottom])
 }
 
 pub fn destroy_texture(s: &mut Session, id: u32, device: u32) {

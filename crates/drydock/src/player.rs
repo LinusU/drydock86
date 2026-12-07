@@ -27,6 +27,7 @@ pub struct Frame {
     pub w: u32,
     pub h: u32,
     pub rgba: Vec<u8>,
+    input_rect: Option<[i32; 4]>,
 }
 
 enum ToSession {
@@ -318,8 +319,7 @@ fn session_thread(args: RunArgs, rx: Receiver<ToSession>, tx: SyncSender<ToUi>, 
     // as in headless runs.
     let limit_ns = d.s.clock.now_ns() + (args.seconds * 1e9) as u64;
     let mut redraw = RedrawTracker::default();
-    let mut inflight: Option<drydock_win32::observe::PresentJob> = None;
-    let mut last_rel: Option<(i32, i32)> = None;
+    let mut inflight: Option<(drydock_win32::observe::PresentJob, Option<[i32; 4]>)> = None;
     loop {
         loop {
             match rx.try_recv() {
@@ -330,8 +330,6 @@ fn session_thread(args: RunArgs, rx: Receiver<ToSession>, tx: SyncSender<ToUi>, 
                 Ok(ToSession::Pointer(x, y)) => {
                     let now = d.s.clock.now_ns();
                     d.s.user.input.schedule(now, InputEvent::MouseMove { x, y });
-                    let _ = last_rel;
-                    last_rel = Some((x, y));
                 }
                 Ok(ToSession::Quit) | Err(TryRecvError::Disconnected) => {
                     let now = d.s.clock.now_ns();
@@ -358,17 +356,18 @@ fn session_thread(args: RunArgs, rx: Receiver<ToSession>, tx: SyncSender<ToUi>, 
         // Presentation is pipelined: a frame is read back while emulation continues,
         // and a new readback starts only once the previous one has been delivered.
         d.s.present_poll();
-        if let Some(job) = inflight.as_mut()
+        if let Some((job, input_rect)) = inflight.as_mut()
             && let Some((w, h, rgba)) = job.try_finish()
         {
+            let frame = Frame { w, h, rgba, input_rect: *input_rect };
             inflight = None;
-            let _ = tx.try_send(ToUi::Frame(Frame { w, h, rgba }));
+            let _ = tx.try_send(ToUi::Frame(frame));
             let _ = proxy.send_event(());
         }
         if inflight.is_none() {
             let stamp = d.s.present_stamp();
             if redraw.wants(d.s.frames_presented, stamp, std::time::Instant::now()) {
-                inflight = d.s.present_begin();
+                inflight = d.s.present_begin().map(|job| (job, d.s.presented_client_rect()));
             }
         }
         match stop {
@@ -686,7 +685,20 @@ struct App {
     from_session: Option<Receiver<ToUi>>,
     proxy: EventLoopProxy<()>,
     status: Option<String>,
-    guest_size: (u32, u32),
+    guest_input_rect: [i32; 4],
+}
+
+fn guest_pointer(
+    (vx, vy, vw, vh): (f32, f32, f32, f32),
+    [left, top, right, bottom]: [i32; 4],
+    (x, y): (f32, f32),
+) -> (i32, i32) {
+    let w = (right - left).max(1) as f32;
+    let h = (bottom - top).max(1) as f32;
+    (
+        left + ((x - vx) / vw * w).clamp(0.0, w - 1.0) as i32,
+        top + ((y - vy) / vh * h).clamp(0.0, h - 1.0) as i32,
+    )
 }
 
 impl App {
@@ -754,7 +766,7 @@ impl ApplicationHandler for App {
             }
         }
         if let (Some(f), Some(g)) = (latest, self.gfx.as_mut()) {
-            self.guest_size = (f.w, f.h);
+            self.guest_input_rect = f.input_rect.unwrap_or([0, 0, f.w as i32, f.h as i32]);
             g.upload(&f);
             g.window.request_redraw();
         }
@@ -790,10 +802,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(g) = &self.gfx {
-                    let (vx, vy, vw, vh) = g.viewport();
-                    let (gw, gh) = (self.guest_size.0.max(1) as f32, self.guest_size.1.max(1) as f32);
-                    let x = ((position.x as f32 - vx) / vw * gw).clamp(0.0, gw - 1.0) as i32;
-                    let y = ((position.y as f32 - vy) / vh * gh).clamp(0.0, gh - 1.0) as i32;
+                    let (x, y) = guest_pointer(
+                        g.viewport(),
+                        self.guest_input_rect,
+                        (position.x as f32, position.y as f32),
+                    );
                     self.send(ToSession::Pointer(x, y));
                 }
             }
@@ -846,7 +859,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         from_session: None,
         proxy,
         status: None,
-        guest_size: (640, 480),
+        guest_input_rect: [0, 0, 640, 480],
     };
     el.run_app(&mut app)?;
     // Let the session finish its artifacts and release the joystick.
@@ -880,5 +893,18 @@ mod redraw_tests {
             r.wants(1, (2, 1), t0 + Duration::from_millis(41)),
             "presented frame is not rate limited"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::guest_pointer;
+
+    #[test]
+    fn map_letterboxed_pointer_into_windowed_client() {
+        let viewport = (20.0, 40.0, 1200.0, 800.0);
+        let client = [230, 160, 830, 560];
+        assert_eq!(guest_pointer(viewport, client, (620.0, 440.0)), (530, 360));
+        assert_eq!(guest_pointer(viewport, client, (0.0, 880.0)), (230, 559));
     }
 }
