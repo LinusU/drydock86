@@ -1,14 +1,17 @@
 //! Win32 ABI adapter for the standalone D3D9 renderer.
+use std::collections::BTreeMap;
+
 use crate::api::*;
 use crate::export;
 use crate::session::Session;
 use crate::surface::Fmt;
 
 use d3d9_wgpu::{
-    Color, ColorFormat, CullMode, Direct3D9, Fvf, Matrix, PrimitiveType, Rect, RenderTargetDesc, Transform, Viewport,
+    Color, ColorFormat, CullMode, Direct3D9, Fvf, Matrix, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture,
+    Transform, Viewport,
 };
 
-use super::{ComKind, IfaceDef, S_OK, add_ref, guid, query_interface, release};
+use super::{ComKind, E_NOINTERFACE, Guid, IID_IUNKNOWN, IfaceDef, S_OK, add_ref, guid, query_interface, release};
 
 const INVALID_CALL: u32 = 0x8876_086c;
 const NOT_AVAILABLE: u32 = 0x8876_086a;
@@ -17,6 +20,8 @@ pub struct Device {
     renderer: d3d9_wgpu::Device,
     front: Option<u32>,
     in_scene: bool,
+    textures: BTreeMap<u32, (Texture, RenderTarget)>,
+    surfaces: BTreeMap<u32, RenderTarget>,
 }
 
 fn ret(code: u32) -> ApiResult {
@@ -111,6 +116,25 @@ fn check_device_type(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     if windowed == 0 || ColorFormat::try_from(display).is_err() || (back != 0 && ColorFormat::try_from(back).is_err()) {
+        return ret(NOT_AVAILABLE);
+    }
+    ret(S_OK)
+}
+
+const RENDER_TARGET: u32 = 1;
+const TEXTURE: u32 = 3;
+const SURFACE: u32 = 1;
+
+fn check_device_format(s: &mut Session) -> ApiResult {
+    let [_, adapter, kind, display, usage, resource, format] = s.args::<7>()?;
+    if adapter != 0 || kind != 1 {
+        return ret(INVALID_CALL);
+    }
+    if ColorFormat::try_from(display).is_err()
+        || ColorFormat::try_from(format).is_err()
+        || usage != RENDER_TARGET
+        || !matches!(resource, TEXTURE | SURFACE)
+    {
         return ret(NOT_AVAILABLE);
     }
     ret(S_OK)
@@ -227,6 +251,8 @@ fn create_device(s: &mut Session) -> ApiResult {
             renderer: device,
             in_scene: false,
             front: None,
+            textures: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
         },
     );
     for (i, value) in [width, height, format as u32, 1].into_iter().enumerate() {
@@ -251,6 +277,269 @@ fn device(s: &mut Session) -> Result<&mut Device, ApiError> {
         .d3d9_devices
         .get_mut(&id)
         .ok_or_else(|| ApiError::Fatal("missing host D3D9 device".into()))
+}
+
+pub fn destroy_texture(s: &mut Session, id: u32, device: u32) {
+    if let Some(d) = s.host.d3d9_devices.get_mut(&device) {
+        d.textures.remove(&id);
+    }
+    s.com_release(device);
+}
+
+pub fn destroy_surface(s: &mut Session, id: u32, device: u32, texture: Option<u32>) {
+    if let Some(d) = s.host.d3d9_devices.get_mut(&device) {
+        d.surfaces.remove(&id);
+    }
+    s.com_release(texture.unwrap_or(device));
+}
+
+fn create_texture(s: &mut Session) -> ApiResult {
+    let [_, width, height, levels, usage, format, pool, out, shared] = s.args::<9>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    s.mem.write_u32(out, 0)?;
+    if (levels != 1 && (levels != 0 || width.max(height) != 1)) || usage != RENDER_TARGET || pool != 0 || shared != 0 {
+        return ret(NOT_AVAILABLE);
+    }
+    let Ok(format) = ColorFormat::try_from(format) else {
+        return ret(NOT_AVAILABLE);
+    };
+    let desc = RenderTargetDesc { width, height, format };
+    let texture = match device(s)?.renderer.create_render_target_texture(desc) {
+        Ok(texture) => texture,
+        Err(err) => return status(Err(err)),
+    };
+    let owner = s.this_obj()?;
+    let id = s.com_new(ComKind::D3D9Texture { device: owner });
+    s.com_addref(owner);
+    device(s)?.textures.insert(id, texture);
+    if let Err(err) = s.out_iface(out, id, &IDIRECT3DTEXTURE9) {
+        s.com_release(id);
+        return Err(err);
+    }
+    ret(S_OK)
+}
+
+fn out_resource(s: &mut Session, out: u32, id: u32, iface: &'static IfaceDef) -> ApiResult {
+    s.out_iface(out, id, iface)?;
+    s.com_addref(id);
+    ret(S_OK)
+}
+
+fn out_surface(s: &mut Session, out: u32, owner: u32, surface: RenderTarget) -> ApiResult {
+    let d = &s.host.d3d9_devices[&owner];
+    let raw = surface.as_wgpu_texture();
+    if let Some((&id, _)) = d.surfaces.iter().find(|(_, bound)| bound.as_wgpu_texture() == raw) {
+        return out_resource(s, out, id, &IDIRECT3DSURFACE9);
+    }
+    let texture = d
+        .textures
+        .iter()
+        .find(|(_, (_, rt))| rt.as_wgpu_texture() == raw)
+        .map(|(&id, _)| id);
+    let id = s.com_new(ComKind::D3D9Surface { device: owner, texture });
+    s.com_addref(texture.unwrap_or(owner));
+    s.host
+        .d3d9_devices
+        .get_mut(&owner)
+        .unwrap()
+        .surfaces
+        .insert(id, surface);
+    if let Err(err) = s.out_iface(out, id, &IDIRECT3DSURFACE9) {
+        s.com_release(id);
+        return Err(err);
+    }
+    ret(S_OK)
+}
+
+fn texture_surface(s: &mut Session) -> Result<(u32, RenderTarget), ApiError> {
+    let id = s.this_obj()?;
+    let Some(ComKind::D3D9Texture { device }) = s.com_obj(id).map(|obj| &obj.kind) else {
+        return Err(ApiError::Fatal("missing D3D9 texture".into()));
+    };
+    s.host
+        .d3d9_devices
+        .get(device)
+        .and_then(|d| d.textures.get(&id))
+        .map(|(_, surface)| (*device, surface.clone()))
+        .ok_or_else(|| ApiError::Fatal("missing host D3D9 texture".into()))
+}
+
+fn get_surface_level(s: &mut Session) -> ApiResult {
+    let [_, level, out] = s.args::<3>()?;
+    if out == 0 || level != 0 {
+        return ret(INVALID_CALL);
+    }
+    let (owner, surface) = texture_surface(s)?;
+    out_surface(s, out, owner, surface)
+}
+
+fn create_render_target(s: &mut Session) -> ApiResult {
+    let [_, width, height, format, samples, quality, lockable, out, shared] = s.args::<9>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    s.mem.write_u32(out, 0)?;
+    if samples != 0 || quality != 0 || lockable != 0 || shared != 0 {
+        return ret(NOT_AVAILABLE);
+    }
+    let Ok(format) = ColorFormat::try_from(format) else {
+        return ret(NOT_AVAILABLE);
+    };
+    let desc = RenderTargetDesc { width, height, format };
+    let surface = match device(s)?.renderer.create_render_target(desc) {
+        Ok(surface) => surface,
+        Err(err) => return status(Err(err)),
+    };
+    out_surface(s, out, s.this_obj()?, surface)
+}
+
+fn get_back_buffer(s: &mut Session) -> ApiResult {
+    let [_, chain, index, kind, out] = s.args::<5>()?;
+    if out == 0 || chain != 0 || index != 0 || kind != 0 {
+        return ret(INVALID_CALL);
+    }
+    let surface = device(s)?.renderer.back_buffer();
+    out_surface(s, out, s.this_obj()?, surface)
+}
+
+fn get_render_target(s: &mut Session) -> ApiResult {
+    let [_, index, out] = s.args::<3>()?;
+    if out == 0 || index != 0 {
+        return ret(INVALID_CALL);
+    }
+    let surface = device(s)?.renderer.render_target();
+    out_surface(s, out, s.this_obj()?, surface)
+}
+
+fn set_render_target(s: &mut Session) -> ApiResult {
+    let [_, index, ptr] = s.args::<3>()?;
+    let id = s.obj_of(ptr);
+    let d = device(s)?;
+    let Some(surface) = id.and_then(|id| d.surfaces.get(&id)) else {
+        return ret(INVALID_CALL);
+    };
+    status(d.renderer.set_render_target(index, surface))
+}
+
+fn set_texture(s: &mut Session) -> ApiResult {
+    let [_, index, ptr] = s.args::<3>()?;
+    let id = s.obj_of(ptr);
+    let d = device(s)?;
+    let texture = id.and_then(|id| d.textures.get(&id)).map(|(texture, _)| texture);
+    if ptr != 0 && texture.is_none() {
+        return ret(INVALID_CALL);
+    }
+    status(d.renderer.set_texture(index, texture))
+}
+
+fn resource_get_device(s: &mut Session) -> ApiResult {
+    let [_, out] = s.args::<2>()?;
+    let id = s.this_obj()?;
+    let Some(ComKind::D3D9Texture { device } | ComKind::D3D9Surface { device, .. }) =
+        s.com_obj(id).map(|obj| &obj.kind)
+    else {
+        return ret(INVALID_CALL);
+    };
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    out_resource(s, out, *device, &IDIRECT3DDEVICE9)
+}
+
+fn surface_desc(s: &mut Session, out: u32, desc: RenderTargetDesc) -> ApiResult {
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    for (i, value) in [
+        desc.format as u32,
+        SURFACE,
+        RENDER_TARGET,
+        0,
+        0,
+        0,
+        desc.width,
+        desc.height,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.mem.write_u32(out + i as u32 * 4, value)?;
+    }
+    ret(S_OK)
+}
+
+fn get_level_desc(s: &mut Session) -> ApiResult {
+    let [_, level, out] = s.args::<3>()?;
+    if level != 0 {
+        return ret(INVALID_CALL);
+    }
+    let (_, surface) = texture_surface(s)?;
+    surface_desc(s, out, surface.desc())
+}
+
+fn get_surface_desc(s: &mut Session) -> ApiResult {
+    let [_, out] = s.args::<2>()?;
+    let id = s.this_obj()?;
+    let Some(ComKind::D3D9Surface { device, .. }) = s.com_obj(id).map(|obj| &obj.kind) else {
+        return ret(INVALID_CALL);
+    };
+    let Some(surface) = s.host.d3d9_devices.get(device).and_then(|d| d.surfaces.get(&id)) else {
+        return Err(ApiError::Fatal("missing host D3D9 surface".into()));
+    };
+    surface_desc(s, out, surface.desc())
+}
+
+const RESOURCE_IID: Guid = guid("05eec05d-8f7d-4362-b999-d1baf357c704");
+const BASE_TEXTURE_IID: Guid = guid("580ca87e-1d3c-4d54-991d-b7d3e3c298ce");
+
+pub fn resource_query_interface(
+    s: &mut Session,
+    id: u32,
+    kind: &ComKind,
+    iid: &Guid,
+    out: u32,
+) -> Result<Option<u32>, ApiError> {
+    let resource = match kind {
+        ComKind::D3D9Texture { .. } if *iid == RESOURCE_IID || *iid == BASE_TEXTURE_IID => &IDIRECT3DTEXTURE9,
+        ComKind::D3D9Surface { .. } if *iid == RESOURCE_IID => &IDIRECT3DSURFACE9,
+        _ => return Ok(None),
+    };
+    s.out_iface(out, id, resource)?;
+    s.com_addref(id);
+    Ok(Some(S_OK))
+}
+
+fn surface_get_container(s: &mut Session) -> ApiResult {
+    let [_, iid, out] = s.args::<3>()?;
+    if out == 0 || iid == 0 {
+        return ret(INVALID_CALL);
+    }
+    s.mem.write_u32(out, 0)?;
+    let iid = s.read_guid(iid)?;
+    let id = s.this_obj()?;
+    if let Some(ComKind::D3D9Surface {
+        texture: Some(texture), ..
+    }) = s.com_obj(id).map(|obj| &obj.kind)
+        && [IID_IUNKNOWN, IDIRECT3DTEXTURE9.iid, RESOURCE_IID, BASE_TEXTURE_IID].contains(&iid)
+    {
+        return out_resource(s, out, *texture, &IDIRECT3DTEXTURE9);
+    }
+    ret(E_NOINTERFACE)
+}
+
+fn texture_type(_: &mut Session) -> ApiResult {
+    ret(TEXTURE)
+}
+fn surface_type(_: &mut Session) -> ApiResult {
+    ret(SURFACE)
+}
+fn single_level(_: &mut Session) -> ApiResult {
+    ret(1)
+}
+fn resource_noop(_: &mut Session) -> ApiResult {
+    ret(0)
 }
 
 fn get_d3d(s: &mut Session) -> ApiResult {
@@ -470,7 +759,7 @@ pub static IDIRECT3D9: IfaceDef = IfaceDef {
         export!("EnumAdapterModes", 5, enum_adapter_modes),
         export!("GetAdapterDisplayMode", 3, adapter_display_mode),
         export!("CheckDeviceType", 6, check_device_type),
-        export!("CheckDeviceFormat", 7, unsupported),
+        export!("CheckDeviceFormat", 7, check_device_format),
         export!("CheckDeviceMultiSampleType", 7, unsupported),
         export!("CheckDepthStencilMatch", 6, unsupported),
         export!("CheckDeviceFormatConversion", 5, unsupported),
@@ -503,17 +792,17 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         unhandled!("GetNumberOfSwapChains", 1),
         export!("Reset", 2, unsupported),
         export!("Present", 5, present),
-        export!("GetBackBuffer", 5, unsupported),
+        export!("GetBackBuffer", 5, get_back_buffer),
         export!("GetRasterStatus", 3, unsupported),
         export!("SetDialogBoxMode", 2, unsupported),
         unhandled!("SetGammaRamp", 4),
         unhandled!("GetGammaRamp", 3),
-        export!("CreateTexture", 9, unsupported),
+        export!("CreateTexture", 9, create_texture),
         export!("CreateVolumeTexture", 10, unsupported),
         export!("CreateCubeTexture", 8, unsupported),
         export!("CreateVertexBuffer", 7, unsupported),
         export!("CreateIndexBuffer", 7, unsupported),
-        export!("CreateRenderTarget", 9, unsupported),
+        export!("CreateRenderTarget", 9, create_render_target),
         export!("CreateDepthStencilSurface", 9, unsupported),
         export!("UpdateSurface", 5, unsupported),
         export!("UpdateTexture", 3, unsupported),
@@ -522,8 +811,8 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("StretchRect", 6, unsupported),
         export!("ColorFill", 4, unsupported),
         export!("CreateOffscreenPlainSurface", 7, unsupported),
-        export!("SetRenderTarget", 3, unsupported),
-        export!("GetRenderTarget", 3, unsupported),
+        export!("SetRenderTarget", 3, set_render_target),
+        export!("GetRenderTarget", 3, get_render_target),
         export!("SetDepthStencilSurface", 2, unsupported),
         export!("GetDepthStencilSurface", 2, unsupported),
         export!("BeginScene", 1, begin_scene),
@@ -550,7 +839,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("SetClipStatus", 2, unsupported),
         export!("GetClipStatus", 2, unsupported),
         export!("GetTexture", 3, unsupported),
-        export!("SetTexture", 3, unsupported),
+        export!("SetTexture", 3, set_texture),
         export!("GetTextureStageState", 4, unsupported),
         export!("SetTextureStageState", 4, unsupported),
         export!("GetSamplerState", 4, unsupported),
@@ -604,5 +893,60 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("DrawTriPatch", 4, unsupported),
         export!("DeletePatch", 2, unsupported),
         export!("CreateQuery", 3, unsupported),
+    ],
+};
+
+pub static IDIRECT3DTEXTURE9: IfaceDef = IfaceDef {
+    name: "IDirect3DTexture9",
+    iid: guid("85c31227-3de5-4f00-9b3a-f11ac38c18b5"),
+    module: "D3D9.DLL",
+    methods: &[
+        export!("QueryInterface", 3, query_interface),
+        export!("AddRef", 1, add_ref),
+        export!("Release", 1, release),
+        export!("GetDevice", 2, resource_get_device),
+        export!("SetPrivateData", 5, unsupported),
+        export!("GetPrivateData", 4, unsupported),
+        export!("FreePrivateData", 2, unsupported),
+        unhandled!("SetPriority", 2),
+        unhandled!("GetPriority", 1),
+        export!("PreLoad", 1, resource_noop),
+        export!("GetType", 1, texture_type),
+        export!("SetLOD", 2, resource_noop),
+        export!("GetLOD", 1, resource_noop),
+        export!("GetLevelCount", 1, single_level),
+        export!("SetAutoGenFilterType", 2, unsupported),
+        unhandled!("GetAutoGenFilterType", 1),
+        export!("GenerateMipSubLevels", 1, resource_noop),
+        export!("GetLevelDesc", 3, get_level_desc),
+        export!("GetSurfaceLevel", 3, get_surface_level),
+        export!("LockRect", 5, unsupported),
+        export!("UnlockRect", 2, unsupported),
+        export!("AddDirtyRect", 2, unsupported),
+    ],
+};
+
+pub static IDIRECT3DSURFACE9: IfaceDef = IfaceDef {
+    name: "IDirect3DSurface9",
+    iid: guid("0cfbaf3a-9ff6-429a-99b3-a2796af8b89b"),
+    module: "D3D9.DLL",
+    methods: &[
+        export!("QueryInterface", 3, query_interface),
+        export!("AddRef", 1, add_ref),
+        export!("Release", 1, release),
+        export!("GetDevice", 2, resource_get_device),
+        export!("SetPrivateData", 5, unsupported),
+        export!("GetPrivateData", 4, unsupported),
+        export!("FreePrivateData", 2, unsupported),
+        unhandled!("SetPriority", 2),
+        unhandled!("GetPriority", 1),
+        export!("PreLoad", 1, resource_noop),
+        export!("GetType", 1, surface_type),
+        export!("GetContainer", 3, surface_get_container),
+        export!("GetDesc", 2, get_surface_desc),
+        export!("LockRect", 4, unsupported),
+        export!("UnlockRect", 1, unsupported),
+        export!("GetDC", 2, unsupported),
+        export!("ReleaseDC", 2, unsupported),
     ],
 };

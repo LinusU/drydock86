@@ -1,8 +1,10 @@
 #define COBJMACROS
 #include <windows.h>
 #include <d3d9.h>
-typedef struct { float x,y,z,rhw; DWORD color; } Vertex;
-static Vertex tri[] = {{0,0,.5f,1,0xffff0000},{32,0,.5f,1,0xffff0000},{0,32,.5f,1,0xffff0000}};
+typedef struct { float x,y,z,rhw; DWORD color; float u,v; } Vertex;
+static Vertex tri[] = {
+    {0,0,.5f,1,0xffffffff,0,0}, {32,0,.5f,1,0xffffffff,1,0}, {0,32,.5f,1,0xffffffff,0,1}
+};
 static D3DPRESENT_PARAMETERS params = {
     .BackBufferWidth=32, .BackBufferHeight=32, .SwapEffect=D3DSWAPEFFECT_DISCARD, .Windowed=TRUE
 };
@@ -22,8 +24,34 @@ void entry(void) {
     if (IDirect3D9_GetAdapterIdentifier(d3d,0,0,&adapter.info) || adapter.canary!=0x5a5a1234) ExitProcess(19);
     IDirect3DDevice9 *dev=0;
     if (IDirect3D9_CreateDevice(d3d,0,D3DDEVTYPE_HAL,wnd,D3DCREATE_SOFTWARE_VERTEXPROCESSING,&params,&dev)) ExitProcess(12);
+    if (IDirect3D9_CheckDeviceFormat(d3d,0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DUSAGE_RENDERTARGET,
+                                    D3DRTYPE_TEXTURE,D3DFMT_A8R8G8B8)) ExitProcess(20);
+    if (IDirect3D9_CheckDeviceFormat(d3d,0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DUSAGE_RENDERTARGET,
+                                    D3DRTYPE_SURFACE,D3DFMT_A8R8G8B8)) ExitProcess(30);
+    IDirect3DSurface9 *standalone;
+    if (IDirect3DDevice9_CreateRenderTarget(dev,2,2,D3DFMT_A8R8G8B8,D3DMULTISAMPLE_NONE,0,FALSE,
+                                           &standalone,0)) ExitProcess(31);
+    IDirect3DSurface9_Release(standalone);
+    IDirect3DTexture9 *texture;
+    if (IDirect3DDevice9_CreateTexture(dev,2,2,1,D3DUSAGE_RENDERTARGET,D3DFMT_A8R8G8B8,
+                                       D3DPOOL_DEFAULT,&texture,0)) ExitProcess(21);
+    IDirect3DSurface9 *back, *surface, *current;
+    if (IDirect3DDevice9_GetBackBuffer(dev,0,0,D3DBACKBUFFER_TYPE_MONO,&back)) ExitProcess(22);
+    if (IDirect3DTexture9_GetSurfaceLevel(texture,0,&surface)) ExitProcess(23);
+    D3DSURFACE_DESC desc;
+    if (IDirect3DSurface9_GetDesc(surface,&desc) || desc.Width != 2 || desc.Height != 2 ||
+        desc.Usage != D3DUSAGE_RENDERTARGET) ExitProcess(24);
+    if (IDirect3DDevice9_SetRenderTarget(dev,0,surface)) ExitProcess(25);
+    if (IDirect3DDevice9_GetRenderTarget(dev,0,&current) || current != surface) ExitProcess(26);
+    IDirect3DSurface9_Release(current);
+    if (IDirect3DDevice9_Clear(dev,0,0,D3DCLEAR_TARGET,0xffff0000,1,0)) ExitProcess(27);
+    if (IDirect3DDevice9_SetRenderTarget(dev,0,back)) ExitProcess(28);
+    if (IDirect3DDevice9_SetTexture(dev,0,(IDirect3DBaseTexture9 *)texture)) ExitProcess(29);
+    IDirect3DSurface9_Release(surface);
+    IDirect3DSurface9_Release(back);
+    IDirect3DTexture9_Release(texture);
     if (IDirect3DDevice9_Clear(dev,0,0,D3DCLEAR_TARGET,0xff0000ff,1,0)) ExitProcess(13);
-    if (IDirect3DDevice9_SetFVF(dev,D3DFVF_XYZRHW | D3DFVF_DIFFUSE)) ExitProcess(14);
+    if (IDirect3DDevice9_SetFVF(dev,D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)) ExitProcess(14);
     if (IDirect3DDevice9_BeginScene(dev)) ExitProcess(15);
     if (IDirect3DDevice9_DrawPrimitiveUP(dev,D3DPT_TRIANGLELIST,1,tri,sizeof(Vertex))) ExitProcess(16);
     if (IDirect3DDevice9_EndScene(dev)) ExitProcess(17);

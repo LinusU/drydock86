@@ -127,6 +127,8 @@ pub enum ComKind {
     StreamSample(amstream::StreamSample),
     D3D9,
     D3D9Device { parent: u32 },
+    D3D9Texture { device: u32 },
+    D3D9Surface { device: u32, texture: Option<u32> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +263,8 @@ impl Session {
         }
         match o.kind {
             ComKind::D3D9Device { parent } => d3d9::destroy_device(self, id, parent),
+            ComKind::D3D9Texture { device } => d3d9::destroy_texture(self, id, device),
+            ComKind::D3D9Surface { device, texture } => d3d9::destroy_surface(self, id, device, texture),
             ComKind::Surface(sf) => ddraw::surface_destroyed(self, id, sf),
             ComKind::DSBuffer(b) => dsound::buffer_destroyed(self, id, *b),
             ComKind::DInputDevice(d) => dinput::device_destroyed(self, id, *d),
@@ -325,6 +329,8 @@ pub static ALL_IFACES: &[&IfaceDef] = &[
     &dmusic::IDIRECTMUSICCOMPOSER,
     &d3d9::IDIRECT3D9,
     &d3d9::IDIRECT3DDEVICE9,
+    &d3d9::IDIRECT3DTEXTURE9,
+    &d3d9::IDIRECT3DSURFACE9,
     &d3d::IDIRECT3D7,
     &d3d::IDIRECT3DDEVICE7,
     &d3d::IDIRECT3DVERTEXBUFFER7,
@@ -363,6 +369,8 @@ fn supported(kind: &ComKind) -> Vec<&'static IfaceDef> {
     match kind {
         ComKind::D3D9 => vec![&d3d9::IDIRECT3D9],
         ComKind::D3D9Device { .. } => vec![&d3d9::IDIRECT3DDEVICE9],
+        ComKind::D3D9Texture { .. } => vec![&d3d9::IDIRECT3DTEXTURE9],
+        ComKind::D3D9Surface { .. } => vec![&d3d9::IDIRECT3DSURFACE9],
         ComKind::DirectDraw(_) => ddraw::DDRAW_IFACES.to_vec(),
         ComKind::Surface(sf) => {
             let mut v = ddraw::SURFACE_IFACES.to_vec();
@@ -446,6 +454,9 @@ pub fn query_interface(s: &mut Session) -> ApiResult {
 
 fn special_qi(s: &mut Session, id: u32, kind: &ComKind, iid: &Guid, ppv: u32) -> Result<Option<u32>, ApiError> {
     match kind {
+        ComKind::D3D9Texture { .. } | ComKind::D3D9Surface { .. } => {
+            d3d9::resource_query_interface(s, id, kind, iid, ppv)
+        }
         ComKind::DirectDraw(_) => match d3d::ddraw_qi(s, id, iid, ppv)? {
             Some(r) => Ok(Some(r)),
             None => d3d5::ddraw_qi(s, id, iid, ppv),
