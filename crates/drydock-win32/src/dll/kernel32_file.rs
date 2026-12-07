@@ -31,8 +31,16 @@ fn is_device_name(name: &str) -> bool {
 }
 
 pub fn create_file_a(s: &mut Session) -> ApiResult {
+    create_file(s, false)
+}
+
+pub fn create_file_w(s: &mut Session) -> ApiResult {
+    create_file(s, true)
+}
+
+fn create_file(s: &mut Session, wide: bool) -> ApiResult {
     let [name, access, share, _sa, disp, flags, _tmpl] = s.args::<7>()?;
-    let name = s.read_str(name)?;
+    let name = if wide { s.read_wstr(name)? } else { s.read_str(name)? };
     if is_device_name(&name) {
         s.missing("CreateFile", format!("device path {name:?} is not supported"));
         s.set_last_error(ERROR_FILE_NOT_FOUND);
@@ -339,9 +347,17 @@ pub fn set_handle_count(s: &mut Session) -> ApiResult {
 }
 
 pub fn get_file_attributes_a(s: &mut Session) -> ApiResult {
-    let [p] = s.args::<1>()?;
-    let name = s.read_str(p)?;
-    let Some(gp) = s.guest_path(&name) else {
+    let name = s.read_str(s.arg(0)?)?;
+    get_file_attributes(s, &name)
+}
+
+pub fn get_file_attributes_w(s: &mut Session) -> ApiResult {
+    let name = s.read_wstr(s.arg(0)?)?;
+    get_file_attributes(s, &name)
+}
+
+fn get_file_attributes(s: &mut Session, name: &str) -> ApiResult {
+    let Some(gp) = s.guest_path(name) else {
         s.set_last_error(3);
         return Ok(ApiRet::Ret(0xffff_ffff));
     };
