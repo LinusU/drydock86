@@ -24,5 +24,20 @@ void entry(void)
     if (!data || !h) ExitProcess(92);
     if (DialogBoxIndirectParamW(inst, LockResource(data), 0, dlg, 0) != 42) ExitProcess(93);
     if (seen != 2 || !UnhookWindowsHookEx(h)) ExitProcess(94);
+
+    HWND modeless = CreateDialogIndirectParamW(inst, LockResource(data), 0, 0, 0);
+    HWND edit = GetDlgItem(modeless, 1029);
+    if (!edit) ExitProcess(95);
+    MSG msg = {0};
+    msg.hwnd = edit;
+    msg.message = WM_KEYDOWN;
+    msg.wParam = 'A';
+    msg.lParam = 1 | (0x1e << 16);
+    if (!IsDialogMessageW(modeless, &msg)) ExitProcess(96);
+    if (!PeekMessageW(&msg, edit, WM_CHAR, WM_CHAR, PM_REMOVE)) ExitProcess(97);
+    if (!IsDialogMessageW(modeless, &msg)) ExitProcess(98);
+    WCHAR text[4];
+    if (SendMessageW(edit, WM_GETTEXT, 4, (LPARAM)text) != 1 || text[0] != L'a') ExitProcess(99);
+    DestroyWindow(modeless);
     ExitProcess(0);
 }

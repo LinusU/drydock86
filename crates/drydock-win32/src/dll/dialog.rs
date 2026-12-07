@@ -1200,6 +1200,8 @@ fn is_dialog_message_a(s: &mut Session) -> ApiResult {
             if !in_dlg {
                 return Ok(ApiRet::Ret(0));
             }
+            // A handled dialog message bypasses the caller's TranslateMessage.
+            translate(s, m.hwnd, m.message, m.wparam, m.lparam);
             let r = dispatch_msg(s, &m)?;
             chain_after(s, r, Cont::ReturnConst(1))
         }
