@@ -75,6 +75,20 @@ fn api_trap_reports_next_eip() {
 }
 
 #[test]
+fn sse_works_with_the_default_cpu_profile() {
+    let code = asm(|a| {
+        a.movups(xmm0, xmmword_ptr(STACK - 32)).unwrap();
+        a.xorps(xmm0, xmm0).unwrap();
+        a.movups(xmmword_ptr(STACK - 32), xmm0).unwrap();
+        a.int(0x2e).unwrap();
+    });
+    let mut m = machine(&code);
+    m.mem.write(STACK - 32, &[0xff; 16]).unwrap();
+    assert!(matches!(m.run(), Stop::ApiTrap { .. }));
+    assert_eq!(m.mem.slice(STACK - 32, 16).unwrap(), &[0; 16]);
+}
+
+#[test]
 fn budget_stops_infinite_loop_and_counts() {
     let mut a = CodeAssembler::new(32).unwrap();
     let mut l = a.create_label();

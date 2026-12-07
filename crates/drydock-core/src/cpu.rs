@@ -273,6 +273,14 @@ impl Cpu {
         let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, hs).map_err(uc_err)?;
         uc.ctl_set_cpu_model(X86CpuModel::PENTIUM3 as i32).map_err(uc_err)?;
 
+        // The guest runs under a simulated OS that saves and restores XMM state.
+        // Enable the OS controls required by the SSE advertised by this CPU.
+        const CR4_OSFXSR: u64 = 1 << 9;
+        const CR4_OSXMMEXCPT: u64 = 1 << 10;
+        let cr4 = uc.reg_read(R::CR4).map_err(uc_err)?;
+        uc.reg_write(R::CR4, cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT)
+            .map_err(uc_err)?;
+
         uc.add_intr_hook(|uc, intno| {
             let eip = uc.reg_read(R::EIP).unwrap_or(0) as u32;
             let st = uc.get_data_mut();
