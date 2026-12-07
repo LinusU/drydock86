@@ -1374,13 +1374,10 @@ fn present(s: &mut Session) -> ApiResult {
     }
     let target = d.renderer.back_buffer();
     let desc = target.desc();
-    let mut pixels = match d.renderer.read_render_target(&target) {
+    let pixels = match d.renderer.read_render_target_bgra(&target) {
         Ok(pixels) => pixels,
         Err(err) => return status(Err(err)),
     };
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
     let front = match d.front {
         Some(front) => front,
         None => {
@@ -1393,8 +1390,12 @@ fn present(s: &mut Session) -> ApiResult {
     };
     let sf = s.display.surfaces[&front].clone();
     let row = desc.width as usize * 4;
-    for (y, bytes) in pixels.chunks_exact(row).enumerate() {
-        s.mem.write(sf.row_addr(y as u32), bytes)?;
+    if !sf.bottom_up && sf.pitch as usize == row {
+        s.mem.write(sf.mem, &pixels)?;
+    } else {
+        for (y, bytes) in pixels.chunks_exact(row).enumerate() {
+            s.mem.write(sf.row_addr(y as u32), bytes)?;
+        }
     }
     s.surface_cpu_access(front, true);
     s.display.front = front;
