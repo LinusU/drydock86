@@ -209,9 +209,47 @@ enum Node {
 struct HostCache {
     /// Upper-cased name → actual name, per host directory.
     dirs: HashMap<PathBuf, BTreeMap<String, String>>,
-    files: HashMap<PathBuf, std::fs::File>,
+    files: HashMap<PathBuf, CachedFile>,
+    file_access: u64,
     /// Whether each resolved host path is a directory, and its length.
     meta: HashMap<PathBuf, Option<(bool, u64)>>,
+}
+
+const MAX_CACHED_HOST_FILES: usize = 64;
+
+struct CachedFile {
+    file: std::fs::File,
+    last_access: u64,
+}
+
+impl HostCache {
+    fn open_for_read(&mut self, path: &Path) -> std::io::Result<&mut std::fs::File> {
+        self.file_access += 1;
+        if !self.files.contains_key(path) {
+            // Guest handles retain their path and offset, so evicting an unneeded
+            // descriptor does not close the guest's file.
+            if self.files.len() >= MAX_CACHED_HOST_FILES {
+                let oldest = self
+                    .files
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_access)
+                    .map(|(path, _)| path.clone())
+                    .unwrap();
+                self.files.remove(&oldest);
+            }
+            let file = std::fs::File::open(path)?;
+            self.files.insert(
+                path.to_path_buf(),
+                CachedFile {
+                    file,
+                    last_access: self.file_access,
+                },
+            );
+        }
+        let entry = self.files.get_mut(path).unwrap();
+        entry.last_access = self.file_access;
+        Ok(&mut entry.file)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -550,11 +588,7 @@ impl Vfs {
         let n = match &f.backing {
             Backing::Host(h) => {
                 let mut c = self.cache.0.borrow_mut();
-                if !c.files.contains_key(h) {
-                    let file = std::fs::File::open(h).map_err(|_| VfsError::AccessDenied)?;
-                    c.files.insert(h.clone(), file);
-                }
-                let file = c.files.get_mut(h).unwrap();
+                let file = c.open_for_read(h).map_err(|_| VfsError::AccessDenied)?;
                 file.seek(SeekFrom::Start(f.pos)).map_err(|_| VfsError::Invalid)?;
                 let mut done = 0;
                 while done < out.len() {
@@ -944,6 +978,36 @@ mod tests {
         assert!(v.attributes(&p).is_err());
         assert_eq!(v.list_dir(&normalize("C:\\", &cwd()).unwrap())[0].name, "Game");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_cache_evicts_without_closing_guest_files() {
+        let dir = std::env::temp_dir().join(format!("drydock-vfs-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..=MAX_CACHED_HOST_FILES {
+            std::fs::write(dir.join(i.to_string()), b"ab").unwrap();
+        }
+        let mut vfs = Vfs::new();
+        vfs.mount(cwd(), dir.clone());
+        let open = |vfs: &mut Vfs, i: usize| {
+            vfs.open(&cwd().join(&i.to_string()), true, false, Disposition::OpenExisting, 0)
+                .unwrap()
+                .0
+        };
+        let mut first = open(&mut vfs, 0);
+        let mut byte = [0];
+        assert_eq!(vfs.read(&mut first, &mut byte).unwrap(), 1);
+        assert_eq!(byte, *b"a");
+        for i in 1..=MAX_CACHED_HOST_FILES {
+            let mut file = open(&mut vfs, i);
+            vfs.read(&mut file, &mut byte).unwrap();
+        }
+        assert_eq!(vfs.cache.0.borrow().files.len(), MAX_CACHED_HOST_FILES);
+        assert!(!vfs.cache.0.borrow().files.contains_key(&dir.join("0")));
+        assert_eq!(vfs.read(&mut first, &mut byte).unwrap(), 1);
+        assert_eq!(byte, *b"b");
+        drop(vfs);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
