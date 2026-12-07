@@ -130,6 +130,21 @@ fn get_exit_code_process(s: &mut Session) -> ApiResult {
     }
 }
 
+fn flush_instruction_cache(s: &mut Session) -> ApiResult {
+    let [process, base, size] = s.args::<3>()?;
+    if s.handle_obj(process) != Some(s.process.process_obj) {
+        s.set_last_error(ERROR_INVALID_HANDLE);
+        return Ok(ApiRet::Ret(0));
+    }
+    if base == 0 {
+        s.cpu.flush_all_code().map_err(ApiError::Fatal)?;
+    } else if size != 0 {
+        // The next CPU slice applies pending translation invalidations before running.
+        s.mem.pending_invalidate.push((base, size));
+    }
+    Ok(ApiRet::Ret(1))
+}
+
 fn get_current_process(_s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(CURRENT_PROCESS))
 }
@@ -1724,6 +1739,7 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("FindNextFileA", 2, find_next_file_a),
     export!("FindResourceA", 3, find_resource_a),
     export!("FlushFileBuffers", 1, flush_file_buffers),
+    export!("FlushInstructionCache", 3, flush_instruction_cache),
     export!("FreeEnvironmentStringsA", 1, free_environment_strings),
     export!("FreeEnvironmentStringsW", 1, free_environment_strings),
     export!("FreeLibrary", 1, free_library),
