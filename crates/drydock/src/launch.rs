@@ -176,8 +176,13 @@ pub fn build_session(a: &RunArgs) -> Result<Session> {
         vfs.mount(guest, host);
     }
     if let Some(o) = &a.overlay {
-        std::fs::create_dir_all(o)?;
+        if !a.no_persist {
+            std::fs::create_dir_all(o)?;
+        }
         vfs.load_persisted(o)?;
+        if a.no_persist {
+            vfs.persist_dir = None;
+        }
     }
     let mut registry = Registry::new();
     for r in &a.reg {
