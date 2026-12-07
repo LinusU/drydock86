@@ -1760,6 +1760,31 @@ fn get_window_text_a(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(s.write_str_trunc(buf, n, &t)?))
 }
 
+fn get_window_text_w(s: &mut Session) -> ApiResult {
+    let [hwnd, buf, capacity] = s.args::<3>()?;
+    if s.window(hwnd).is_none() {
+        s.set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+    }
+    get_wide_window_text(s, hwnd, buf, (capacity as i32).max(0) as u32)
+}
+
+fn get_window_text_length_a(s: &mut Session) -> ApiResult {
+    let [hwnd] = s.args::<1>()?;
+    let Some(w) = s.window(hwnd) else {
+        s.set_last_error(1400);
+        return Ok(ApiRet::Ret(0));
+    };
+    Ok(ApiRet::Ret(crate::strings::encode_ansi(&w.title).len() as u32))
+}
+
+fn get_window_text_length_w(s: &mut Session) -> ApiResult {
+    let [hwnd] = s.args::<1>()?;
+    if s.window(hwnd).is_none() {
+        s.set_last_error(1400);
+    }
+    get_wide_window_text_length(s, hwnd)
+}
+
 fn find_window_a(s: &mut Session) -> ApiResult {
     let [cls, title] = s.args::<2>()?;
     let cls = if cls != 0 {
@@ -3566,6 +3591,9 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("GetWindowLongW", 2, get_window_long_a),
     export!("GetWindowRect", 2, get_window_rect),
     export!("GetWindowTextA", 3, get_window_text_a),
+    export!("GetWindowTextW", 3, get_window_text_w),
+    export!("GetWindowTextLengthA", 1, get_window_text_length_a),
+    export!("GetWindowTextLengthW", 1, get_window_text_length_w),
     export!("InflateRect", 3, inflate_rect),
     export!("IntersectRect", 3, intersect_rect),
     export!("InvalidateRect", 3, invalidate_rect),

@@ -38,6 +38,11 @@ void entry(void)
     if (!IsDialogMessageW(modeless, &msg)) ExitProcess(98);
     WCHAR text[4];
     if (SendMessageW(edit, WM_GETTEXT, 4, (LPARAM)text) != 1 || text[0] != L'a') ExitProcess(99);
+    SendMessageW(edit, WM_CHAR, 0x03a9, 1);
+    if (GetWindowTextLengthA(edit) != 2 || GetWindowTextLengthW(edit) != 2) ExitProcess(100);
+    if (GetWindowTextW(edit, text, 4) != 2 || text[0] != L'a' || text[1] != 0x03a9 || text[2] != 0)
+        ExitProcess(101);
+    if (GetWindowTextW(edit, text, 2) != 1 || text[0] != L'a' || text[1] != 0) ExitProcess(102);
     DestroyWindow(modeless);
     ExitProcess(0);
 }
