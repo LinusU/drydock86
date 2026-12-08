@@ -1665,6 +1665,7 @@ fn set_transform(s: &mut Session) -> ApiResult {
     let transform = match state {
         2 => Transform::View,
         3 => Transform::Projection,
+        16 => Transform::Texture0,
         256 => Transform::World,
         _ => return ret(NOT_AVAILABLE),
     };

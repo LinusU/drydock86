@@ -3,7 +3,7 @@
 use super::*;
 use d3d9_wgpu::{
     AddressMode, AlphaTest, BlendFactor, BlendOperation, BlendState, Filter, SamplerState, StageArgument, StageOp,
-    StencilFace, StencilOp, StencilState, TextureStageState,
+    StencilFace, StencilOp, StencilState, TextureCoordinateSource, TextureStageState, TextureTransform,
 };
 
 #[derive(Default)]
@@ -14,6 +14,8 @@ pub(super) struct State {
     blend: BlendState,
     stencil: Stencil,
     stage: TextureStageState,
+    texcoord_index: u32,
+    transform_flags: u32,
     sampler: SamplerState,
     mip_filter: u32,
     max_mip_level: u32,
@@ -226,8 +228,42 @@ pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
         (6, _) => StageArgument::try_from(value).map(|arg| stage.alpha_arg2 = arg),
         (26, _) => StageArgument::try_from(value).map(|arg| d.fragment_state.color_arg0 = Some(arg)),
         (27, _) => StageArgument::try_from(value).map(|arg| d.fragment_state.alpha_arg0 = Some(arg)),
-        // Pass through vertex UV set zero without generation or a matrix.
-        (11 | 24, 0) | (28, 1) => Ok(()),
+        (11, _) => {
+            let index = value & 0xffff;
+            if index >= 8 {
+                return ret(INVALID_CALL);
+            }
+            let source = match value >> 16 {
+                0 => TextureCoordinateSource::Vertex(index as u8),
+                1 => TextureCoordinateSource::CameraNormal,
+                2 => TextureCoordinateSource::CameraPosition,
+                3 => TextureCoordinateSource::CameraReflection,
+                _ => return ret(NOT_AVAILABLE),
+            };
+            let result = d.renderer.set_texture_coordinate_source(source);
+            if result.is_ok() {
+                d.fragment_state.texcoord_index = value;
+            }
+            return status(result);
+        }
+        (24, _) => {
+            let transform = match value {
+                // On the 2D fixed-function path COUNT1 leaves UVs unchanged.
+                0 | 1 => TextureTransform::Disabled,
+                2 => TextureTransform::Count2,
+                3 => TextureTransform::Count3,
+                4 => TextureTransform::Count4,
+                0x102 => TextureTransform::ProjectedCount2,
+                0x103 => TextureTransform::ProjectedCount3,
+                0x104 => TextureTransform::ProjectedCount4,
+                flags if flags & 0x100 != 0 => TextureTransform::Projected,
+                _ => TextureTransform::Disabled,
+            };
+            d.renderer.set_texture_transform(transform);
+            d.fragment_state.transform_flags = value;
+            return ret(S_OK);
+        }
+        (28, 1) => Ok(()),
         _ => return ret(NOT_AVAILABLE),
     };
     status(result.and_then(|()| {
@@ -254,7 +290,8 @@ pub(super) fn get_texture_stage_state(s: &mut Session) -> ApiResult {
         4 => stage_op_bits(stage.alpha_op),
         5 => stage.alpha_arg1.bits(),
         6 => stage.alpha_arg2.bits(),
-        11 | 24 => 0,
+        11 => state_data.texcoord_index,
+        24 => state_data.transform_flags,
         26 => state_data.color_arg0.unwrap_or(StageArgument::Current).bits(),
         27 => state_data.alpha_arg0.unwrap_or(StageArgument::Current).bits(),
         28 => 1,
