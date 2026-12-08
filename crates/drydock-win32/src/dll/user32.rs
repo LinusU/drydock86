@@ -11,6 +11,7 @@ use crate::input::{self, InputEvent};
 use crate::session::Session;
 use crate::strings::StrOrId;
 use crate::{cdecl, export};
+use drydock_core::pe::ImportName;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -1096,7 +1097,18 @@ fn create_window_ex(s: &mut Session, wide: bool) -> ApiResult {
     let cls = read_class_name(s, cls_p, wide)?;
     let key = class_key(s, &cls);
     let title = window_title(s, name_p, wide)?;
-    let Some(class) = s.user.classes.get(&key).cloned() else {
+    let (wndproc, wnd_extra) = if let Some(class) = s.user.classes.get(&key) {
+        (class.wndproc, class.wnd_extra)
+    } else if key == "STATIC" {
+        // A system STATIC can be used as an ordinary window with default
+        // message processing. App-registered classes still take precedence.
+        let module = crate::loader::load_builtin(s, "USER32.DLL").map_err(ApiError::Fatal)?;
+        let name = if wide { "DefWindowProcW" } else { "DefWindowProcA" };
+        let export = ImportName::Name { name: name.into(), hint: 0 };
+        let proc = crate::loader::resolve_export(s, module, &export, 0)
+            .ok_or_else(|| ApiError::Fatal(format!("missing USER32!{name}")))?;
+        (proc, 0)
+    } else {
         s.event(Severity::Warning, "CreateWindow", format!("unknown class {cls:?}"));
         s.set_last_error(1407); // ERROR_CANNOT_FIND_WND_CLASS
         return Ok(ApiRet::Ret(0));
@@ -1146,10 +1158,10 @@ fn create_window_ex(s: &mut Session, wide: bool) -> ApiResult {
         id: menu,
         rect,
         client: rect,
-        wndproc: class.wndproc,
+        wndproc,
         hinst,
         userdata: 0,
-        extra: vec![0; class.wnd_extra as usize],
+        extra: vec![0; wnd_extra as usize],
         tid,
         visible: false,
         initial_size_pending: style & (WS_CHILD | WS_POPUP) == 0,
