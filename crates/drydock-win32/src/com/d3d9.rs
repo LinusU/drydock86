@@ -35,12 +35,19 @@ pub struct Device {
     textures: BTreeMap<u32, TextureResource>,
     surfaces: BTreeMap<u32, Surface>,
     buffers: BTreeMap<u32, Buffer>,
-    stream_ids: [Option<u32>; MAX_VERTEX_STREAMS],
+    streams: [Option<StreamBinding>; MAX_VERTEX_STREAMS],
     index_id: Option<u32>,
     declaration: Option<declaration::Binding>,
     vertex_shaders: BTreeMap<u32, d3d9_wgpu::VertexShader>,
     vertex_shader: Option<shader::Binding>,
     fragment_state: fragment_state::State,
+}
+
+#[derive(Clone, Copy)]
+struct StreamBinding {
+    id: u32,
+    offset: u32,
+    stride: u32,
 }
 
 struct Buffer {
@@ -399,7 +406,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             textures: BTreeMap::new(),
             surfaces: BTreeMap::new(),
             buffers: BTreeMap::new(),
-            stream_ids: [None; MAX_VERTEX_STREAMS],
+            streams: [None; MAX_VERTEX_STREAMS],
             index_id: None,
             declaration: None,
             vertex_shaders: BTreeMap::new(),
@@ -1076,9 +1083,28 @@ fn set_stream_source(s: &mut Session) -> ApiResult {
     };
     let result = d.renderer.set_stream_source(stream, buffer, u64::from(offset), stride);
     if result.is_ok() {
-        d.stream_ids[stream as usize] = id;
+        d.streams[stream as usize] = id.map(|id| StreamBinding { id, offset, stride });
     }
     status(result)
+}
+
+fn get_stream_source(s: &mut Session) -> ApiResult {
+    let [_, stream, out, offset, stride] = s.args::<5>()?;
+    let d = device(s)?;
+    if out == 0 || stride == 0 || stream >= d.renderer.capabilities().vertex_streams {
+        return ret(INVALID_CALL);
+    }
+    let binding = d.streams[stream as usize].filter(|binding| d.buffers.contains_key(&binding.id));
+    if offset != 0 {
+        s.mem.write_u32(offset, binding.map_or(0, |binding| binding.offset))?;
+    }
+    s.mem.write_u32(stride, binding.map_or(0, |binding| binding.stride))?;
+    if let Some(binding) = binding {
+        out_resource(s, out, binding.id, &IDIRECT3DVERTEXBUFFER9)
+    } else {
+        s.mem.write_u32(out, 0)?;
+        ret(S_OK)
+    }
 }
 
 fn set_indices(s: &mut Session) -> ApiResult {
@@ -1097,12 +1123,27 @@ fn set_indices(s: &mut Session) -> ApiResult {
     status(result)
 }
 
+fn get_indices(s: &mut Session) -> ApiResult {
+    let [_, out] = s.args::<2>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    let d = device(s)?;
+    if let Some(id) = d.index_id.filter(|id| d.buffers.contains_key(id)) {
+        out_resource(s, out, id, &IDIRECT3DINDEXBUFFER9)
+    } else {
+        s.mem.write_u32(out, 0)?;
+        ret(S_OK)
+    }
+}
+
 fn is_buffer_locked(d: &Device, id: Option<u32>) -> bool {
     id.and_then(|id| d.buffers.get(&id)).is_some_and(|b| b.lock.is_some())
 }
 
 fn vertex_streams_locked(d: &Device) -> bool {
-    d.stream_ids.iter().enumerate().any(|(stream, &id)| {
+    d.streams.iter().enumerate().any(|(stream, binding)| {
+        let id = binding.map(|binding| binding.id);
         is_buffer_locked(d, id) && d.renderer.uses_vertex_stream(stream as u32)
     })
 }
@@ -1399,10 +1440,78 @@ fn draw_primitive_up(s: &mut Session) -> ApiResult {
         r.set_stream_source(0, Some(&buffer), 0, stride)?;
         let draw = r.draw_primitive(kind, 0, count);
         r.set_stream_source(0, None, 0, 0)?;
-        d.stream_ids[0] = None;
+        d.streams[0] = None;
         draw
     })();
     status(result)
+}
+
+fn draw_indexed_primitive_up(s: &mut Session) -> ApiResult {
+    let [_, kind, min, vertices, count, index_ptr, format, vertex_ptr, stride] = s.args::<9>()?;
+    let d = device(s)?;
+    // The UP call clears the guest-visible bindings even on rejected draws.
+    d.streams[0] = None;
+    d.index_id = None;
+    if let Err(err) = clear_indexed_up_bindings(&mut d.renderer) {
+        return status(Err(err));
+    }
+    let caps = d.renderer.capabilities();
+    let (Ok(kind), Ok(format)) = (PrimitiveType::try_from(kind), IndexFormat::try_from(format)) else {
+        return ret(INVALID_CALL);
+    };
+    if kind == PrimitiveType::PointList || stride == 0 || stride > caps.max_stream_stride || !stride.is_multiple_of(4) {
+        return ret(INVALID_CALL);
+    }
+    if count == 0 {
+        return ret(S_OK);
+    }
+    if !d.in_scene || (1..MAX_VERTEX_STREAMS as u32).any(|stream| d.renderer.uses_vertex_stream(stream)) {
+        return ret(INVALID_CALL);
+    }
+    let Ok(index_count) = kind.vertex_count(count) else {
+        return ret(INVALID_CALL);
+    };
+    let (Some(end), Some(index_len), Some(vertex_len), Some(vertex_start)) = (
+        min.checked_add(vertices),
+        index_count.checked_mul(format.element_size() as u32),
+        vertices.checked_mul(stride),
+        min.checked_mul(stride)
+            .and_then(|offset| vertex_ptr.checked_add(offset)),
+    ) else {
+        return ret(INVALID_CALL);
+    };
+    if index_ptr == 0
+        || vertex_ptr == 0
+        || vertices == 0
+        || u64::from(index_len).next_multiple_of(4) > caps.max_vertex_buffer_size
+        || u64::from(vertex_len) > caps.max_vertex_buffer_size
+        || !s.mem.is_readable(index_ptr, index_len)
+        || !s.mem.is_readable(vertex_start, vertex_len)
+    {
+        return ret(INVALID_CALL);
+    }
+    let indices = s.mem.read_vec(index_ptr, index_len)?;
+    let vertices = s.mem.read_vec(vertex_start, vertex_len)?;
+    let renderer = &mut device(s)?.renderer;
+    let result = (|| {
+        let vertex_buffer = renderer.create_vertex_buffer(u64::from(vertex_len))?;
+        let index_buffer = renderer.create_index_buffer(index_len, format)?;
+        renderer.write_vertex_buffer(&vertex_buffer, 0, &vertices)?;
+        renderer.write_index_buffer(&index_buffer, 0, &indices)?;
+        renderer.set_stream_source(0, Some(&vertex_buffer), 0, stride)?;
+        renderer.set_indices(Some(&index_buffer))?;
+        // The upload starts at MinVertexIndex. The original guest indices
+        // are relative to the original pointer, so draw with a negative base.
+        // The checked byte offset with stride >= 4 ensures min fits in i32.
+        renderer.draw_indexed_primitive(kind, -(min as i32), min..end, 0, count)
+    })();
+    let result = result.and(clear_indexed_up_bindings(renderer));
+    draw_status(s, "DrawIndexedPrimitiveUP", result)
+}
+
+fn clear_indexed_up_bindings(renderer: &mut d3d9_wgpu::Device) -> d3d9_wgpu::Result<()> {
+    renderer.set_stream_source(0, None, 0, 0)?;
+    renderer.set_indices(None)
 }
 
 fn present(s: &mut Session) -> ApiResult {
@@ -1572,7 +1681,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("DrawPrimitive", 4, draw_primitive),
         export!("DrawIndexedPrimitive", 7, draw_indexed_primitive),
         export!("DrawPrimitiveUP", 5, draw_primitive_up),
-        export!("DrawIndexedPrimitiveUP", 9, unsupported),
+        export!("DrawIndexedPrimitiveUP", 9, draw_indexed_primitive_up),
         export!("ProcessVertices", 7, unsupported),
         export!("CreateVertexDeclaration", 3, declaration::create),
         export!("SetVertexDeclaration", 2, declaration::set),
@@ -1589,11 +1698,11 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("SetVertexShaderConstantB", 4, unsupported),
         export!("GetVertexShaderConstantB", 4, unsupported),
         export!("SetStreamSource", 5, set_stream_source),
-        export!("GetStreamSource", 5, unsupported),
+        export!("GetStreamSource", 5, get_stream_source),
         export!("SetStreamSourceFreq", 3, unsupported),
         export!("GetStreamSourceFreq", 3, unsupported),
         export!("SetIndices", 2, set_indices),
-        export!("GetIndices", 2, unsupported),
+        export!("GetIndices", 2, get_indices),
         export!("CreatePixelShader", 3, unsupported),
         export!("SetPixelShader", 2, set_fixed_function_shader),
         export!("GetPixelShader", 2, unsupported),
