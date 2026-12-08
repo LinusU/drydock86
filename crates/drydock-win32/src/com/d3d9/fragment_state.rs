@@ -17,6 +17,10 @@ pub(super) struct State {
     sampler: SamplerState,
     mip_filter: u32,
     address_w: AddressMode,
+    texture_factor: Option<u32>,
+    color_writes: Option<u32>,
+    color_arg0: Option<StageArgument>,
+    alpha_arg0: Option<StageArgument>,
 }
 
 impl State {
@@ -54,6 +58,16 @@ impl State {
                 self.blend.destination = factor;
                 Ok(())
             }),
+            60 => {
+                self.texture_factor = Some(value);
+                renderer.set_texture_factor(Color(value));
+                return Some(Ok(()));
+            }
+            168 => {
+                self.color_writes = Some(value);
+                renderer.set_color_writes(d3d9_wgpu::wgpu::ColorWrites::from_bits_truncate(value));
+                return Some(Ok(()));
+            }
             171 => BlendOperation::try_from(value).map(|operation| self.blend.operation = operation),
             _ => return None,
         };
@@ -153,6 +167,8 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         24 => u32::from(state_data.alpha.reference),
         25 => state_data.alpha.compare as u32,
         27 => u32::from(state_data.blend_enabled),
+        60 => state_data.texture_factor.unwrap_or(0xffff_ffff),
+        168 => state_data.color_writes.unwrap_or(0x0f),
         CLIPPING => d.clipping,
         171 => state_data.blend.operation as u32,
         _ => match state_data
@@ -189,39 +205,23 @@ fn stage_op_bits(value: StageOp) -> u32 {
     }
 }
 
-fn stage_argument(value: u32) -> d3d9_wgpu::Result<StageArgument> {
-    match value {
-        0 => Ok(StageArgument::Diffuse),
-        1 => Ok(StageArgument::Current),
-        2 => Ok(StageArgument::Texture),
-        3 => Ok(StageArgument::TextureFactor),
-        _ => Err(d3d9_wgpu::Error::Unsupported("texture stage argument")),
-    }
-}
-
-fn stage_arg_bits(value: StageArgument) -> u32 {
-    match value {
-        StageArgument::Diffuse => 0,
-        StageArgument::Current => 1,
-        StageArgument::Texture => 2,
-        StageArgument::TextureFactor => 3,
-    }
-}
-
 pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
     let [_, index, state, value] = s.args::<4>()?;
     if index != 0 {
-        return ret(NOT_AVAILABLE);
+        // Later fixed-function stages are permanently disabled.
+        return ret(if index < 8 && state == 1 && value == 1 { S_OK } else { NOT_AVAILABLE });
     }
     let d = device(s)?;
     let mut stage = d.fragment_state.stage;
     let result = match (state, value) {
         (1, _) => stage_op(value).map(|op| stage.color_op = op),
-        (2, _) => stage_argument(value).map(|arg| stage.color_arg1 = arg),
-        (3, _) => stage_argument(value).map(|arg| stage.color_arg2 = arg),
+        (2, _) => StageArgument::try_from(value).map(|arg| stage.color_arg1 = arg),
+        (3, _) => StageArgument::try_from(value).map(|arg| stage.color_arg2 = arg),
         (4, _) => stage_op(value).map(|op| stage.alpha_op = op),
-        (5, _) => stage_argument(value).map(|arg| stage.alpha_arg1 = arg),
-        (6, _) => stage_argument(value).map(|arg| stage.alpha_arg2 = arg),
+        (5, _) => StageArgument::try_from(value).map(|arg| stage.alpha_arg1 = arg),
+        (6, _) => StageArgument::try_from(value).map(|arg| stage.alpha_arg2 = arg),
+        (26, _) => StageArgument::try_from(value).map(|arg| d.fragment_state.color_arg0 = Some(arg)),
+        (27, _) => StageArgument::try_from(value).map(|arg| d.fragment_state.alpha_arg0 = Some(arg)),
         // Pass through vertex UV set zero without generation or a matrix.
         (11 | 24, 0) | (28, 1) => Ok(()),
         _ => return ret(NOT_AVAILABLE),
@@ -241,15 +241,18 @@ pub(super) fn get_texture_stage_state(s: &mut Session) -> ApiResult {
     if index != 0 {
         return ret(NOT_AVAILABLE);
     }
-    let stage = device(s)?.fragment_state.stage;
+    let state_data = &device(s)?.fragment_state;
+    let stage = state_data.stage;
     let value = match state {
         1 => stage_op_bits(stage.color_op),
-        2 => stage_arg_bits(stage.color_arg1),
-        3 => stage_arg_bits(stage.color_arg2),
+        2 => stage.color_arg1.bits(),
+        3 => stage.color_arg2.bits(),
         4 => stage_op_bits(stage.alpha_op),
-        5 => stage_arg_bits(stage.alpha_arg1),
-        6 => stage_arg_bits(stage.alpha_arg2),
+        5 => stage.alpha_arg1.bits(),
+        6 => stage.alpha_arg2.bits(),
         11 | 24 => 0,
+        26 => state_data.color_arg0.unwrap_or(StageArgument::Current).bits(),
+        27 => state_data.alpha_arg0.unwrap_or(StageArgument::Current).bits(),
         28 => 1,
         _ => return ret(NOT_AVAILABLE),
     };
