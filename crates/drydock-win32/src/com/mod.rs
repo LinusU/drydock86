@@ -135,6 +135,7 @@ pub enum ComKind {
     D3D9Surface {
         device: u32,
         texture: Option<u32>,
+        implicit: bool,
     },
     D3D9Buffer {
         device: u32,
@@ -253,7 +254,8 @@ impl Session {
             return 0;
         };
         let owner = match o.kind {
-            ComKind::D3D9Buffer { device, .. } if o.refs == 0 => Some(device),
+            ComKind::D3D9Buffer { device, .. }
+            | ComKind::D3D9Surface { device, implicit: true, .. } if o.refs == 0 => Some(device),
             _ => None,
         };
         o.refs += 1;
@@ -282,6 +284,9 @@ impl Session {
                 self.com_destroy(id);
             }
             self.com_release(device);
+        } else if let ComKind::D3D9Surface { device, implicit: true, .. } = o.kind {
+            // The implicit attachments survive zero application references until reset.
+            self.com_release(device);
         } else {
             self.com_destroy(id);
         }
@@ -302,7 +307,7 @@ impl Session {
         match o.kind {
             ComKind::D3D9Device { parent } => d3d9::destroy_device(self, id, parent),
             ComKind::D3D9Texture { device } => d3d9::destroy_texture(self, id, device),
-            ComKind::D3D9Surface { device, texture } => d3d9::destroy_surface(self, id, device, texture),
+            ComKind::D3D9Surface { device, texture, implicit } => d3d9::destroy_surface(self, id, device, texture, implicit),
             ComKind::D3D9Buffer { device, .. } => d3d9::destroy_buffer(self, id, device),
             ComKind::D3D9VertexShader { device, .. } => d3d9::shader::destroy(self, id, device),
             ComKind::D3D9Declaration { device, .. } => {
