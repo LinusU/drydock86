@@ -38,6 +38,7 @@ pub struct Device {
     clipping: u32,
     textures: BTreeMap<u32, TextureResource>,
     surfaces: BTreeMap<u32, Surface>,
+    color_locks: BTreeMap<u32, surface_readback::ColorLock>,
     buffers: BTreeMap<u32, Buffer>,
     streams: [Option<StreamBinding>; MAX_VERTEX_STREAMS],
     index_id: Option<u32>,
@@ -75,6 +76,7 @@ struct BufferLock {
 }
 
 struct TextureResource {
+    usage: u32,
     storage: TextureStorage,
     target: Option<RenderTarget>,
     pool: u32,
@@ -224,6 +226,8 @@ const DEPTH_STENCIL: u32 = 2;
 const TEXTURE: u32 = 3;
 const SURFACE: u32 = 1;
 const SYSTEM_MEMORY_POOL: u32 = 2;
+const SCRATCH_POOL: u32 = 3;
+const DYNAMIC_TEXTURE: u32 = 0x200;
 
 fn check_device_format(s: &mut Session) -> ApiResult {
     let [_, adapter, kind, display, usage, resource, format] = s.args::<7>()?;
@@ -412,6 +416,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             presentation_window: hwnd,
             textures: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            color_locks: BTreeMap::new(),
             buffers: BTreeMap::new(),
             streams: [None; MAX_VERTEX_STREAMS],
             index_id: None,
@@ -466,10 +471,13 @@ pub fn destroy_texture(s: &mut Session, id: u32, device: u32) {
 }
 
 pub fn destroy_surface(s: &mut Session, id: u32, device: u32, texture: Option<u32>) {
-    if let Some(d) = s.host.d3d9_devices.get_mut(&device)
-        && let Some(Surface::Plain(surface)) = d.surfaces.remove(&id)
-    {
-        s.heaps.free(s.process.sys_heap, surface.guest);
+    if let Some(d) = s.host.d3d9_devices.get_mut(&device) {
+        if let Some(Surface::Plain(surface)) = d.surfaces.remove(&id) {
+            s.heaps.free(s.process.sys_heap, surface.guest);
+        }
+        if let Some(lock) = d.color_locks.remove(&id) {
+            s.heaps.free(s.process.sys_heap, lock.guest);
+        }
     }
     s.com_release(texture.unwrap_or(device));
 }
@@ -480,7 +488,9 @@ fn create_texture(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     s.mem.write_u32(out, 0)?;
-    if levels > 1 || shared != 0 || !matches!((usage, pool), (RENDER_TARGET, 0) | (0, 0..=2)) {
+    if levels > 1 || shared != 0
+        || !matches!((usage, pool), (RENDER_TARGET | DYNAMIC_TEXTURE, 0) | (0, 0..=SCRATCH_POOL))
+    {
         return ret(NOT_AVAILABLE);
     }
     let renderer = &device(s)?.renderer;
@@ -497,7 +507,7 @@ fn create_texture(s: &mut Session) -> ApiResult {
             return ret(NOT_AVAILABLE);
         };
         let desc = TextureDesc { width, height, format };
-        if pool == 2 {
+        if matches!(pool, SYSTEM_MEMORY_POOL | SCRATCH_POOL) {
             if width == 0 || height == 0 {
                 return ret(INVALID_CALL);
             }
@@ -522,7 +532,9 @@ fn create_texture(s: &mut Session) -> ApiResult {
             return ret(E_OUTOFMEMORY);
         };
         guest = Some(ptr);
-        dirty.push(texture_transfer::full_rect(desc));
+        if pool == SYSTEM_MEMORY_POOL {
+            dirty.push(texture_transfer::full_rect(desc));
+        }
     }
     let owner = s.this_obj()?;
     let id = s.com_new(ComKind::D3D9Texture { device: owner });
@@ -530,6 +542,7 @@ fn create_texture(s: &mut Session) -> ApiResult {
     device(s)?.textures.insert(
         id,
         TextureResource {
+            usage,
             storage,
             target,
             pool,
@@ -655,14 +668,19 @@ fn create_render_target(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     s.mem.write_u32(out, 0)?;
-    if samples != 0 || quality != 0 || lockable != 0 || shared != 0 {
+    if samples != 0 || quality != 0 || shared != 0 {
         return ret(NOT_AVAILABLE);
     }
     let Ok(format) = ColorFormat::try_from(format) else {
         return ret(NOT_AVAILABLE);
     };
     let desc = RenderTargetDesc { width, height, format };
-    let surface = match device(s)?.renderer.create_render_target(desc) {
+    let renderer = &device(s)?.renderer;
+    let surface = match if lockable != 0 {
+        renderer.create_lockable_render_target(desc)
+    } else {
+        renderer.create_render_target(desc)
+    } {
         Ok(surface) => surface,
         Err(err) => return status(Err(err)),
     };
@@ -792,8 +810,7 @@ fn get_level_desc(s: &mut Session) -> ApiResult {
 fn write_texture_desc(s: &mut Session, owner: u32, id: u32, out: u32) -> ApiResult {
     let t = &s.host.d3d9_devices[&owner].textures[&id];
     let desc = t.desc();
-    let usage = if t.target.is_some() { RENDER_TARGET } else { 0 };
-    surface_desc(s, out, desc.format as u32, usage, t.pool, desc.width, desc.height)
+    surface_desc(s, out, desc.format as u32, t.usage, t.pool, desc.width, desc.height)
 }
 
 fn get_surface_desc(s: &mut Session) -> ApiResult {
@@ -823,7 +840,7 @@ fn get_surface_desc(s: &mut Session) -> ApiResult {
                 out,
                 desc.format as u32,
                 0,
-                SYSTEM_MEMORY_POOL,
+                surface.pool,
                 desc.width,
                 desc.height,
             );
@@ -1648,7 +1665,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetRenderTargetData", 3, surface_readback::get_render_target_data),
         export!("GetFrontBufferData", 3, unsupported),
         export!("StretchRect", 6, unsupported),
-        export!("ColorFill", 4, unsupported),
+        export!("ColorFill", 4, surface_readback::color_fill),
         export!("CreateOffscreenPlainSurface", 7, surface_readback::create),
         export!("SetRenderTarget", 3, set_render_target),
         export!("GetRenderTarget", 3, get_render_target),

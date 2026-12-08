@@ -89,11 +89,13 @@ fn in_bounds(rect: Rect, desc: TextureDesc<TextureFormat>) -> bool {
 
 pub(super) fn lock_texture_level(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, flags: u32) -> ApiResult {
     let resource = &s.host.d3d9_devices[&owner].textures[&id];
+    let dynamic = resource.usage == DYNAMIC_TEXTURE;
     if out == 0
-        || !matches!(resource.pool, MANAGED_POOL | SYSTEM_MEMORY_POOL)
+        || !(dynamic || matches!(resource.pool, MANAGED_POOL | SYSTEM_MEMORY_POOL | SCRATCH_POOL))
         || resource.lock.is_some()
-        || flags & !(LOCK_READ_ONLY | NO_SYS_LOCK | NO_DIRTY_UPDATE) != 0
+        || flags & !(LOCK_READ_ONLY | NO_SYS_LOCK | NO_DIRTY_UPDATE | LOCK_DISCARD) != 0
         || (flags & NO_DIRTY_UPDATE != 0 && resource.pool != SYSTEM_MEMORY_POOL)
+        || (flags & LOCK_DISCARD != 0 && (!dynamic || rect != 0 || flags & LOCK_READ_ONLY != 0))
     {
         return ret(INVALID_CALL);
     }
@@ -147,7 +149,7 @@ pub(super) fn unlock_texture_level(s: &mut Session, owner: u32, id: u32) -> ApiR
             if let Err(err) = d.renderer.write_texture_region(texture, rect, layout.pitch, data) {
                 return status(Err(err));
             }
-        } else if flags & NO_DIRTY_UPDATE == 0 {
+        } else if resource.pool == SYSTEM_MEMORY_POOL && flags & NO_DIRTY_UPDATE == 0 {
             mark_dirty(resource, rect);
         }
     }

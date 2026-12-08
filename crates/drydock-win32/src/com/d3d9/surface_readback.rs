@@ -1,11 +1,27 @@
-//! System-memory surfaces and render-target readback.
+//! Plain surfaces, color fills, and render-target CPU access.
 
 use super::*;
 
 pub(super) struct PlainSurface {
     pub(super) desc: TextureDesc<TextureFormat>,
     pub(super) guest: u32,
+    pub(super) pool: u32,
     locked: bool,
+}
+
+pub(super) struct ColorLock {
+    pub(super) guest: u32,
+    rect: Rect,
+    read_only: bool,
+}
+
+fn color_desc(target: &RenderTarget) -> TextureDesc<TextureFormat> {
+    let desc = target.desc();
+    TextureDesc {
+        width: desc.width,
+        height: desc.height,
+        format: desc.format.into(),
+    }
 }
 
 pub(super) fn create(s: &mut Session) -> ApiResult {
@@ -14,10 +30,10 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     s.mem.write_u32(out, 0)?;
-    if shared != 0 || !matches!(pool, 0 | SYSTEM_MEMORY_POOL | 3) || width == 0 || height == 0 {
+    if shared != 0 || !matches!(pool, 0 | SYSTEM_MEMORY_POOL | SCRATCH_POOL) || width == 0 || height == 0 {
         return ret(INVALID_CALL);
     }
-    if pool != SYSTEM_MEMORY_POOL || width.max(height) > device(s)?.renderer.capabilities().max_texture_dimension_2d {
+    if width.max(height) > device(s)?.renderer.capabilities().max_texture_dimension_2d {
         return ret(NOT_AVAILABLE);
     }
     let format = match ColorFormat::try_from(format) {
@@ -35,12 +51,16 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
     let surface = PlainSurface {
         desc,
         guest,
+        pool,
         locked: false,
     };
     out_surface(s, out, s.this_obj()?, Surface::Plain(surface))
 }
 
 pub(super) fn lock(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, flags: u32) -> ApiResult {
+    if matches!(s.host.d3d9_devices[&owner].surfaces.get(&id), Some(Surface::Color(_))) {
+        return lock_color(s, owner, id, out, rect, flags);
+    }
     let Some(Surface::Plain(surface)) = s.host.d3d9_devices.get_mut(&owner).unwrap().surfaces.get_mut(&id) else {
         return ret(INVALID_CALL);
     };
@@ -59,6 +79,9 @@ pub(super) fn lock(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, fl
 }
 
 pub(super) fn unlock(s: &mut Session, owner: u32, id: u32) -> ApiResult {
+    if matches!(s.host.d3d9_devices[&owner].surfaces.get(&id), Some(Surface::Color(_))) {
+        return unlock_color(s, owner, id);
+    }
     let Some(Surface::Plain(surface)) = s.host.d3d9_devices.get_mut(&owner).unwrap().surfaces.get_mut(&id) else {
         return ret(INVALID_CALL);
     };
@@ -67,6 +90,98 @@ pub(super) fn unlock(s: &mut Session, owner: u32, id: u32) -> ApiResult {
     }
     surface.locked = false;
     ret(S_OK)
+}
+
+fn lock_color(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, flags: u32) -> ApiResult {
+    let d = &s.host.d3d9_devices[&owner];
+    let Some(Surface::Color(target)) = d.surfaces.get(&id) else {
+        return ret(INVALID_CALL);
+    };
+    if out == 0 || !target.is_lockable() || d.color_locks.contains_key(&id)
+        || flags & !(LOCK_READ_ONLY | texture_transfer::NO_SYS_LOCK) != 0
+    {
+        return ret(INVALID_CALL);
+    }
+    let desc = color_desc(target);
+    let Some(rect) = texture_transfer::read_rect(&s.mem, rect, desc)? else {
+        return ret(INVALID_CALL);
+    };
+    let layout = texture_transfer::layout(desc);
+    let Some(size) = layout.size() else {
+        return ret(E_OUTOFMEMORY);
+    };
+    let data = match d.renderer.read_render_target_bgra(target) {
+        Ok(data) => data,
+        Err(err) => return status(Err(err)),
+    };
+    let Some(guest) = s.heaps.alloc(&mut s.mem, s.process.sys_heap, size, false) else {
+        return ret(E_OUTOFMEMORY);
+    };
+    let bits = guest + layout.offset(rect.left, rect.top);
+    let mut output = [0; 8];
+    output[..4].copy_from_slice(&layout.pitch.to_le_bytes());
+    output[4..].copy_from_slice(&bits.to_le_bytes());
+    if let Err(err) = s.mem.write(guest, &data).and_then(|()| s.mem.write(out, &output)) {
+        s.heaps.free(s.process.sys_heap, guest);
+        return Err(err.into());
+    }
+    s.host.d3d9_devices.get_mut(&owner).unwrap().color_locks.insert(
+        id,
+        ColorLock { guest, rect, read_only: flags & LOCK_READ_ONLY != 0 },
+    );
+    ret(S_OK)
+}
+
+fn unlock_color(s: &mut Session, owner: u32, id: u32) -> ApiResult {
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    let (Some(Surface::Color(target)), Some(lock)) = (d.surfaces.get(&id), d.color_locks.get(&id)) else {
+        return ret(INVALID_CALL);
+    };
+    if !lock.read_only {
+        let layout = texture_transfer::layout(color_desc(target));
+        let offset = layout.offset(lock.rect.left, lock.rect.top);
+        let data = s.mem.slice(lock.guest + offset, layout.size().unwrap() - offset)?;
+        if let Err(err) = d.renderer.write_locked_target_bgra(target, lock.rect, layout.pitch, data) {
+            return status(Err(err));
+        }
+    }
+    let lock = d.color_locks.remove(&id).unwrap();
+    s.heaps.free(s.process.sys_heap, lock.guest);
+    ret(S_OK)
+}
+
+pub(super) fn color_fill(s: &mut Session) -> ApiResult {
+    let [_, surface, rect, color] = s.args::<4>()?;
+    let Some(id) = s.obj_of(surface) else {
+        return ret(INVALID_CALL);
+    };
+    let owner = s.this_obj()?;
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    match d.surfaces.get(&id) {
+        Some(Surface::Color(target)) if !d.color_locks.contains_key(&id) => {
+            let Some(rect) = texture_transfer::read_rect(&s.mem, rect, color_desc(target))? else {
+                return ret(INVALID_CALL);
+            };
+            status(d.renderer.color_fill(target, Color(color), Some(rect)))
+        }
+        Some(Surface::Plain(surface)) if surface.pool == 0 && !surface.locked => {
+            let Some(rect) = texture_transfer::read_rect(&s.mem, rect, surface.desc)? else {
+                return ret(INVALID_CALL);
+            };
+            let layout = texture_transfer::layout(surface.desc);
+            let pixel = if surface.desc.format == TextureFormat::X8R8G8B8 {
+                color | 0xff00_0000
+            } else {
+                color
+            };
+            let row = pixel.to_le_bytes().repeat((rect.right - rect.left) as usize);
+            for y in rect.top..rect.bottom {
+                s.mem.write(surface.guest + layout.offset(rect.left, y), &row)?;
+            }
+            ret(S_OK)
+        }
+        _ => ret(INVALID_CALL),
+    }
 }
 
 pub(super) fn get_render_target_data(s: &mut Session) -> ApiResult {
@@ -79,14 +194,19 @@ pub(super) fn get_render_target_data(s: &mut Session) -> ApiResult {
     let Some(Surface::Color(target)) = d.surfaces.get(&source) else {
         return ret(INVALID_CALL);
     };
+    if d.color_locks.contains_key(&source) {
+        return ret(INVALID_CALL);
+    }
     let (desc, guest, texture) = match d.surfaces.get(&destination) {
-        Some(Surface::Plain(surface)) if !surface.locked => (surface.desc, surface.guest, None),
+        Some(Surface::Plain(surface)) if surface.pool == SYSTEM_MEMORY_POOL && !surface.locked => {
+            (surface.desc, surface.guest, None)
+        }
         Some(Surface::TextureLevel(texture)) => {
             let resource = &d.textures[texture];
             let TextureStorage::SystemMemory(desc) = resource.storage else {
                 return ret(INVALID_CALL);
             };
-            if resource.lock.is_some() {
+            if resource.pool != SYSTEM_MEMORY_POOL || resource.lock.is_some() {
                 return ret(INVALID_CALL);
             }
             (desc, resource.guest.unwrap(), Some(*texture))
