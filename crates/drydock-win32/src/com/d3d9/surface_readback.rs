@@ -9,6 +9,12 @@ pub(super) struct PlainSurface {
     locked: bool,
 }
 
+impl PlainSurface {
+    pub(super) fn unlocked_memory(&self, pool: u32) -> Option<(TextureDesc<TextureFormat>, u32)> {
+        (self.pool == pool && !self.locked).then_some((self.desc, self.guest))
+    }
+}
+
 pub(super) struct ColorLock {
     pub(super) guest: u32,
     rect: Rect,

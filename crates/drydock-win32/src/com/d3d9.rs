@@ -294,8 +294,10 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[36] = 0x4f; // Disable, SelectArg1/2, Modulate and Add.
     caps[37] = 1; // MaxTextureBlendStages
     caps[38] = 1; // MaxSimultaneousTextures
+    caps[53] = 0x10; // D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES
     caps[58] = 1; // NumberOfAdaptersInGroup
     caps[59] = 3; // UBYTE4 and UBYTE4N vertex declaration formats.
+    caps[61] = 0x0300_0300; // Point and linear StretchRect filtering.
     caps[60] = 1; // NumSimultaneousRTs
     for (i, value) in caps.into_iter().enumerate() {
         s.mem.write_u32(out + i as u32 * 4, value)?;
@@ -1664,7 +1666,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("UpdateTexture", 3, texture_transfer::update_texture),
         export!("GetRenderTargetData", 3, surface_readback::get_render_target_data),
         export!("GetFrontBufferData", 3, unsupported),
-        export!("StretchRect", 6, unsupported),
+        export!("StretchRect", 6, texture_transfer::stretch_rect),
         export!("ColorFill", 4, surface_readback::color_fill),
         export!("CreateOffscreenPlainSurface", 7, surface_readback::create),
         export!("SetRenderTarget", 3, set_render_target),

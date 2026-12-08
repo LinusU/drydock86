@@ -266,20 +266,48 @@ pub(super) fn update_texture(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
+fn cpu_surface(device: &Device, id: u32, pool: u32) -> Option<(TextureDesc<TextureFormat>, u32)> {
+    match device.surfaces.get(&id)? {
+        Surface::Plain(surface) => surface.unlocked_memory(pool),
+        Surface::TextureLevel(id) if pool == SYSTEM_MEMORY_POOL => {
+            let resource = device.textures.get(id)?;
+            (resource.pool == pool && resource.lock.is_none())
+                .then(|| (resource.desc(), resource.guest.unwrap()))
+        }
+        _ => None,
+    }
+}
+
+fn copy_plain_rect(
+    mem: &mut AddressSpace,
+    source: u32,
+    source_layout: &Layout,
+    source_rect: Rect,
+    destination: u32,
+    destination_layout: &Layout,
+    destination_rect: Rect,
+) -> ApiResult {
+    let row_bytes = (source_rect.right - source_rect.left) as u32 * 4;
+    for row in 0..source_rect.bottom - source_rect.top {
+        let from = source + source_layout.offset(source_rect.left, source_rect.top + row);
+        let to = destination + destination_layout.offset(destination_rect.left, destination_rect.top + row);
+        let data = mem.read_vec(from, row_bytes)?;
+        mem.write(to, &data)?;
+    }
+    ret(S_OK)
+}
+
 pub(super) fn update_surface(s: &mut Session) -> ApiResult {
     let [_, source, rect, destination, point] = s.args::<5>()?;
-    let owner = s.this_obj()?;
-    let device = &s.host.d3d9_devices[&owner];
-    let Some(Surface::TextureLevel(source)) = s.obj_of(source).and_then(|id| device.surfaces.get(&id)) else {
-        return ret(NOT_AVAILABLE);
-    };
-    let Some(Surface::TextureLevel(destination)) = s.obj_of(destination).and_then(|id| device.surfaces.get(&id)) else {
-        return ret(NOT_AVAILABLE);
-    };
-    let Some((from, to)) = transfer_pair(device, *source, *destination) else {
+    let (Some(source), Some(destination)) = (s.obj_of(source), s.obj_of(destination)) else {
         return ret(INVALID_CALL);
     };
-    let Some(rect) = read_rect(&s.mem, rect, from.desc())? else {
+    let owner = s.this_obj()?;
+    let device = &s.host.d3d9_devices[&owner];
+    let Some((source_desc, guest)) = cpu_surface(device, source, SYSTEM_MEMORY_POOL) else {
+        return ret(INVALID_CALL);
+    };
+    let Some(rect) = read_rect(&s.mem, rect, source_desc)? else {
         return ret(INVALID_CALL);
     };
     let (x, y) = if point == 0 {
@@ -297,8 +325,105 @@ pub(super) fn update_surface(s: &mut Session) -> ApiResult {
         right: x.saturating_add(rect.right - rect.left),
         bottom: y.saturating_add(rect.bottom - rect.top),
     };
-    if !layout(from.desc()).aligned(rect, from.desc()) || !in_bounds(target, to.desc()) {
+    let source_layout = layout(source_desc);
+    if !source_layout.aligned(rect, source_desc) {
         return ret(INVALID_CALL);
     }
-    upload(s, device, from, to, rect, target)
+    if let Some((desc, dest_guest)) = cpu_surface(device, destination, DEFAULT_POOL) {
+        if source_desc.format != desc.format || !in_bounds(target, desc) {
+            return ret(INVALID_CALL);
+        }
+        return copy_plain_rect(&mut s.mem, guest, &source_layout, rect, dest_guest, &layout(desc), target);
+    }
+    let texture = match device.surfaces.get(&destination) {
+        Some(Surface::Color(target)) if !device.color_locks.contains_key(&destination) => target.as_texture(),
+        Some(Surface::TextureLevel(id)) => {
+            let resource = &device.textures[id];
+            if resource.pool != DEFAULT_POOL || resource.lock.is_some() {
+                return ret(INVALID_CALL);
+            }
+            resource.gpu().unwrap().clone()
+        }
+        _ => return ret(INVALID_CALL),
+    };
+    if source_desc.format != texture.desc().format || !in_bounds(target, texture.desc()) {
+        return ret(INVALID_CALL);
+    }
+    let offset = source_layout.offset(rect.left, rect.top);
+    let data = s.mem.slice(guest + offset, source_layout.size().unwrap() - offset)?;
+    status(device.renderer.write_texture_region(&texture, target, source_layout.pitch, data))
+}
+
+pub(super) fn stretch_rect(s: &mut Session) -> ApiResult {
+    let [_, source, source_rect, destination, dest_rect, filter] = s.args::<6>()?;
+    let (Some(source), Some(destination)) = (s.obj_of(source), s.obj_of(destination)) else {
+        return ret(INVALID_CALL);
+    };
+    let filter = match filter {
+        0 | 1 => d3d9_wgpu::Filter::Point,
+        2 => d3d9_wgpu::Filter::Linear,
+        _ => return ret(INVALID_CALL),
+    };
+    let owner = s.this_obj()?;
+    let device = &s.host.d3d9_devices[&owner];
+    if source == destination || device.color_locks.contains_key(&source) || device.color_locks.contains_key(&destination) {
+        return ret(INVALID_CALL);
+    }
+    let plain = cpu_surface(device, source, DEFAULT_POOL);
+    if let Some((dest_desc, dest_guest)) = cpu_surface(device, destination, DEFAULT_POOL) {
+        let Some((source_desc, source_guest)) = plain else {
+            return ret(INVALID_CALL);
+        };
+        let (Some(src), Some(dst)) = (read_rect(&s.mem, source_rect, source_desc)?, read_rect(&s.mem, dest_rect, dest_desc)?) else {
+            return ret(INVALID_CALL);
+        };
+        if source_desc.format != dest_desc.format || src.right - src.left != dst.right - dst.left
+            || src.bottom - src.top != dst.bottom - dst.top
+        {
+            return ret(INVALID_CALL);
+        }
+        return copy_plain_rect(&mut s.mem, source_guest, &layout(source_desc), src, dest_guest, &layout(dest_desc), dst);
+    }
+
+    let Some(Surface::Color(target)) = device.surfaces.get(&destination) else {
+        return ret(INVALID_CALL);
+    };
+    let target = target.clone();
+    let Some(dst) = read_rect(&s.mem, dest_rect, target.as_texture().desc())? else {
+        return ret(INVALID_CALL);
+    };
+    let (texture, src) = if let Some((desc, guest)) = plain {
+        let Some(src) = read_rect(&s.mem, source_rect, desc)? else {
+            return ret(INVALID_CALL);
+        };
+        let renderer = &device.renderer;
+        let texture = match renderer.create_texture(desc) {
+            Ok(texture) => texture,
+            Err(err) => return status(Err(err)),
+        };
+        let layout = layout(desc);
+        let offset = layout.offset(src.left, src.top);
+        let data = s.mem.slice(guest + offset, layout.size().unwrap() - offset)?;
+        if let Err(err) = renderer.write_texture_region(&texture, src, layout.pitch, data) {
+            return status(Err(err));
+        }
+        (texture, src)
+    } else {
+        let texture = match device.surfaces.get(&source) {
+            Some(Surface::Color(target)) => target.as_texture(),
+            Some(Surface::TextureLevel(id)) => {
+                let resource = &device.textures[id];
+                if resource.pool != DEFAULT_POOL || resource.lock.is_some() {
+                    return ret(INVALID_CALL);
+                }
+                resource.gpu().unwrap().clone()
+            }
+            _ => return ret(INVALID_CALL),
+        };
+        let Some(src) = read_rect(&s.mem, source_rect, texture.desc())? else {
+            return ret(INVALID_CALL);
+        };
+        (texture, src)
+    };
+    status(super::device(s)?.renderer.stretch_rect(&texture, src, &target, dst, filter))
 }
