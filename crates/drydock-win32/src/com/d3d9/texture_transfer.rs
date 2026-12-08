@@ -146,6 +146,44 @@ fn upload_level(
     status(renderer.write_texture_region(texture, rect, layout.pitch, data))
 }
 
+pub(super) fn create_sampling_copy(
+    mem: &AddressSpace,
+    renderer: &d3d9_wgpu::Device,
+    resource: &mut TextureResource,
+) -> ApiResult {
+    if !resource.locks.is_empty() {
+        return ret(INVALID_CALL);
+    }
+    let desc = resource.desc();
+    let texture = match renderer.create_mip_texture(desc, resource.level_count()) {
+        Ok(texture) => texture,
+        Err(err) => return status(Err(err)),
+    };
+    for mip in 0..resource.level_count() {
+        let level = texture.level(mip).unwrap();
+        match upload_level(mem, renderer, resource, mip, &level, full_rect(level.desc()))? {
+            ApiRet::Ret(S_OK) => (),
+            failure => return Ok(failure),
+        }
+    }
+    resource.sampling_copy = Some(texture);
+    ret(S_OK)
+}
+
+pub(super) fn refresh_sampling_copy(
+    mem: &AddressSpace,
+    renderer: &d3d9_wgpu::Device,
+    resource: &TextureResource,
+    mip: u32,
+    rect: Rect,
+) -> ApiResult {
+    if let Some(texture) = &resource.sampling_copy {
+        let level = texture.level(mip).unwrap();
+        return upload_level(mem, renderer, resource, mip, &level, rect);
+    }
+    ret(S_OK)
+}
+
 pub(super) fn unlock_texture_level(s: &mut Session, owner: u32, id: u32, level: u32) -> ApiResult {
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     let resource = d.textures.get_mut(&id).unwrap();
@@ -173,8 +211,14 @@ pub(super) fn unlock_texture_level(s: &mut Session, owner: u32, id: u32, level: 
                     failure => return Ok(failure),
                 }
             }
-        } else if level == 0 && resource.pool == SYSTEM_MEMORY_POOL && flags & NO_DIRTY_UPDATE == 0 {
-            mark_dirty(resource, rect);
+        } else if resource.pool == SYSTEM_MEMORY_POOL {
+            match refresh_sampling_copy(&s.mem, &d.renderer, resource, level, rect)? {
+                ApiRet::Ret(S_OK) => (),
+                failure => return Ok(failure),
+            }
+            if level == 0 && flags & NO_DIRTY_UPDATE == 0 {
+                mark_dirty(resource, rect);
+            }
         }
     }
     resource.locks.remove(&level);

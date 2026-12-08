@@ -81,6 +81,7 @@ struct BufferLock {
 struct TextureResource {
     usage: u32,
     storage: TextureStorage,
+    sampling_copy: Option<Texture>,
     target: Option<RenderTarget>,
     pool: u32,
     guest: Option<u32>,
@@ -605,6 +606,7 @@ fn create_texture(s: &mut Session) -> ApiResult {
         TextureResource {
             usage,
             storage,
+            sampling_copy: None,
             target,
             pool,
             guest,
@@ -830,13 +832,25 @@ fn set_depth_surface(s: &mut Session) -> ApiResult {
 
 fn set_texture(s: &mut Session) -> ApiResult {
     let [_, index, ptr] = s.args::<3>()?;
-    let id = s.obj_of(ptr);
-    let d = device(s)?;
-    let texture = id.and_then(|id| d.textures.get(&id)).and_then(TextureResource::gpu);
-    if ptr != 0 && texture.is_none() {
-        return ret(INVALID_CALL);
+    if ptr == 0 {
+        return status(device(s)?.renderer.set_texture(index, None));
     }
-    status(d.renderer.set_texture(index, texture))
+    let id = s.obj_of(ptr);
+    let owner = s.this_obj()?;
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    let Some(resource) = id.and_then(|id| d.textures.get_mut(&id)) else {
+        return ret(INVALID_CALL);
+    };
+    if resource.pool == SYSTEM_MEMORY_POOL && resource.sampling_copy.is_none() && index == 0 {
+        match texture_transfer::create_sampling_copy(&s.mem, &d.renderer, resource)? {
+            ApiRet::Ret(S_OK) => (),
+            failure => return Ok(failure),
+        }
+    }
+    let Some(texture) = resource.gpu().or(resource.sampling_copy.as_ref()) else {
+        return ret(INVALID_CALL);
+    };
+    status(d.renderer.set_texture(index, Some(texture)))
 }
 
 fn resource_get_device(s: &mut Session) -> ApiResult {
@@ -1785,6 +1799,70 @@ fn draw_indexed_primitive_up(s: &mut Session) -> ApiResult {
     draw_status(s, "DrawIndexedPrimitiveUP", result)
 }
 
+fn process_vertices(s: &mut Session) -> ApiResult {
+    let [_, first, dest_index, count, ptr, declaration, flags] = s.args::<7>()?;
+    let Some(dest_id) = s.obj_of(ptr) else {
+        return ret(INVALID_CALL);
+    };
+    let owner = s.this_obj()?;
+    let d = &s.host.d3d9_devices[&owner];
+    let Some(dest) = d.buffers.get(&dest_id) else {
+        return ret(INVALID_CALL);
+    };
+    let BufferType::Vertex { buffer, fvf } = &dest.raw else {
+        return ret(INVALID_CALL);
+    };
+    if dest.lock.is_some() || flags & !1 != 0 {
+        return ret(INVALID_CALL);
+    }
+    if declaration != 0 || *fvf != Fvf::XYZRHW.bits() {
+        return ret(NOT_AVAILABLE);
+    }
+    let Some((stream, position_offset)) = d.renderer.position_stream() else {
+        return ret(INVALID_CALL);
+    };
+    let Some(binding) = d.streams[stream as usize] else {
+        return ret(INVALID_CALL);
+    };
+    let source = &d.buffers[&binding.id];
+    let dst = dest_index.checked_mul(16).zip(count.checked_mul(16));
+    let Some((dst_offset, dst_len)) = dst.filter(|&(start, len)| len <= dest.size.saturating_sub(start) && start <= dest.size) else {
+        return ret(INVALID_CALL);
+    };
+    if count == 0 {
+        return ret(S_OK);
+    }
+    let src_range = (|| {
+        let start = first.checked_mul(binding.stride)?
+            .checked_add(binding.offset)?
+            .checked_add(position_offset)?;
+        let len = (count - 1).checked_mul(binding.stride)?.checked_add(12)?;
+        (start.checked_add(len)? <= source.size).then_some((start, len))
+    })();
+    let Some((src_offset, src_len)) = src_range else {
+        return ret(INVALID_CALL);
+    };
+    let input = s.mem.slice(source.guest + src_offset, src_len)?;
+    let positions = (0..count).map(|index| {
+        let offset = (index * binding.stride) as usize;
+        std::array::from_fn(|component| {
+            let at = offset + component * 4;
+            f32::from_le_bytes(input[at..at + 4].try_into().unwrap())
+        })
+    });
+    let mut output = Vec::with_capacity(dst_len as usize);
+    for position in d.renderer.transform_positions(positions) {
+        for component in position {
+            output.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    if let Err(err) = d.renderer.write_vertex_buffer(buffer, u64::from(dst_offset), &output) {
+        return status(Err(err));
+    }
+    s.mem.write(dest.guest + dst_offset, &output)?;
+    ret(S_OK)
+}
+
 fn clear_indexed_up_bindings(renderer: &mut d3d9_wgpu::Device) -> d3d9_wgpu::Result<()> {
     renderer.set_stream_source(0, None, 0, 0)?;
     renderer.set_indices(None)
@@ -1958,7 +2036,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("DrawIndexedPrimitive", 7, draw_indexed_primitive),
         export!("DrawPrimitiveUP", 5, draw_primitive_up),
         export!("DrawIndexedPrimitiveUP", 9, draw_indexed_primitive_up),
-        export!("ProcessVertices", 7, unsupported),
+        export!("ProcessVertices", 7, process_vertices),
         export!("CreateVertexDeclaration", 3, declaration::create),
         export!("SetVertexDeclaration", 2, declaration::set),
         export!("GetVertexDeclaration", 2, declaration::get),

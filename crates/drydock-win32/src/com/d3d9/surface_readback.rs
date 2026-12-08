@@ -215,7 +215,7 @@ pub(super) fn get_render_target_data(s: &mut Session) -> ApiResult {
             if resource.pool != SYSTEM_MEMORY_POOL || resource.locks.contains_key(level) {
                 return ret(INVALID_CALL);
             }
-            (desc.mip_level(*level), resource.guest_level(*level).unwrap(), (*level == 0).then_some(*texture))
+            (desc.mip_level(*level), resource.guest_level(*level).unwrap(), Some((*texture, *level)))
         }
         _ => return ret(INVALID_CALL),
     };
@@ -230,16 +230,14 @@ pub(super) fn get_render_target_data(s: &mut Session) -> ApiResult {
         Err(err) => return status(Err(err)),
     };
     s.mem.write(guest, &data)?;
-    if let Some(texture) = texture {
-        let resource = s
-            .host
-            .d3d9_devices
-            .get_mut(&owner)
-            .unwrap()
-            .textures
-            .get_mut(&texture)
-            .unwrap();
-        texture_transfer::mark_dirty(resource, texture_transfer::full_rect(desc));
+    if let Some((texture, level)) = texture {
+        let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+        let resource = d.textures.get_mut(&texture).unwrap();
+        let rect = texture_transfer::full_rect(desc);
+        if level == 0 {
+            texture_transfer::mark_dirty(resource, rect);
+        }
+        return texture_transfer::refresh_sampling_copy(&s.mem, &d.renderer, resource, level, rect);
     }
     ret(S_OK)
 }
