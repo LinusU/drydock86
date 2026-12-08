@@ -16,6 +16,7 @@ pub(super) struct State {
     stage: TextureStageState,
     sampler: SamplerState,
     mip_filter: u32,
+    max_mip_level: u32,
     address_w: AddressMode,
     texture_factor: Option<u32>,
     color_writes: Option<u32>,
@@ -306,14 +307,19 @@ pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
         (3, _) => address(value).map(|mode| d.fragment_state.address_w = mode),
         (5, _) => filter(value).map(|filter| sampler.mag_filter = filter),
         (6, _) => filter(value).map(|filter| sampler.min_filter = filter),
-        // All supported images have exactly one mip level.
         (7, 0..=2) => {
             d.fragment_state.mip_filter = value;
+            Ok(())
+        }
+        (9, _) => {
+            d.fragment_state.max_mip_level = value;
             Ok(())
         }
         _ => return ret(NOT_AVAILABLE),
     };
     status(result.and_then(|()| {
+        let mip_filter = filter(d.fragment_state.mip_filter).ok();
+        d.renderer.set_mip_sampling(index, mip_filter, d.fragment_state.max_mip_level)?;
         d.renderer.set_sampler_state(index, sampler)?;
         d.fragment_state.sampler = sampler;
         Ok(())
@@ -336,6 +342,7 @@ pub(super) fn get_sampler_state(s: &mut Session) -> ApiResult {
         5 => filter_bits(state_data.sampler.mag_filter),
         6 => filter_bits(state_data.sampler.min_filter),
         7 => state_data.mip_filter,
+        9 => state_data.max_mip_level,
         _ => return ret(NOT_AVAILABLE),
     };
     s.mem.write_u32(out, value)?;

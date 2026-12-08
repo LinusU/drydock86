@@ -207,15 +207,15 @@ pub(super) fn get_render_target_data(s: &mut Session) -> ApiResult {
         Some(Surface::Plain(surface)) if surface.pool == SYSTEM_MEMORY_POOL && !surface.locked => {
             (surface.desc, surface.guest, None)
         }
-        Some(Surface::TextureLevel(texture)) => {
+        Some(Surface::TextureLevel(texture, level)) => {
             let resource = &d.textures[texture];
             let TextureStorage::SystemMemory(desc) = resource.storage else {
                 return ret(INVALID_CALL);
             };
-            if resource.pool != SYSTEM_MEMORY_POOL || resource.lock.is_some() {
+            if resource.pool != SYSTEM_MEMORY_POOL || resource.locks.contains_key(level) {
                 return ret(INVALID_CALL);
             }
-            (desc, resource.guest.unwrap(), Some(*texture))
+            (desc.mip_level(*level), resource.guest_level(*level).unwrap(), (*level == 0).then_some(*texture))
         }
         _ => return ret(INVALID_CALL),
     };
