@@ -28,6 +28,8 @@ const NOT_AVAILABLE: u32 = 0x8876_086a;
 const MAX_VERTEX_STREAMS: usize = 16;
 const SOFTWARE_VERTEX_PROCESSING: u32 = 0x20;
 const CLIPPING: u32 = 136;
+const SCISSOR_ENABLE: u32 = 174;
+const SRGB_WRITE: u32 = 194;
 
 pub struct Device {
     renderer: d3d9_wgpu::Device,
@@ -257,6 +259,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
     let supported = match (base_usage, resource) {
         (RENDER_TARGET, SURFACE | TEXTURE) => ColorFormat::try_from(format).is_ok(),
         (0, SURFACE) => ColorFormat::try_from(format).is_ok(),
+        (0x40000, TEXTURE | SURFACE) => ColorFormat::try_from(format).is_ok(),
         (0 | DYNAMIC_TEXTURE | 0x20000, TEXTURE) => TextureFormat::try_from(format).is_ok(),
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
         _ => false,
@@ -290,6 +293,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[3] = 0x4000_0000; // D3DCAPS2_CANAUTOGENMIPMAP
     caps[5] = 0x8000_0000; // D3DPRESENT_INTERVAL_IMMEDIATE
     caps[8] = 0x200; // D3DPMISCCAPS_CLIPTLVERTS
+    caps[9] = 0x0100_0000; // D3DPRASTERCAPS_SCISSORTEST
     caps[10] = 0xff; // All eight depth comparison functions.
     caps[11] = 0x7ff; // Source factors from ZERO through SRCALPHASAT.
     caps[12] = 0x3ff; // Destination factors from ZERO through INVDESTCOLOR.
@@ -1422,11 +1426,11 @@ fn clear(s: &mut Session) -> ApiResult {
     if flags == 0 || flags & !7 != 0 {
         return ret(INVALID_CALL);
     }
+    if count == 0 && ptr != 0 {
+        return ret(S_OK);
+    }
     let mut rects = Vec::new();
-    if count != 0 {
-        if ptr == 0 {
-            return ret(INVALID_CALL);
-        }
+    if ptr != 0 {
         let Some(len) = count.checked_mul(16) else {
             return ret(INVALID_CALL);
         };
@@ -1440,7 +1444,7 @@ fn clear(s: &mut Session) -> ApiResult {
             });
         }
     }
-    let rects = (count != 0).then_some(rects.as_slice());
+    let rects = (ptr != 0).then_some(rects.as_slice());
     let renderer = &mut device(s)?.renderer;
     let depth = (flags & 2 != 0).then(|| f32::from_bits(depth));
     let stencil = (flags & 4 != 0).then_some(stencil as u8);
@@ -1483,6 +1487,44 @@ fn set_viewport(s: &mut Session) -> ApiResult {
         max_z: f32::from_bits(s.mem.read_u32(ptr + 20)?),
     };
     status(device(s)?.renderer.set_viewport(vp))
+}
+
+fn get_viewport(s: &mut Session) -> ApiResult {
+    let out = s.arg(1)?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    let vp = device(s)?.renderer.viewport();
+    for (i, value) in [vp.x, vp.y, vp.width, vp.height, vp.min_z.to_bits(), vp.max_z.to_bits()]
+        .into_iter()
+        .enumerate()
+    {
+        s.mem.write_u32(out + i as u32 * 4, value)?;
+    }
+    ret(S_OK)
+}
+
+fn set_scissor_rect(s: &mut Session) -> ApiResult {
+    let ptr = s.arg(1)?;
+    if ptr == 0 {
+        return ret(INVALID_CALL);
+    }
+    let bytes = s.mem.slice(ptr, 16)?;
+    let at = |i| i32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+    let rect = Rect { left: at(0), top: at(4), right: at(8), bottom: at(12) };
+    status(device(s)?.renderer.set_scissor_rect(rect))
+}
+
+fn get_scissor_rect(s: &mut Session) -> ApiResult {
+    let out = s.arg(1)?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    let rect = device(s)?.renderer.scissor_rect();
+    for (i, value) in [rect.left, rect.top, rect.right, rect.bottom].into_iter().enumerate() {
+        s.mem.write_u32(out + i as u32 * 4, value as u32)?;
+    }
+    ret(S_OK)
 }
 
 fn set_transform(s: &mut Session) -> ApiResult {
@@ -1528,6 +1570,8 @@ fn set_render_state(s: &mut Session) -> ApiResult {
             }
             d.clipping = value;
         }
+        (SCISSOR_ENABLE, _) => r.set_scissor_enable(value != 0),
+        (SRGB_WRITE, _) => r.set_srgb_write(value != 0),
         (137, _) => r.set_lighting(value != 0),
         (7, 0 | 1) => r.set_depth_enable(value != 0),
         (14, _) => r.set_depth_write(value != 0),
@@ -1778,7 +1822,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetTransform", 3, unsupported),
         export!("MultiplyTransform", 3, unsupported),
         export!("SetViewport", 2, set_viewport),
-        export!("GetViewport", 2, unsupported),
+        export!("GetViewport", 2, get_viewport),
         export!("SetMaterial", 2, vertex_state::set_material),
         export!("GetMaterial", 2, vertex_state::get_material),
         export!("SetLight", 3, unsupported),
@@ -1805,8 +1849,8 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetPaletteEntries", 3, unsupported),
         export!("SetCurrentTexturePalette", 2, unsupported),
         export!("GetCurrentTexturePalette", 2, unsupported),
-        export!("SetScissorRect", 2, unsupported),
-        export!("GetScissorRect", 2, unsupported),
+        export!("SetScissorRect", 2, set_scissor_rect),
+        export!("GetScissorRect", 2, get_scissor_rect),
         export!("SetSoftwareVertexProcessing", 2, unsupported),
         unhandled!("GetSoftwareVertexProcessing", 1),
         export!("SetNPatchMode", 2, unsupported),
