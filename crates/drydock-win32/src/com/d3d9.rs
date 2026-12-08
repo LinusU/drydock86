@@ -256,6 +256,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[15] = 0x5; // Perspective-correct textures and texture alpha.
     caps[16] = 0x0300_0300; // Point and linear minification and magnification.
     caps[19] = 0x17; // Wrap, mirror, clamp and independent U/V addressing.
+    caps[34] = 0x1ff; // All eight stencil operations and two-sided stencil.
     if let Ok(renderer) = s.renderer() {
         let limits = renderer.gpu.device.limits();
         let texture_size = limits.max_texture_dimension_2d;
@@ -1173,7 +1174,8 @@ fn available_texture_memory(s: &mut Session) -> ApiResult {
     };
     let depth_bytes = |surface: &DepthSurface| {
         let desc = surface.desc();
-        u64::from(desc.width) * u64::from(desc.height) * 2
+        let bytes = if desc.format.has_stencil() { 4 } else { 2 };
+        u64::from(desc.width) * u64::from(desc.height) * bytes
     };
     let back = d.renderer.back_buffer();
     let depth = d.renderer.depth_surface();
@@ -1233,8 +1235,8 @@ fn end_scene(s: &mut Session) -> ApiResult {
 }
 
 fn clear(s: &mut Session) -> ApiResult {
-    let [_, count, ptr, flags, color, depth, _] = s.args::<7>()?;
-    if flags == 0 || flags & !3 != 0 {
+    let [_, count, ptr, flags, color, depth, stencil] = s.args::<7>()?;
+    if flags == 0 || flags & !7 != 0 {
         return ret(INVALID_CALL);
     }
     let mut rects = Vec::new();
@@ -1257,8 +1259,10 @@ fn clear(s: &mut Session) -> ApiResult {
     }
     let rects = (count != 0).then_some(rects.as_slice());
     let renderer = &mut device(s)?.renderer;
-    if flags & 2 != 0
-        && let Err(err) = renderer.clear_depth(f32::from_bits(depth), rects)
+    let depth = (flags & 2 != 0).then(|| f32::from_bits(depth));
+    let stencil = (flags & 4 != 0).then_some(stencil as u8);
+    if flags & 6 != 0
+        && let Err(err) = renderer.clear_depth_stencil(depth, stencil, rects)
     {
         return status(Err(err));
     }

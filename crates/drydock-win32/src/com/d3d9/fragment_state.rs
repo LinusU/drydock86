@@ -3,7 +3,7 @@
 use super::*;
 use d3d9_wgpu::{
     AddressMode, AlphaTest, BlendFactor, BlendOperation, BlendState, Filter, SamplerState, StageArgument, StageOp,
-    TextureStageState,
+    StencilFace, StencilOp, StencilState, TextureStageState,
 };
 
 #[derive(Default)]
@@ -12,6 +12,7 @@ pub(super) struct State {
     alpha: AlphaTest,
     blend_enabled: bool,
     blend: BlendState,
+    stencil: Stencil,
     stage: TextureStageState,
     sampler: SamplerState,
     mip_filter: u32,
@@ -24,6 +25,12 @@ impl State {
         state: u32,
         value: u32,
     ) -> Option<d3d9_wgpu::Result<()>> {
+        if let Some(result) = self.stencil.set(state, value) {
+            if result.is_ok() {
+                renderer.set_stencil_state(self.stencil.renderer_state());
+            }
+            return Some(result);
+        }
         let result = match state {
             15 => {
                 self.alpha_enabled = value != 0;
@@ -57,6 +64,80 @@ impl State {
     }
 }
 
+struct Stencil {
+    enabled: bool,
+    two_sided: bool,
+    clockwise: StencilFace,
+    counterclockwise: StencilFace,
+    reference: u32,
+    read_mask: u32,
+    write_mask: u32,
+}
+
+impl Default for Stencil {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            two_sided: false,
+            clockwise: StencilFace::default(),
+            counterclockwise: StencilFace::default(),
+            reference: 0,
+            read_mask: u32::MAX,
+            write_mask: u32::MAX,
+        }
+    }
+}
+
+impl Stencil {
+    fn renderer_state(&self) -> Option<StencilState> {
+        self.enabled.then_some(StencilState {
+            clockwise: self.clockwise,
+            counterclockwise: self.two_sided.then_some(self.counterclockwise),
+            reference: self.reference as u8,
+            read_mask: self.read_mask as u8,
+            write_mask: self.write_mask as u8,
+        })
+    }
+
+    fn set(&mut self, state: u32, value: u32) -> Option<d3d9_wgpu::Result<()>> {
+        Some(match state {
+            52 => Ok(self.enabled = value != 0),
+            53 => StencilOp::try_from(value).map(|op| self.clockwise.fail = op),
+            54 => StencilOp::try_from(value).map(|op| self.clockwise.depth_fail = op),
+            55 => StencilOp::try_from(value).map(|op| self.clockwise.pass = op),
+            56 => CompareFunc::try_from(value).map(|compare| self.clockwise.compare = compare),
+            57 => Ok(self.reference = value),
+            58 => Ok(self.read_mask = value),
+            59 => Ok(self.write_mask = value),
+            185 => Ok(self.two_sided = value != 0),
+            186 => StencilOp::try_from(value).map(|op| self.counterclockwise.fail = op),
+            187 => StencilOp::try_from(value).map(|op| self.counterclockwise.depth_fail = op),
+            188 => StencilOp::try_from(value).map(|op| self.counterclockwise.pass = op),
+            189 => CompareFunc::try_from(value).map(|compare| self.counterclockwise.compare = compare),
+            _ => return None,
+        })
+    }
+
+    fn get(&self, state: u32) -> Option<u32> {
+        Some(match state {
+            52 => u32::from(self.enabled),
+            53 => self.clockwise.fail as u32,
+            54 => self.clockwise.depth_fail as u32,
+            55 => self.clockwise.pass as u32,
+            56 => self.clockwise.compare as u32,
+            57 => self.reference,
+            58 => self.read_mask,
+            59 => self.write_mask,
+            185 => u32::from(self.two_sided),
+            186 => self.counterclockwise.fail as u32,
+            187 => self.counterclockwise.depth_fail as u32,
+            188 => self.counterclockwise.pass as u32,
+            189 => self.counterclockwise.compare as u32,
+            _ => return None,
+        })
+    }
+}
+
 pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
     let [_, state, out] = s.args::<3>()?;
     if out == 0 {
@@ -72,7 +153,11 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         25 => state_data.alpha.compare as u32,
         27 => u32::from(state_data.blend_enabled),
         171 => state_data.blend.operation as u32,
-        _ => match super::vertex_state::render_state(&d.renderer, state) {
+        _ => match state_data
+            .stencil
+            .get(state)
+            .or_else(|| super::vertex_state::render_state(&d.renderer, state))
+        {
             Some(value) => value,
             None => return ret(NOT_AVAILABLE),
         },
@@ -107,6 +192,7 @@ fn stage_argument(value: u32) -> d3d9_wgpu::Result<StageArgument> {
         0 => Ok(StageArgument::Diffuse),
         1 => Ok(StageArgument::Current),
         2 => Ok(StageArgument::Texture),
+        3 => Ok(StageArgument::TextureFactor),
         _ => Err(d3d9_wgpu::Error::Unsupported("texture stage argument")),
     }
 }
@@ -116,6 +202,7 @@ fn stage_arg_bits(value: StageArgument) -> u32 {
         StageArgument::Diffuse => 0,
         StageArgument::Current => 1,
         StageArgument::Texture => 2,
+        StageArgument::TextureFactor => 3,
     }
 }
 
