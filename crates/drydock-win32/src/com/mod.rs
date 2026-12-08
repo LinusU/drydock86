@@ -249,25 +249,43 @@ impl Session {
     }
 
     pub fn com_addref(&mut self, id: u32) -> u32 {
-        match self.com_obj_mut(id) {
-            Some(o) => {
-                o.refs += 1;
-                o.refs
-            }
-            None => 0,
+        let Some(o) = self.com_obj_mut(id) else {
+            return 0;
+        };
+        let owner = match o.kind {
+            ComKind::D3D9Buffer { device, .. } if o.refs == 0 => Some(device),
+            _ => None,
+        };
+        o.refs += 1;
+        let refs = o.refs;
+        if let Some(owner) = owner {
+            self.com_addref(owner);
         }
+        refs
     }
 
     pub fn com_release(&mut self, id: u32) -> u32 {
         let Some(o) = self.com_obj_mut(id) else {
             return 0;
         };
-        o.refs = o.refs.saturating_sub(1);
-        let r = o.refs;
-        if r == 0 {
+        if o.refs == 0 {
+            return 0;
+        }
+        o.refs -= 1;
+        if o.refs != 0 {
+            return o.refs;
+        }
+        if let ComKind::D3D9Buffer { device, .. } = o.kind {
+            // Device bindings keep the buffer alive internally, without
+            // keeping an application reference or retaining its owner.
+            if !d3d9::buffer_is_bound(self, device, id) {
+                self.com_destroy(id);
+            }
+            self.com_release(device);
+        } else {
             self.com_destroy(id);
         }
-        r
+        0
     }
 
     fn com_destroy(&mut self, id: u32) {

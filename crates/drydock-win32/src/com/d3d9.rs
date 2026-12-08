@@ -461,6 +461,13 @@ fn create_device(s: &mut Session) -> ApiResult {
 }
 
 pub fn destroy_device(s: &mut Session, id: u32, parent: u32) {
+    if let Some(d) = s.host.d3d9_devices.get(&id) {
+        let retained: Vec<_> = d.buffers.keys().copied().collect();
+        for buffer in retained {
+            debug_assert!(s.com_obj(buffer).is_some_and(|object| object.refs == 0));
+            s.com_destroy(buffer);
+        }
+    }
     if let Some(front) = s.host.d3d9_devices.remove(&id).and_then(|d| d.front) {
         if s.display.front == front {
             s.display.front = 0;
@@ -1100,7 +1107,21 @@ pub fn destroy_buffer(s: &mut Session, id: u32, owner: u32) {
     if let Some(buffer) = s.host.d3d9_devices.get_mut(&owner).and_then(|d| d.buffers.remove(&id)) {
         s.heaps.free(s.process.sys_heap, buffer.guest);
     }
-    s.com_release(owner);
+}
+
+pub(super) fn buffer_is_bound(s: &Session, owner: u32, id: u32) -> bool {
+    s.host.d3d9_devices.get(&owner).is_some_and(|d| {
+        d.index_id == Some(id) || d.streams.iter().flatten().any(|binding| binding.id == id)
+    })
+}
+
+fn reap_unbound_buffer(s: &mut Session, owner: u32, id: Option<u32>) {
+    if let Some(id) = id
+        && s.com_obj(id).is_some_and(|object| object.refs == 0)
+        && !buffer_is_bound(s, owner, id)
+    {
+        s.com_destroy(id);
+    }
 }
 
 fn this_buffer(s: &Session) -> Result<(u32, u32), ApiError> {
@@ -1216,6 +1237,7 @@ fn buffer_desc(s: &mut Session) -> ApiResult {
 
 fn set_stream_source(s: &mut Session) -> ApiResult {
     let [_, stream, ptr, offset, stride] = s.args::<5>()?;
+    let owner = s.this_obj()?;
     let id = s.obj_of(ptr);
     let d = device(s)?;
     let buffer = match id.and_then(|id| d.buffers.get(&id)).map(|b| &b.raw) {
@@ -1225,7 +1247,8 @@ fn set_stream_source(s: &mut Session) -> ApiResult {
     };
     let result = d.renderer.set_stream_source(stream, buffer, u64::from(offset), stride);
     if result.is_ok() {
-        d.streams[stream as usize] = id.map(|id| StreamBinding { id, offset, stride });
+        let previous = std::mem::replace(&mut d.streams[stream as usize], id.map(|id| StreamBinding { id, offset, stride }));
+        reap_unbound_buffer(s, owner, previous.map(|binding| binding.id));
     }
     status(result)
 }
@@ -1251,6 +1274,7 @@ fn get_stream_source(s: &mut Session) -> ApiResult {
 
 fn set_indices(s: &mut Session) -> ApiResult {
     let [_, ptr] = s.args::<2>()?;
+    let owner = s.this_obj()?;
     let id = s.obj_of(ptr);
     let d = device(s)?;
     let buffer = match id.and_then(|id| d.buffers.get(&id)).map(|b| &b.raw) {
@@ -1260,7 +1284,8 @@ fn set_indices(s: &mut Session) -> ApiResult {
     };
     let result = d.renderer.set_indices(buffer);
     if result.is_ok() {
-        d.index_id = id;
+        let previous = std::mem::replace(&mut d.index_id, id);
+        reap_unbound_buffer(s, owner, previous);
     }
     status(result)
 }
@@ -1342,9 +1367,10 @@ fn draw_indexed_primitive(s: &mut Session) -> ApiResult {
     let owner = s.this_obj()?;
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     if d.in_scene && count != 0 {
-        let (Some(first_vertex), Some(end_vertex)) = (min.checked_add_signed(base), end.checked_add_signed(base)) else {
-            return ret(INVALID_CALL);
-        };
+        // A declared range may extend past the actual indexed vertices.
+        // Clip the upload hint and let the renderer validate actual indices.
+        let first_vertex = min.saturating_add_signed(base);
+        let end_vertex = end.saturating_add_signed(base);
         if let Some(buffer) = d.index_id.and_then(|id| d.buffers.get(&id))
             && let BufferType::Index(raw) = &buffer.raw
         {
@@ -1674,7 +1700,9 @@ fn draw_primitive_up(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let bytes = s.mem.read_vec(ptr, len)?;
+    let owner = s.this_obj()?;
     let d = device(s)?;
+    let previous = d.streams[0].map(|binding| binding.id);
     let r = &mut d.renderer;
     let result = (|| {
         let buffer = r.create_vertex_buffer(u64::from(len))?;
@@ -1685,18 +1713,24 @@ fn draw_primitive_up(s: &mut Session) -> ApiResult {
         d.streams[0] = None;
         draw
     })();
+    reap_unbound_buffer(s, owner, previous);
     status(result)
 }
 
 fn draw_indexed_primitive_up(s: &mut Session) -> ApiResult {
     let [_, kind, min, vertices, count, index_ptr, format, vertex_ptr, stride] = s.args::<9>()?;
+    let owner = s.this_obj()?;
     let d = device(s)?;
     // The UP call clears the guest-visible bindings even on rejected draws.
-    d.streams[0] = None;
-    d.index_id = None;
-    if let Err(err) = clear_indexed_up_bindings(&mut d.renderer) {
+    let stream = d.streams[0].take().map(|binding| binding.id);
+    let indices = d.index_id.take();
+    let cleanup = clear_indexed_up_bindings(&mut d.renderer);
+    reap_unbound_buffer(s, owner, stream);
+    reap_unbound_buffer(s, owner, indices);
+    if let Err(err) = cleanup {
         return status(Err(err));
     }
+    let d = device(s)?;
     let caps = d.renderer.capabilities();
     let (Ok(kind), Ok(format)) = (PrimitiveType::try_from(kind), IndexFormat::try_from(format)) else {
         return ret(INVALID_CALL);
