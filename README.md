@@ -32,10 +32,11 @@ cargo build --release
 The binary is `target/release/drydock`.
 
 The Direct3D 9 adapter uses the standalone `d3d9-wgpu` crate from a
-sibling checkout named `d3d9-wgpu`. It currently supports windowed, single-sample
-device creation without a depth buffer, color clears, and fixed-function
-`DrawPrimitiveUP` rendering. Restoring a checkpoint containing an active D3D9
-device is unsupported. See that crate's dependency license audit before distributing
+sibling checkout named `d3d9-wgpu`. It supports windowed, single-sample devices,
+D16 and D24S8 depth surfaces, stencil testing and clears, and fixed-function
+rendering. `GetRenderTargetData` copies an A8R8G8B8 or X8R8G8B8 render target
+into a matching system-memory offscreen surface or texture level. Restoring a
+checkpoint containing an active D3D9 device is unsupported. See that crate's dependency license audit before distributing
 a combined build.
 
 ## Running a program

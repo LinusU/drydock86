@@ -1,12 +1,12 @@
 //! CPU texture levels and transfers to sampled GPU resources.
 
 use super::*;
+use drydock_core::mem::AddressSpace;
 
 const DEFAULT_POOL: u32 = 0;
 const MANAGED_POOL: u32 = 1;
-const SYSTEM_MEMORY_POOL: u32 = 2;
 const NO_DIRTY_UPDATE: u32 = 0x8000;
-const NO_SYS_LOCK: u32 = 0x800;
+pub(super) const NO_SYS_LOCK: u32 = 0x800;
 
 pub(super) struct TextureLock {
     rect: Rect,
@@ -17,7 +17,7 @@ pub(super) struct Layout {
     block_width: u32,
     block_height: u32,
     block_bytes: u32,
-    pitch: u32,
+    pub(super) pitch: u32,
     rows: u32,
 }
 
@@ -26,7 +26,7 @@ impl Layout {
         self.pitch.checked_mul(self.rows)
     }
 
-    fn offset(&self, x: i32, y: i32) -> u32 {
+    pub(super) fn offset(&self, x: i32, y: i32) -> u32 {
         y as u32 / self.block_height * self.pitch + x as u32 / self.block_width * self.block_bytes
     }
 
@@ -59,11 +59,15 @@ pub(super) fn full_rect(desc: TextureDesc<TextureFormat>) -> Rect {
     }
 }
 
-fn read_rect(s: &Session, ptr: u32, desc: TextureDesc<TextureFormat>) -> Result<Option<Rect>, ApiError> {
+pub(super) fn read_rect(
+    mem: &AddressSpace,
+    ptr: u32,
+    desc: TextureDesc<TextureFormat>,
+) -> Result<Option<Rect>, ApiError> {
     if ptr == 0 {
         return Ok(Some(full_rect(desc)));
     }
-    let bytes = s.mem.slice(ptr, 16)?;
+    let bytes = mem.slice(ptr, 16)?;
     let at = |i| i32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
     let rect = Rect {
         left: at(0),
@@ -95,7 +99,7 @@ pub(super) fn lock_texture_level(s: &mut Session, owner: u32, id: u32, out: u32,
     }
     let desc = resource.desc();
     let layout = layout(desc);
-    let Some(rect) = read_rect(s, rect, desc)? else {
+    let Some(rect) = read_rect(&s.mem, rect, desc)? else {
         return ret(INVALID_CALL);
     };
     if !layout.aligned(rect, desc) {
@@ -151,7 +155,7 @@ pub(super) fn unlock_texture_level(s: &mut Session, owner: u32, id: u32) -> ApiR
     ret(S_OK)
 }
 
-fn mark_dirty(resource: &mut TextureResource, rect: Rect) {
+pub(super) fn mark_dirty(resource: &mut TextureResource, rect: Rect) {
     let full = full_rect(resource.desc());
     if rect == full {
         resource.dirty.clear();
@@ -169,7 +173,7 @@ pub(super) fn add_dirty_rect(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let desc = resource.desc();
-    let Some(mut rect) = read_rect(s, ptr, desc)? else {
+    let Some(mut rect) = read_rect(&s.mem, ptr, desc)? else {
         return ret(INVALID_CALL);
     };
     // GPU-managed levels are uploaded at unlock. System-memory levels are
@@ -273,7 +277,7 @@ pub(super) fn update_surface(s: &mut Session) -> ApiResult {
     let Some((from, to)) = transfer_pair(device, *source, *destination) else {
         return ret(INVALID_CALL);
     };
-    let Some(rect) = read_rect(s, rect, from.desc())? else {
+    let Some(rect) = read_rect(&s.mem, rect, from.desc())? else {
         return ret(INVALID_CALL);
     };
     let (x, y) = if point == 0 {

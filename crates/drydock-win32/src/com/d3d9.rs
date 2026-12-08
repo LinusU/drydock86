@@ -2,6 +2,7 @@
 pub(super) mod declaration;
 pub(super) mod shader;
 mod fragment_state;
+mod surface_readback;
 mod texture_transfer;
 mod vertex_state;
 
@@ -96,6 +97,7 @@ enum Surface {
     Color(RenderTarget),
     Depth(DepthSurface),
     TextureLevel(u32),
+    Plain(surface_readback::PlainSurface),
 }
 
 impl Surface {
@@ -210,6 +212,7 @@ const RENDER_TARGET: u32 = 1;
 const DEPTH_STENCIL: u32 = 2;
 const TEXTURE: u32 = 3;
 const SURFACE: u32 = 1;
+const SYSTEM_MEMORY_POOL: u32 = 2;
 
 fn check_device_format(s: &mut Session) -> ApiResult {
     let [_, adapter, kind, display, usage, resource, format] = s.args::<7>()?;
@@ -218,6 +221,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
     }
     let supported = match (usage, resource) {
         (RENDER_TARGET, SURFACE | TEXTURE) => ColorFormat::try_from(format).is_ok(),
+        (0, SURFACE) => ColorFormat::try_from(format).is_ok(),
         (0 | 0x20000, TEXTURE) => TextureFormat::try_from(format).is_ok(),
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
         _ => false,
@@ -448,8 +452,10 @@ pub fn destroy_texture(s: &mut Session, id: u32, device: u32) {
 }
 
 pub fn destroy_surface(s: &mut Session, id: u32, device: u32, texture: Option<u32>) {
-    if let Some(d) = s.host.d3d9_devices.get_mut(&device) {
-        d.surfaces.remove(&id);
+    if let Some(d) = s.host.d3d9_devices.get_mut(&device)
+        && let Some(Surface::Plain(surface)) = d.surfaces.remove(&id)
+    {
+        s.heaps.free(s.process.sys_heap, surface.guest);
     }
     s.com_release(texture.unwrap_or(device));
 }
@@ -547,7 +553,7 @@ fn out_surface(s: &mut Session, out: u32, owner: u32, surface: Surface) -> ApiRe
                     .is_some_and(|rt| rt.as_wgpu_texture() == color.as_wgpu_texture())
             })
             .map(|(&id, _)| id),
-        Surface::Depth(_) => None,
+        Surface::Depth(_) | Surface::Plain(_) => None,
         Surface::TextureLevel(texture) => Some(*texture),
     };
     let id = s.com_new(ComKind::D3D9Surface { device: owner, texture });
@@ -607,26 +613,26 @@ fn unlock_texture(s: &mut Session) -> ApiResult {
 fn lock_surface(s: &mut Session) -> ApiResult {
     let [_, out, rect, flags] = s.args::<4>()?;
     let id = s.this_obj()?;
-    let Some(ComKind::D3D9Surface {
-        device,
-        texture: Some(texture),
-    }) = s.com_obj(id).map(|o| &o.kind)
-    else {
+    let Some(ComKind::D3D9Surface { device, texture }) = s.com_obj(id).map(|o| &o.kind) else {
         return ret(INVALID_CALL);
     };
-    texture_transfer::lock_texture_level(s, *device, *texture, out, rect, flags)
+    if let Some(texture) = texture {
+        texture_transfer::lock_texture_level(s, *device, *texture, out, rect, flags)
+    } else {
+        surface_readback::lock(s, *device, id, out, rect, flags)
+    }
 }
 
 fn unlock_surface(s: &mut Session) -> ApiResult {
     let id = s.this_obj()?;
-    let Some(ComKind::D3D9Surface {
-        device,
-        texture: Some(texture),
-    }) = s.com_obj(id).map(|o| &o.kind)
-    else {
+    let Some(ComKind::D3D9Surface { device, texture }) = s.com_obj(id).map(|o| &o.kind) else {
         return ret(INVALID_CALL);
     };
-    texture_transfer::unlock_texture_level(s, *device, *texture)
+    if let Some(texture) = texture {
+        texture_transfer::unlock_texture_level(s, *device, *texture)
+    } else {
+        surface_readback::unlock(s, *device, id)
+    }
 }
 
 fn create_render_target(s: &mut Session) -> ApiResult {
@@ -796,6 +802,18 @@ fn get_surface_desc(s: &mut Session) -> ApiResult {
             (desc.format as u32, DEPTH_STENCIL, desc.width, desc.height)
         }
         Surface::TextureLevel(texture) => return write_texture_desc(s, owner, *texture, out),
+        Surface::Plain(surface) => {
+            let desc = surface.desc;
+            return surface_desc(
+                s,
+                out,
+                desc.format as u32,
+                0,
+                SYSTEM_MEMORY_POOL,
+                desc.width,
+                desc.height,
+            );
+        }
     };
     surface_desc(s, out, format, usage, 0, width, height)
 }
@@ -1502,11 +1520,11 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("CreateDepthStencilSurface", 9, create_depth_surface),
         export!("UpdateSurface", 5, texture_transfer::update_surface),
         export!("UpdateTexture", 3, texture_transfer::update_texture),
-        export!("GetRenderTargetData", 3, unsupported),
+        export!("GetRenderTargetData", 3, surface_readback::get_render_target_data),
         export!("GetFrontBufferData", 3, unsupported),
         export!("StretchRect", 6, unsupported),
         export!("ColorFill", 4, unsupported),
-        export!("CreateOffscreenPlainSurface", 7, unsupported),
+        export!("CreateOffscreenPlainSurface", 7, surface_readback::create),
         export!("SetRenderTarget", 3, set_render_target),
         export!("GetRenderTarget", 3, get_render_target),
         export!("SetDepthStencilSurface", 2, set_depth_surface),
