@@ -48,6 +48,10 @@ pub(super) fn set_render_state(
 ) -> Option<d3d9_wgpu::Result<()>> {
     let mut lighting = renderer.lighting_state();
     match state {
+        29 => {
+            renderer.set_specular_enable(value != 0);
+            return Some(Ok(()));
+        }
         139 => lighting.ambient_light = Color(value),
         141 => lighting.sources.color_vertex = value != 0,
         145..=148 => {
@@ -71,6 +75,7 @@ pub(super) fn set_render_state(
 pub(super) fn render_state(renderer: &d3d9_wgpu::Device, state: u32) -> Option<u32> {
     let lighting = renderer.lighting_state();
     match state {
+        29 => Some(u32::from(renderer.specular_enabled())),
         139 => Some(lighting.ambient_light.0),
         141 => Some(u32::from(lighting.sources.color_vertex)),
         145 => Some(lighting.sources.diffuse as u32),

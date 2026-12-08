@@ -75,17 +75,17 @@ fn as_fvf(elements: &[[u8; 8]]) -> Option<Fvf> {
         if stream_low != 0
             || stream_high != 0
             || method != 0
-            || index != 0
             || u16::from_le_bytes([off_low, off_high]) != offset
         {
             return None;
         }
-        let (next, bits, width) = match (ty, usage) {
-            (2, 0) => (0, Fvf::XYZ, 12),
-            (3, 9) => (0, Fvf::XYZRHW, 16),
-            (2, 3) => (1, Fvf::NORMAL, 12),
-            (4, 10) => (2, Fvf::DIFFUSE, 4),
-            (1, 5) => (3, Fvf::TEX1, 8),
+        let (next, bits, width) = match (ty, usage, index) {
+            (2, 0, 0) => (0, Fvf::XYZ, 12),
+            (3, 9, 0) => (0, Fvf::XYZRHW, 16),
+            (2, 3, 0) => (1, Fvf::NORMAL, 12),
+            (4, 10, 0) => (2, Fvf::DIFFUSE, 4),
+            (4, 10, 1) => (3, Fvf::SPECULAR, 4),
+            (1, 5, 0) => (4, Fvf::TEX1, 8),
             _ => return None,
         };
         if order.is_some_and(|order| next <= order) {

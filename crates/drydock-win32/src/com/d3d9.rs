@@ -324,7 +324,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[38] = MAX_TEXTURE_STAGES as u32; // MaxSimultaneousTextures
     caps[53] = 0x10; // D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES
     caps[58] = 1; // NumberOfAdaptersInGroup
-    caps[59] = 3; // UBYTE4 and UBYTE4N vertex declaration formats.
+    caps[59] = 0x23; // UBYTE4, UBYTE4N and USHORT4N vertex declaration formats.
     caps[61] = 0x0300_0300; // Point and linear StretchRect filtering.
     caps[60] = 1; // NumSimultaneousRTs
     for (i, value) in caps.into_iter().enumerate() {
@@ -1734,11 +1734,11 @@ fn draw_primitive_up(s: &mut Session) -> ApiResult {
     };
     let (kind, len) = len;
     let d = device(s)?;
-    if (1..d.renderer.capabilities().vertex_streams).any(|stream| d.renderer.uses_vertex_stream(stream)) {
-        return ret(INVALID_CALL);
+    if let Err(err) = d.renderer.check_primitive_up_streams() {
+        return status(Err(err));
     }
     if count == 0 {
-        return status(device(s)?.renderer.draw_primitive(kind, 0, 0));
+        return status(d.renderer.draw_primitive_up(kind, 0));
     }
     if ptr == 0 || stride == 0 || stride > device(s)?.renderer.capabilities().max_stream_stride {
         return ret(INVALID_CALL);
@@ -1752,7 +1752,7 @@ fn draw_primitive_up(s: &mut Session) -> ApiResult {
         let buffer = r.create_vertex_buffer(u64::from(len))?;
         r.write_vertex_buffer(&buffer, 0, &bytes)?;
         r.set_stream_source(0, Some(&buffer), 0, stride)?;
-        let draw = r.draw_primitive(kind, 0, count);
+        let draw = r.draw_primitive_up(kind, count);
         r.set_stream_source(0, None, 0, 0)?;
         d.streams[0] = None;
         draw
