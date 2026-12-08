@@ -2,7 +2,7 @@
 
 use super::*;
 use d3d9_wgpu::{
-    AddressMode, AlphaTest, BlendFactor, BlendOperation, BlendState, Filter, SamplerState, StageArgument, StageOp,
+    AddressMode, AlphaTest, BlendFactor, BlendOperation, BlendState, Filter, FogMode, FogState, SamplerState, StageArgument, StageOp,
     StencilFace, StencilOp, StencilState, TextureCoordinateSource, TextureStageState, TextureTransform, MAX_TEXTURE_STAGES,
 };
 
@@ -15,6 +15,7 @@ pub(super) struct State {
     stages: [Stage; MAX_TEXTURE_STAGES],
     texture_factor: Option<u32>,
     color_writes: Option<u32>,
+    shade_mode: u32,
 }
 
 struct Stage {
@@ -58,6 +59,7 @@ impl Default for State {
             stages: std::array::from_fn(Stage::new),
             texture_factor: None,
             color_writes: None,
+            shade_mode: 2,
         }
     }
 }
@@ -75,7 +77,22 @@ impl State {
             }
             return Some(result);
         }
+        let mut fog = renderer.fog_state();
+        if let Some(result) = set_fog_state(&mut fog, state, value) {
+            if result.is_ok() {
+                renderer.set_fog_state(fog);
+            }
+            return Some(result);
+        }
         let result = match state {
+            9 => {
+                if !matches!(value, 1..=3) {
+                    return Some(Err(d3d9_wgpu::Error::InvalidCall("shade mode")));
+                }
+                self.shade_mode = value;
+                renderer.set_flat_shading(value == 1);
+                return Some(Ok(()));
+            }
             15 => {
                 self.alpha_enabled = value != 0;
                 Ok(())
@@ -116,6 +133,34 @@ impl State {
         }
         Some(result)
     }
+}
+
+fn set_fog_state(fog: &mut FogState, state: u32, value: u32) -> Option<d3d9_wgpu::Result<()>> {
+    Some(match state {
+        28 => Ok(fog.enabled = value != 0),
+        34 => Ok(fog.color = Color(value)),
+        35 => FogMode::try_from(value).map(|mode| fog.table_mode = mode),
+        36 => Ok(fog.start = f32::from_bits(value)),
+        37 => Ok(fog.end = f32::from_bits(value)),
+        38 => Ok(fog.density = f32::from_bits(value)),
+        48 => Ok(fog.range = value != 0),
+        140 => FogMode::try_from(value).map(|mode| fog.vertex_mode = mode),
+        _ => return None,
+    })
+}
+
+fn fog_state(fog: FogState, state: u32) -> Option<u32> {
+    Some(match state {
+        28 => u32::from(fog.enabled),
+        34 => fog.color.0,
+        35 => fog.table_mode as u32,
+        36 => fog.start.to_bits(),
+        37 => fog.end.to_bits(),
+        38 => fog.density.to_bits(),
+        48 => u32::from(fog.range),
+        140 => fog.vertex_mode as u32,
+        _ => return None,
+    })
 }
 
 struct Stencil {
@@ -200,6 +245,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
     let d = device(s)?;
     let state_data = &d.fragment_state;
     let value = match state {
+        9 => state_data.shade_mode,
         15 => u32::from(state_data.alpha_enabled),
         19 => state_data.blend.source as u32,
         20 => state_data.blend.destination as u32,
@@ -215,6 +261,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         _ => match state_data
             .stencil
             .get(state)
+            .or_else(|| fog_state(d.renderer.fog_state(), state))
             .or_else(|| super::vertex_state::render_state(&d.renderer, state))
         {
             Some(value) => value,

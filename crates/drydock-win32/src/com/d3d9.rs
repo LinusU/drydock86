@@ -302,7 +302,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[3] = 0x4000_0000; // D3DCAPS2_CANAUTOGENMIPMAP
     caps[5] = 0x8000_0000; // D3DPRESENT_INTERVAL_IMMEDIATE
     caps[8] = 0x200; // D3DPMISCCAPS_CLIPTLVERTS
-    caps[9] = 0x0100_0000; // D3DPRASTERCAPS_SCISSORTEST
+    caps[9] = 0x0131_0180; // Scissor, vertex, table, range, W and Z fog.
     caps[10] = 0xff; // All eight depth comparison functions.
     caps[11] = 0x7ff; // Source factors from ZERO through SRCALPHASAT.
     caps[12] = 0x3ff; // Destination factors from ZERO through INVDESTCOLOR.
@@ -1837,7 +1837,6 @@ fn set_render_state(s: &mut Session) -> ApiResult {
             Ok(compare) => r.set_depth_compare(compare),
             Err(err) => return status(Err(err)),
         },
-        (28, 0) => (), // Fog is disabled.
         _ => return ret(NOT_AVAILABLE),
     }
     ret(S_OK)
