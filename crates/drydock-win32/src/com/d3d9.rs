@@ -18,7 +18,7 @@ use drydock_core::mem::AddressSpace;
 use d3d9_wgpu::{
     Color, ColorFormat, CompareFunc, CullMode, DepthFormat, DepthSurface, DepthSurfaceDesc, Direct3D9, Fvf,
     IndexBuffer, IndexFormat, Matrix, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, TextureDesc, TextureFormat,
-    Transform, VertexBuffer, Viewport,
+    Transform, VertexBuffer, Viewport, MAX_TEXTURE_STAGES,
 };
 
 use super::{
@@ -320,8 +320,8 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
         caps[48] = limits.max_vertex_buffer_array_stride; // MaxStreamStride
     }
     caps[36] = 0x4f; // Disable, SelectArg1/2, Modulate and Add.
-    caps[37] = 1; // MaxTextureBlendStages
-    caps[38] = 1; // MaxSimultaneousTextures
+    caps[37] = MAX_TEXTURE_STAGES as u32; // MaxTextureBlendStages
+    caps[38] = MAX_TEXTURE_STAGES as u32; // MaxSimultaneousTextures
     caps[53] = 0x10; // D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES
     caps[58] = 1; // NumberOfAdaptersInGroup
     caps[59] = 3; // UBYTE4 and UBYTE4N vertex declaration formats.
@@ -854,7 +854,7 @@ fn set_texture(s: &mut Session) -> ApiResult {
     let Some(resource) = id.and_then(|id| d.textures.get_mut(&id)) else {
         return ret(INVALID_CALL);
     };
-    if resource.pool == SYSTEM_MEMORY_POOL && resource.sampling_copy.is_none() && index == 0 {
+    if resource.pool == SYSTEM_MEMORY_POOL && resource.sampling_copy.is_none() && (index as usize) < MAX_TEXTURE_STAGES {
         match texture_transfer::create_sampling_copy(&s.mem, &d.renderer, resource)? {
             ApiRet::Ret(S_OK) => (),
             failure => return Ok(failure),
@@ -1666,6 +1666,7 @@ fn set_transform(s: &mut Session) -> ApiResult {
         2 => Transform::View,
         3 => Transform::Projection,
         16 => Transform::Texture0,
+        17 => Transform::Texture1,
         256 => Transform::World,
         _ => return ret(NOT_AVAILABLE),
     };

@@ -3,17 +3,22 @@
 use super::*;
 use d3d9_wgpu::{
     AddressMode, AlphaTest, BlendFactor, BlendOperation, BlendState, Filter, SamplerState, StageArgument, StageOp,
-    StencilFace, StencilOp, StencilState, TextureCoordinateSource, TextureStageState, TextureTransform,
+    StencilFace, StencilOp, StencilState, TextureCoordinateSource, TextureStageState, TextureTransform, MAX_TEXTURE_STAGES,
 };
 
-#[derive(Default)]
 pub(super) struct State {
     alpha_enabled: bool,
     alpha: AlphaTest,
     blend_enabled: bool,
     blend: BlendState,
     stencil: Stencil,
-    stage: TextureStageState,
+    stages: [Stage; MAX_TEXTURE_STAGES],
+    texture_factor: Option<u32>,
+    color_writes: Option<u32>,
+}
+
+struct Stage {
+    combiner: TextureStageState,
     texcoord_index: u32,
     transform_flags: u32,
     sampler: SamplerState,
@@ -21,10 +26,40 @@ pub(super) struct State {
     max_mip_level: u32,
     srgb_texture: u32,
     address_w: AddressMode,
-    texture_factor: Option<u32>,
-    color_writes: Option<u32>,
     color_arg0: Option<StageArgument>,
     alpha_arg0: Option<StageArgument>,
+}
+
+impl Stage {
+    fn new(index: usize) -> Self {
+        Self {
+            combiner: TextureStageState::for_stage(index),
+            texcoord_index: index as u32,
+            transform_flags: 0,
+            sampler: SamplerState::default(),
+            mip_filter: 0,
+            max_mip_level: 0,
+            srgb_texture: 0,
+            address_w: AddressMode::default(),
+            color_arg0: None,
+            alpha_arg0: None,
+        }
+    }
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            alpha_enabled: false,
+            alpha: AlphaTest::default(),
+            blend_enabled: false,
+            blend: BlendState::default(),
+            stencil: Stencil::default(),
+            stages: std::array::from_fn(Stage::new),
+            texture_factor: None,
+            color_writes: None,
+        }
+    }
 }
 
 impl State {
@@ -213,12 +248,13 @@ fn stage_op_bits(value: StageOp) -> u32 {
 
 pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
     let [_, index, state, value] = s.args::<4>()?;
-    if index != 0 {
+    if index as usize >= MAX_TEXTURE_STAGES {
         // Later fixed-function stages are permanently disabled.
         return ret(if index < 8 && state == 1 && value == 1 { S_OK } else { NOT_AVAILABLE });
     }
     let d = device(s)?;
-    let mut stage = d.fragment_state.stage;
+    let state_data = &mut d.fragment_state.stages[index as usize];
+    let mut stage = state_data.combiner;
     let result = match (state, value) {
         (1, _) => stage_op(value).map(|op| stage.color_op = op),
         (2, _) => StageArgument::try_from(value).map(|arg| stage.color_arg1 = arg),
@@ -226,23 +262,23 @@ pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
         (4, _) => stage_op(value).map(|op| stage.alpha_op = op),
         (5, _) => StageArgument::try_from(value).map(|arg| stage.alpha_arg1 = arg),
         (6, _) => StageArgument::try_from(value).map(|arg| stage.alpha_arg2 = arg),
-        (26, _) => StageArgument::try_from(value).map(|arg| d.fragment_state.color_arg0 = Some(arg)),
-        (27, _) => StageArgument::try_from(value).map(|arg| d.fragment_state.alpha_arg0 = Some(arg)),
+        (26, _) => StageArgument::try_from(value).map(|arg| state_data.color_arg0 = Some(arg)),
+        (27, _) => StageArgument::try_from(value).map(|arg| state_data.alpha_arg0 = Some(arg)),
         (11, _) => {
-            let index = value & 0xffff;
-            if index >= 8 {
+            let coordinate_index = value & 0xffff;
+            if coordinate_index >= 8 {
                 return ret(INVALID_CALL);
             }
             let source = match value >> 16 {
-                0 => TextureCoordinateSource::Vertex(index as u8),
+                0 => TextureCoordinateSource::Vertex(coordinate_index as u8),
                 1 => TextureCoordinateSource::CameraNormal,
                 2 => TextureCoordinateSource::CameraPosition,
                 3 => TextureCoordinateSource::CameraReflection,
                 _ => return ret(NOT_AVAILABLE),
             };
-            let result = d.renderer.set_texture_coordinate_source(source);
+            let result = d.renderer.set_stage_texture_coordinate_source(index, source);
             if result.is_ok() {
-                d.fragment_state.texcoord_index = value;
+                state_data.texcoord_index = value;
             }
             return status(result);
         }
@@ -259,16 +295,18 @@ pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
                 flags if flags & 0x100 != 0 => TextureTransform::Projected,
                 _ => TextureTransform::Disabled,
             };
-            d.renderer.set_texture_transform(transform);
-            d.fragment_state.transform_flags = value;
-            return ret(S_OK);
+            let result = d.renderer.set_stage_texture_transform(index, transform);
+            if result.is_ok() {
+                state_data.transform_flags = value;
+            }
+            return status(result);
         }
         (28, 1) => Ok(()),
         _ => return ret(NOT_AVAILABLE),
     };
     status(result.and_then(|()| {
         d.renderer.set_texture_stage_state(index, stage)?;
-        d.fragment_state.stage = stage;
+        state_data.combiner = stage;
         Ok(())
     }))
 }
@@ -278,11 +316,11 @@ pub(super) fn get_texture_stage_state(s: &mut Session) -> ApiResult {
     if out == 0 {
         return ret(INVALID_CALL);
     }
-    if index != 0 {
+    if index as usize >= MAX_TEXTURE_STAGES {
         return ret(NOT_AVAILABLE);
     }
-    let state_data = &device(s)?.fragment_state;
-    let stage = state_data.stage;
+    let state_data = &device(s)?.fragment_state.stages[index as usize];
+    let stage = state_data.combiner;
     let value = match state {
         1 => stage_op_bits(stage.color_op),
         2 => stage.color_arg1.bits(),
@@ -336,40 +374,41 @@ fn filter_bits(value: Filter) -> u32 {
 pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
     let [_, index, state, value] = s.args::<4>()?;
     let d = device(s)?;
-    if index != 0 {
+    if index as usize >= MAX_TEXTURE_STAGES {
         return ret(NOT_AVAILABLE);
     }
+    let state_data = &mut d.fragment_state.stages[index as usize];
     if state == 11 {
         // Preserve the DWORD for GetSamplerState. Use its low bit for sampling.
         let result = d.renderer.set_srgb_sampling(index, value & 1 != 0);
         if result.is_ok() {
-            d.fragment_state.srgb_texture = value;
+            state_data.srgb_texture = value;
         }
         return status(result);
     }
-    let mut sampler = d.fragment_state.sampler;
+    let mut sampler = state_data.sampler;
     let result = match (state, value) {
         (1, _) => address(value).map(|mode| sampler.address_u = mode),
         (2, _) => address(value).map(|mode| sampler.address_v = mode),
         // The W coordinate is unused by 2D textures, but the sampler state is queryable.
-        (3, _) => address(value).map(|mode| d.fragment_state.address_w = mode),
+        (3, _) => address(value).map(|mode| state_data.address_w = mode),
         (5, _) => filter(value).map(|filter| sampler.mag_filter = filter),
         (6, _) => filter(value).map(|filter| sampler.min_filter = filter),
         (7, 0..=2) => {
-            d.fragment_state.mip_filter = value;
+            state_data.mip_filter = value;
             Ok(())
         }
         (9, _) => {
-            d.fragment_state.max_mip_level = value;
+            state_data.max_mip_level = value;
             Ok(())
         }
         _ => return ret(NOT_AVAILABLE),
     };
     status(result.and_then(|()| {
-        let mip_filter = filter(d.fragment_state.mip_filter).ok();
-        d.renderer.set_mip_sampling(index, mip_filter, d.fragment_state.max_mip_level)?;
+        let mip_filter = filter(state_data.mip_filter).ok();
+        d.renderer.set_mip_sampling(index, mip_filter, state_data.max_mip_level)?;
         d.renderer.set_sampler_state(index, sampler)?;
-        d.fragment_state.sampler = sampler;
+        state_data.sampler = sampler;
         Ok(())
     }))
 }
@@ -379,10 +418,10 @@ pub(super) fn get_sampler_state(s: &mut Session) -> ApiResult {
     if out == 0 {
         return ret(INVALID_CALL);
     }
-    if index != 0 {
+    if index as usize >= MAX_TEXTURE_STAGES {
         return ret(NOT_AVAILABLE);
     }
-    let state_data = &device(s)?.fragment_state;
+    let state_data = &device(s)?.fragment_state.stages[index as usize];
     let value = match state {
         1 => address_bits(state_data.sampler.address_u),
         2 => address_bits(state_data.sampler.address_v),
