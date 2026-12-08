@@ -99,7 +99,7 @@ fn in_bounds(rect: Rect, desc: TextureDesc<TextureFormat>) -> bool {
 
 pub(super) fn lock_texture_level(s: &mut Session, owner: u32, id: u32, level: u32, out: u32, rect: u32, flags: u32) -> ApiResult {
     let resource = &s.host.d3d9_devices[&owner].textures[&id];
-    let dynamic = resource.usage == DYNAMIC_TEXTURE;
+    let dynamic = resource.usage & DYNAMIC_TEXTURE != 0;
     if out == 0
         || level >= resource.level_count()
         || !(dynamic || matches!(resource.pool, MANAGED_POOL | SYSTEM_MEMORY_POOL | SCRATCH_POOL))
@@ -262,10 +262,11 @@ pub(super) fn update_texture(s: &mut Session) -> ApiResult {
     let Some(first) = (0..from.level_count()).find(|&level| from.desc().mip_level(level) == to.desc()) else {
         return ret(INVALID_CALL);
     };
-    if from.level_count() - first < to.level_count() {
+    let destination_levels = device.textures[&destination].level_count();
+    if from.level_count() - first < destination_levels {
         return ret(INVALID_CALL);
     }
-    for level in 0..to.level_count() {
+    for level in 0..destination_levels {
         let destination = to.level(level).unwrap();
         let source_level = first + level;
         for &rect in &from.dirty {

@@ -241,23 +241,30 @@ const SURFACE: u32 = 1;
 const SYSTEM_MEMORY_POOL: u32 = 2;
 const SCRATCH_POOL: u32 = 3;
 const DYNAMIC_TEXTURE: u32 = 0x200;
+const AUTOGEN_MIPMAP: u32 = 0x400;
+const NO_AUTOGEN: u32 = 0x0876_086f;
 
 fn check_device_format(s: &mut Session) -> ApiResult {
     let [_, adapter, kind, display, usage, resource, format] = s.args::<7>()?;
     if adapter != 0 || kind != 1 {
         return ret(INVALID_CALL);
     }
-    let supported = match (usage, resource) {
+    let autogen = usage & AUTOGEN_MIPMAP != 0;
+    let base_usage = usage & !AUTOGEN_MIPMAP;
+    if autogen && (resource != TEXTURE || !matches!(base_usage, 0 | RENDER_TARGET | DYNAMIC_TEXTURE)) {
+        return ret(NOT_AVAILABLE);
+    }
+    let supported = match (base_usage, resource) {
         (RENDER_TARGET, SURFACE | TEXTURE) => ColorFormat::try_from(format).is_ok(),
         (0, SURFACE) => ColorFormat::try_from(format).is_ok(),
-        (0 | 0x20000, TEXTURE) => TextureFormat::try_from(format).is_ok(),
+        (0 | DYNAMIC_TEXTURE | 0x20000, TEXTURE) => TextureFormat::try_from(format).is_ok(),
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
         _ => false,
     };
     if !supported || ColorFormat::try_from(display).is_err() {
         return ret(NOT_AVAILABLE);
     }
-    ret(S_OK)
+    ret(if autogen && ColorFormat::try_from(format).is_err() { NO_AUTOGEN } else { S_OK })
 }
 
 fn check_depth_stencil_match(s: &mut Session) -> ApiResult {
@@ -280,6 +287,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     }
     let mut caps = [0u32; 76];
     caps[0] = 1; // D3DDEVTYPE_HAL
+    caps[3] = 0x4000_0000; // D3DCAPS2_CANAUTOGENMIPMAP
     caps[5] = 0x8000_0000; // D3DPRESENT_INTERVAL_IMMEDIATE
     caps[8] = 0x200; // D3DPMISCCAPS_CLIPTLVERTS
     caps[10] = 0xff; // All eight depth comparison functions.
@@ -503,8 +511,13 @@ fn create_texture(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     s.mem.write_u32(out, 0)?;
+    let autogen = usage & AUTOGEN_MIPMAP != 0;
+    let base_usage = usage & !AUTOGEN_MIPMAP;
+    if autogen && (pool >= SYSTEM_MEMORY_POOL || levels > 1) {
+        return ret(INVALID_CALL);
+    }
     if shared != 0
-        || !matches!((usage, pool), (RENDER_TARGET | DYNAMIC_TEXTURE, 0) | (0, 0..=SCRATCH_POOL))
+        || !matches!((base_usage, pool), (RENDER_TARGET | DYNAMIC_TEXTURE, 0) | (0, 0..=SCRATCH_POOL))
     {
         return ret(NOT_AVAILABLE);
     }
@@ -513,11 +526,19 @@ fn create_texture(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let full = u32::BITS - width.max(height).leading_zeros();
-    let levels = if levels == 0 { full } else { levels };
+    let levels = if autogen { 1 } else if levels == 0 { full } else { levels };
     if levels > full {
         return ret(INVALID_CALL);
     }
-    let (storage, target) = if usage == RENDER_TARGET {
+    let (storage, target) = if autogen && let Ok(format) = ColorFormat::try_from(format) {
+        let desc = TextureDesc { width, height, format };
+        let texture = match renderer.create_autogen_texture(desc) {
+            Ok(texture) => texture,
+            Err(err) => return status(Err(err)),
+        };
+        let target = (base_usage == RENDER_TARGET).then(|| texture.render_target_level(0).unwrap());
+        (TextureStorage::Gpu(texture), target)
+    } else if base_usage == RENDER_TARGET {
         let Ok(format) = ColorFormat::try_from(format) else {
             return ret(NOT_AVAILABLE);
         };
@@ -954,7 +975,21 @@ fn set_autogen_filter(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let (owner, id) = this_texture(s)?;
-    s.host.d3d9_devices.get_mut(&owner).unwrap().textures.get_mut(&id).unwrap().autogen_filter = filter;
+    let resource = s.host.d3d9_devices.get_mut(&owner).unwrap().textures.get_mut(&id).unwrap();
+    resource.autogen_filter = filter;
+    if let Some(texture) = resource.gpu() {
+        texture.set_autogen_filter(if filter == 1 { d3d9_wgpu::Filter::Point } else { d3d9_wgpu::Filter::Linear });
+    }
+    ret(S_OK)
+}
+
+fn generate_mip_sublevels(s: &mut Session) -> ApiResult {
+    let (owner, id) = this_texture(s)?;
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    let resource = &d.textures[&id];
+    if let Some(texture) = resource.gpu() {
+        return status(d.renderer.generate_mip_sublevels(texture));
+    }
     ret(S_OK)
 }
 
@@ -1838,7 +1873,7 @@ pub static IDIRECT3DTEXTURE9: IfaceDef = IfaceDef {
         export!("GetLevelCount", 1, level_count),
         export!("SetAutoGenFilterType", 2, set_autogen_filter),
         export!("GetAutoGenFilterType", 1, get_autogen_filter),
-        export!("GenerateMipSubLevels", 1, resource_noop),
+        export!("GenerateMipSubLevels", 1, generate_mip_sublevels),
         export!("GetLevelDesc", 3, get_level_desc),
         export!("GetSurfaceLevel", 3, get_surface_level),
         export!("LockRect", 5, lock_texture),
