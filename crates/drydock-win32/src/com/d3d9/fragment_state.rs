@@ -6,6 +6,9 @@ use d3d9_wgpu::{
     StencilFace, StencilOp, StencilState, TextureCoordinateSource, TextureStageState, TextureTransform, MAX_TEXTURE_STAGES,
 };
 
+const SLOPE_SCALE_DEPTH_BIAS: u32 = 175;
+const DEPTH_BIAS: u32 = 195;
+
 pub(super) struct State {
     alpha_enabled: bool,
     alpha: AlphaTest,
@@ -123,6 +126,14 @@ impl State {
                 self.color_writes = Some(value);
                 renderer.set_color_writes(d3d9_wgpu::wgpu::ColorWrites::from_bits_truncate(value));
                 return Some(Ok(()));
+            }
+            DEPTH_BIAS => {
+                let [_, slope] = renderer.depth_bias();
+                return Some(renderer.set_depth_bias(f32::from_bits(value), slope));
+            }
+            SLOPE_SCALE_DEPTH_BIAS => {
+                let [constant, _] = renderer.depth_bias();
+                return Some(renderer.set_depth_bias(constant, f32::from_bits(value)));
             }
             171 => BlendOperation::try_from(value).map(|operation| self.blend.operation = operation),
             _ => return None,
@@ -258,6 +269,8 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         SCISSOR_ENABLE => u32::from(d.renderer.scissor_enabled()),
         SRGB_WRITE => u32::from(d.renderer.srgb_write()),
         171 => state_data.blend.operation as u32,
+        DEPTH_BIAS => d.renderer.depth_bias()[0].to_bits(),
+        SLOPE_SCALE_DEPTH_BIAS => d.renderer.depth_bias()[1].to_bits(),
         _ => match state_data
             .stencil
             .get(state)
