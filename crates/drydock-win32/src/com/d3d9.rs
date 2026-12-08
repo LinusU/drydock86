@@ -12,6 +12,7 @@ use crate::api::*;
 use crate::export;
 use crate::session::Session;
 use crate::surface::Fmt;
+use drydock_core::mem::AddressSpace;
 
 use d3d9_wgpu::{
     Color, ColorFormat, CompareFunc, CullMode, DepthFormat, DepthSurface, DepthSurfaceDesc, Direct3D9, Fvf,
@@ -1010,6 +1011,7 @@ const WRITE_ONLY: u32 = 0x08;
 const LOCK_READ_ONLY: u32 = 0x10;
 const LOCK_NO_OVERWRITE: u32 = 0x1000;
 const LOCK_DISCARD: u32 = 0x2000;
+const LOCK_NO_DIRTY_UPDATE: u32 = 0x8000;
 
 fn create_vertex_buffer(s: &mut Session) -> ApiResult {
     let [_, size, usage, fvf, pool, out, shared] = s.args::<7>()?;
@@ -1059,7 +1061,7 @@ fn buffer_creation_error(
     if pool == 1 && usage & BUFFER_DYNAMIC != 0 {
         return Ok(Some(INVALID_CALL));
     }
-    if !matches!(pool, 0 | 1) || shared != 0 || usage & !BUFFER_USAGE != 0 {
+    if !matches!(pool, 0 | 1 | SYSTEM_MEMORY_POOL) || shared != 0 || usage & !BUFFER_USAGE != 0 {
         return Ok(Some(NOT_AVAILABLE));
     }
     Ok(None)
@@ -1130,8 +1132,8 @@ fn buffer_lock(s: &mut Session) -> ApiResult {
     if b.lock.is_some()
         || offset >= end
         || end > b.size
-        || flags & !(LOCK_READ_ONLY | LOCK_NO_OVERWRITE | LOCK_DISCARD | 0x800) != 0
-        || (streaming != 0 && (b.usage & BUFFER_DYNAMIC == 0 || read_only))
+        || flags & !(LOCK_READ_ONLY | LOCK_NO_OVERWRITE | LOCK_DISCARD | LOCK_NO_DIRTY_UPDATE | 0x800) != 0
+        || (streaming != 0 && read_only)
         || (read_only && b.usage & WRITE_ONLY != 0)
         || streaming == (LOCK_NO_OVERWRITE | LOCK_DISCARD)
     {
@@ -1151,29 +1153,41 @@ fn buffer_lock(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
+fn upload_buffer_range(
+    mem: &AddressSpace,
+    renderer: &d3d9_wgpu::Device,
+    buffer: &Buffer,
+    range: Range<u32>,
+) -> ApiResult {
+    if range.is_empty() {
+        return ret(S_OK);
+    }
+    let result = match &buffer.raw {
+        BufferType::Vertex { buffer: raw, .. } => {
+            let start = range.start & !3;
+            let end = range.end.next_multiple_of(4);
+            renderer.write_vertex_buffer(raw, u64::from(start), mem.slice(buffer.guest + start, end - start)?)
+        }
+        BufferType::Index(raw) => renderer.write_index_buffer(
+            raw,
+            range.start,
+            mem.slice(buffer.guest + range.start, range.end - range.start)?,
+        ),
+    };
+    status(result)
+}
+
 fn buffer_unlock(s: &mut Session) -> ApiResult {
     let (owner, id) = this_buffer(s)?;
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     let b = d.buffers.get_mut(&id).unwrap();
-    let Some(lock) = b.lock.clone() else {
+    let Some(lock) = b.lock.as_ref() else {
         return ret(INVALID_CALL);
     };
     if !lock.read_only {
-        let result = match &b.raw {
-            BufferType::Vertex { buffer, .. } => {
-                let start = lock.range.start & !3;
-                let end = lock.range.end.next_multiple_of(4);
-                d.renderer
-                    .write_vertex_buffer(buffer, u64::from(start), s.mem.slice(b.guest + start, end - start)?)
-            }
-            BufferType::Index(buffer) => {
-                let start = lock.range.start;
-                d.renderer
-                    .write_index_buffer(buffer, start, s.mem.slice(b.guest + start, lock.range.end - start)?)
-            }
-        };
-        if let Err(err) = result {
-            return status(Err(err));
+        match upload_buffer_range(&s.mem, &d.renderer, b, lock.range.clone())? {
+            ApiRet::Ret(S_OK) => (),
+            failure => return Ok(failure),
         }
     }
     b.lock = None;
@@ -1265,40 +1279,91 @@ fn get_indices(s: &mut Session) -> ApiResult {
     }
 }
 
-fn is_buffer_locked(d: &Device, id: Option<u32>) -> bool {
-    id.and_then(|id| d.buffers.get(&id)).is_some_and(|b| b.lock.is_some())
+fn upload_mapped_range(
+    mem: &AddressSpace,
+    renderer: &d3d9_wgpu::Device,
+    buffer: &Buffer,
+    range: Range<u64>,
+) -> ApiResult {
+    let Some(lock) = buffer.lock.as_ref().filter(|lock| !lock.read_only) else {
+        return ret(S_OK);
+    };
+    let start = range.start.max(u64::from(lock.range.start));
+    let end = range.end.min(u64::from(lock.range.end));
+    if start >= end {
+        return ret(S_OK);
+    }
+    upload_buffer_range(mem, renderer, buffer, start as u32..end as u32)
 }
 
-fn vertex_streams_locked(d: &Device) -> bool {
-    d.streams.iter().enumerate().any(|(stream, binding)| {
-        let id = binding.map(|binding| binding.id);
-        is_buffer_locked(d, id) && d.renderer.uses_vertex_stream(stream as u32)
-    })
+fn upload_mapped_streams(mem: &AddressSpace, d: &Device, vertices: Range<u32>) -> ApiResult {
+    for (stream, binding) in d.streams.iter().enumerate() {
+        let Some(binding) = binding.filter(|_| d.renderer.uses_vertex_stream(stream as u32)) else {
+            continue;
+        };
+        let Some(buffer) = d.buffers.get(&binding.id) else {
+            continue;
+        };
+        let byte = |vertex| u64::from(binding.offset) + u64::from(binding.stride) * u64::from(vertex);
+        match upload_mapped_range(mem, &d.renderer, buffer, byte(vertices.start)..byte(vertices.end))? {
+            ApiRet::Ret(S_OK) => (),
+            failure => return Ok(failure),
+        }
+    }
+    ret(S_OK)
 }
 
 fn draw_primitive(s: &mut Session) -> ApiResult {
     let [_, kind, start, count] = s.args::<4>()?;
-    let d = device(s)?;
-    if vertex_streams_locked(d) {
+    let Ok(kind) = PrimitiveType::try_from(kind) else {
         return ret(INVALID_CALL);
+    };
+    let owner = s.this_obj()?;
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    if d.in_scene && count != 0 {
+        let Some(end) = kind.vertex_count(count).ok().and_then(|length| start.checked_add(length)) else {
+            return ret(INVALID_CALL);
+        };
+        match upload_mapped_streams(&s.mem, d, start..end)? {
+            ApiRet::Ret(S_OK) => (),
+            failure => return Ok(failure),
+        }
     }
-    let result = PrimitiveType::try_from(kind).and_then(|kind| d.renderer.draw_primitive(kind, start, count));
+    let result = d.renderer.draw_primitive(kind, start, count);
     draw_status(s, "DrawPrimitive", result)
 }
 
 fn draw_indexed_primitive(s: &mut Session) -> ApiResult {
     let [_, kind, base, min, vertices, start, count] = s.args::<7>()?;
-    let Some(end) = min.checked_add(vertices) else {
+    let (Ok(kind), Some(end)) = (PrimitiveType::try_from(kind), min.checked_add(vertices)) else {
         return ret(INVALID_CALL);
     };
-    let d = device(s)?;
-    if vertex_streams_locked(d) || is_buffer_locked(d, d.index_id) {
-        return ret(INVALID_CALL);
+    let base = base as i32;
+    let owner = s.this_obj()?;
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    if d.in_scene && count != 0 {
+        let (Some(first_vertex), Some(end_vertex)) = (min.checked_add_signed(base), end.checked_add_signed(base)) else {
+            return ret(INVALID_CALL);
+        };
+        if let Some(buffer) = d.index_id.and_then(|id| d.buffers.get(&id))
+            && let BufferType::Index(raw) = &buffer.raw
+        {
+            let Some(end_index) = kind.vertex_count(count).ok().and_then(|length| start.checked_add(length)) else {
+                return ret(INVALID_CALL);
+            };
+            let element = raw.format().element_size() as u64;
+            let range = u64::from(start) * element..u64::from(end_index) * element;
+            match upload_mapped_range(&s.mem, &d.renderer, buffer, range)? {
+                ApiRet::Ret(S_OK) => (),
+                failure => return Ok(failure),
+            }
+        }
+        match upload_mapped_streams(&s.mem, d, first_vertex..end_vertex)? {
+            ApiRet::Ret(S_OK) => (),
+            failure => return Ok(failure),
+        }
     }
-    let result = PrimitiveType::try_from(kind).and_then(|kind| {
-        d.renderer
-            .draw_indexed_primitive(kind, base as i32, min..end, start, count)
-    });
+    let result = d.renderer.draw_indexed_primitive(kind, base, min..end, start, count);
     draw_status(s, "DrawIndexedPrimitive", result)
 }
 
