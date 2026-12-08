@@ -234,12 +234,19 @@ fn write_display_mode(s: &mut Session, out: u32, mode: crate::dll::user32::Displ
     ret(S_OK)
 }
 
+fn display_format(format: u32) -> Option<ColorFormat> {
+    match ColorFormat::try_from(format).ok()? {
+        format @ (ColorFormat::A8R8G8B8 | ColorFormat::X8R8G8B8) => Some(format),
+        ColorFormat::A32B32G32R32F => None,
+    }
+}
+
 fn check_device_type(s: &mut Session) -> ApiResult {
     let [_, adapter, kind, display, back, windowed] = s.args::<6>()?;
     if adapter != 0 || kind != 1 {
         return ret(INVALID_CALL);
     }
-    if windowed == 0 || ColorFormat::try_from(display).is_err() || (back != 0 && ColorFormat::try_from(back).is_err()) {
+    if windowed == 0 || display_format(display).is_none() || (back != 0 && display_format(back).is_none()) {
         return ret(NOT_AVAILABLE);
     }
     ret(S_OK)
@@ -266,14 +273,16 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         return ret(NOT_AVAILABLE);
     }
     let supported = match (base_usage, resource) {
-        (RENDER_TARGET, SURFACE | TEXTURE) => ColorFormat::try_from(format).is_ok(),
-        (0, SURFACE) => ColorFormat::try_from(format).is_ok(),
-        (0x40000, TEXTURE | SURFACE) => ColorFormat::try_from(format).is_ok(),
-        (0 | DYNAMIC_TEXTURE | 0x10000 | 0x20000, TEXTURE) => TextureFormat::try_from(format).is_ok(),
+        (RENDER_TARGET | 0, SURFACE) => ColorFormat::try_from(format).is_ok(),
+        (RENDER_TARGET, TEXTURE) => display_format(format).is_some(),
+        (0x40000, TEXTURE | SURFACE) => display_format(format).is_some(),
+        (0 | DYNAMIC_TEXTURE | 0x10000 | 0x20000, TEXTURE) => {
+            TextureFormat::try_from(format).is_ok_and(|format| format != TextureFormat::A32B32G32R32F)
+        }
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
         _ => false,
     };
-    if !supported || ColorFormat::try_from(display).is_err() {
+    if !supported || display_format(display).is_none() {
         return ret(NOT_AVAILABLE);
     }
     ret(if autogen && ColorFormat::try_from(format).is_err() { NO_AUTOGEN } else { S_OK })
@@ -284,7 +293,7 @@ fn check_depth_stencil_match(s: &mut Session) -> ApiResult {
     if adapter != 0 || kind != 1 {
         return ret(INVALID_CALL);
     }
-    if ColorFormat::try_from(display).is_err()
+    if display_format(display).is_none()
         || ColorFormat::try_from(color).is_err()
         || DepthFormat::try_from(depth).is_err()
     {
@@ -416,11 +425,10 @@ fn read_presentation(s: &Session, params: u32, focus: u32) -> Result<Result<Pres
     }
     let format = if format == 0 {
         ColorFormat::X8R8G8B8
+    } else if let Some(format) = display_format(format) {
+        format
     } else {
-        match ColorFormat::try_from(format) {
-            Ok(f) => f,
-            Err(_) => return Ok(Err(NOT_AVAILABLE)),
-        }
+        return Ok(Err(NOT_AVAILABLE));
     };
     let auto_depth = if auto_depth != 0 {
         let Ok(format) = DepthFormat::try_from(depth_format) else {
@@ -663,6 +671,9 @@ fn create_texture(s: &mut Session) -> ApiResult {
     if shared != 0
         || !matches!((base_usage, pool), (RENDER_TARGET | DYNAMIC_TEXTURE, 0) | (0, 0..=SCRATCH_POOL))
     {
+        return ret(NOT_AVAILABLE);
+    }
+    if format == TextureFormat::A32B32G32R32F as u32 {
         return ret(NOT_AVAILABLE);
     }
     let renderer = &device(s)?.renderer;

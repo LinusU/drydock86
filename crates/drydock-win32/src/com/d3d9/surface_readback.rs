@@ -42,12 +42,10 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
     if width.max(height) > device(s)?.renderer.capabilities().max_texture_dimension_2d {
         return ret(NOT_AVAILABLE);
     }
-    let format = match ColorFormat::try_from(format) {
-        Ok(ColorFormat::A8R8G8B8) => TextureFormat::A8R8G8B8,
-        Ok(ColorFormat::X8R8G8B8) => TextureFormat::X8R8G8B8,
-        Err(_) => return ret(NOT_AVAILABLE),
+    let Ok(format) = ColorFormat::try_from(format) else {
+        return ret(NOT_AVAILABLE);
     };
-    let desc = TextureDesc { width, height, format };
+    let desc = TextureDesc { width, height, format: format.into() };
     let Some(size) = texture_transfer::layout(desc).size() else {
         return ret(E_OUTOFMEMORY);
     };
@@ -116,7 +114,7 @@ fn lock_color(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, flags: 
     let Some(size) = layout.size() else {
         return ret(E_OUTOFMEMORY);
     };
-    let data = match d.renderer.read_render_target_bgra(target) {
+    let data = match d.renderer.read_render_target_raw(target) {
         Ok(data) => data,
         Err(err) => return status(Err(err)),
     };
@@ -147,7 +145,7 @@ fn unlock_color(s: &mut Session, owner: u32, id: u32) -> ApiResult {
         let layout = texture_transfer::layout(color_desc(target));
         let offset = layout.offset(lock.rect.left, lock.rect.top);
         let data = s.mem.slice(lock.guest + offset, layout.size().unwrap() - offset)?;
-        if let Err(err) = d.renderer.write_locked_target_bgra(target, lock.rect, layout.pitch, data) {
+        if let Err(err) = d.renderer.write_locked_target_raw(target, lock.rect, layout.pitch, data) {
             return status(Err(err));
         }
     }
@@ -175,12 +173,16 @@ pub(super) fn color_fill(s: &mut Session) -> ApiResult {
                 return ret(INVALID_CALL);
             };
             let layout = texture_transfer::layout(surface.desc);
-            let pixel = if surface.desc.format == TextureFormat::X8R8G8B8 {
-                color | 0xff00_0000
-            } else {
-                color
+            let width = (rect.right - rect.left) as usize;
+            let row = match surface.desc.format {
+                TextureFormat::A32B32G32R32F => {
+                    let [a, r, g, b] = color.to_be_bytes();
+                    let pixel = [r, g, b, a].map(|channel| (f32::from(channel) / 255.0).to_le_bytes());
+                    pixel.as_flattened().repeat(width)
+                }
+                TextureFormat::X8R8G8B8 => (color | 0xff00_0000).to_le_bytes().repeat(width),
+                _ => color.to_le_bytes().repeat(width),
             };
-            let row = pixel.to_le_bytes().repeat((rect.right - rect.left) as usize);
             for y in rect.top..rect.bottom {
                 s.mem.write(surface.guest + layout.offset(rect.left, y), &row)?;
             }
@@ -225,7 +227,7 @@ pub(super) fn get_render_target_data(s: &mut Session) -> ApiResult {
     {
         return ret(INVALID_CALL);
     }
-    let data = match d.renderer.read_render_target_bgra(target) {
+    let data = match d.renderer.read_render_target_raw(target) {
         Ok(data) => data,
         Err(err) => return status(Err(err)),
     };
