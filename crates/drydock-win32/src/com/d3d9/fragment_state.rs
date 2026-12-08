@@ -16,6 +16,7 @@ pub(super) struct State {
     stage: TextureStageState,
     sampler: SamplerState,
     mip_filter: u32,
+    address_w: AddressMode,
 }
 
 impl State {
@@ -152,6 +153,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         24 => u32::from(state_data.alpha.reference),
         25 => state_data.alpha.compare as u32,
         27 => u32::from(state_data.blend_enabled),
+        CLIPPING => d.clipping,
         171 => state_data.blend.operation as u32,
         _ => match state_data
             .stencil
@@ -297,6 +299,8 @@ pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
     let result = match (state, value) {
         (1, _) => address(value).map(|mode| sampler.address_u = mode),
         (2, _) => address(value).map(|mode| sampler.address_v = mode),
+        // The W coordinate is unused by 2D textures, but the sampler state is queryable.
+        (3, _) => address(value).map(|mode| d.fragment_state.address_w = mode),
         (5, _) => filter(value).map(|filter| sampler.mag_filter = filter),
         (6, _) => filter(value).map(|filter| sampler.min_filter = filter),
         // All supported images have exactly one mip level.
@@ -325,6 +329,7 @@ pub(super) fn get_sampler_state(s: &mut Session) -> ApiResult {
     let value = match state {
         1 => address_bits(state_data.sampler.address_u),
         2 => address_bits(state_data.sampler.address_v),
+        3 => address_bits(state_data.address_w),
         5 => filter_bits(state_data.sampler.mag_filter),
         6 => filter_bits(state_data.sampler.min_filter),
         7 => state_data.mip_filter,

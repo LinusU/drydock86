@@ -26,12 +26,16 @@ use super::{
 const INVALID_CALL: u32 = 0x8876_086c;
 const NOT_AVAILABLE: u32 = 0x8876_086a;
 const MAX_VERTEX_STREAMS: usize = 16;
+const SOFTWARE_VERTEX_PROCESSING: u32 = 0x20;
+const CLIPPING: u32 = 136;
 
 pub struct Device {
     renderer: d3d9_wgpu::Device,
     front: Option<u32>,
     presentation_window: u32,
     in_scene: bool,
+    software_vertex_processing: bool,
+    clipping: u32,
     textures: BTreeMap<u32, TextureResource>,
     surfaces: BTreeMap<u32, Surface>,
     buffers: BTreeMap<u32, Buffer>,
@@ -260,6 +264,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     let mut caps = [0u32; 76];
     caps[0] = 1; // D3DDEVTYPE_HAL
     caps[5] = 0x8000_0000; // D3DPRESENT_INTERVAL_IMMEDIATE
+    caps[8] = 0x200; // D3DPMISCCAPS_CLIPTLVERTS
     caps[10] = 0xff; // All eight depth comparison functions.
     caps[11] = 0x7ff; // Source factors from ZERO through SRCALPHASAT.
     caps[12] = 0x3ff; // Destination factors from ZERO through INVDESTCOLOR.
@@ -401,6 +406,8 @@ fn create_device(s: &mut Session) -> ApiResult {
         Device {
             renderer: device,
             in_scene: false,
+            software_vertex_processing: behavior & SOFTWARE_VERTEX_PROCESSING != 0,
+            clipping: 1,
             front: None,
             presentation_window: hwnd,
             textures: BTreeMap::new(),
@@ -1395,6 +1402,15 @@ fn set_render_state(s: &mut Session) -> ApiResult {
         (22, 2) => r.set_cull_mode(CullMode::Clockwise),
         (22, 3) => r.set_cull_mode(CullMode::CounterClockwise),
         (22, _) => return ret(INVALID_CALL),
+        (CLIPPING, _) => {
+            // Hardware vertex processing clips regardless of this render state.
+            if d.software_vertex_processing {
+                if let Err(err) = r.set_depth_clip_enable(value != 0) {
+                    return status(Err(err));
+                }
+            }
+            d.clipping = value;
+        }
         (137, _) => r.set_lighting(value != 0),
         (7, 0 | 1) => r.set_depth_enable(value != 0),
         (14, _) => r.set_depth_write(value != 0),
