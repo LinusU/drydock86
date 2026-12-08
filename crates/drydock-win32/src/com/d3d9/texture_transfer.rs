@@ -100,13 +100,15 @@ fn in_bounds(rect: Rect, desc: TextureDesc<TextureFormat>) -> bool {
 pub(super) fn lock_texture_level(s: &mut Session, owner: u32, id: u32, level: u32, out: u32, rect: u32, flags: u32) -> ApiResult {
     let resource = &s.host.d3d9_devices[&owner].textures[&id];
     let dynamic = resource.usage & DYNAMIC_TEXTURE != 0;
+    // A full managed texture lock accepts DISCARD as an ordinary writable lock.
+    let can_discard = dynamic || resource.pool == MANAGED_POOL;
     if out == 0
         || level >= resource.level_count()
         || !(dynamic || matches!(resource.pool, MANAGED_POOL | SYSTEM_MEMORY_POOL | SCRATCH_POOL))
         || resource.locks.contains_key(&level)
         || flags & !(LOCK_READ_ONLY | NO_SYS_LOCK | NO_DIRTY_UPDATE | LOCK_DISCARD) != 0
         || (flags & NO_DIRTY_UPDATE != 0 && resource.pool != SYSTEM_MEMORY_POOL)
-        || (flags & LOCK_DISCARD != 0 && (!dynamic || level != 0 || rect != 0 || flags & LOCK_READ_ONLY != 0))
+        || (flags & LOCK_DISCARD != 0 && (!can_discard || level != 0 || rect != 0 || flags & LOCK_READ_ONLY != 0))
     {
         return ret(INVALID_CALL);
     }

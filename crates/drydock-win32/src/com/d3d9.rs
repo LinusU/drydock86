@@ -9,6 +9,7 @@ mod vertex_state;
 use std::{collections::BTreeMap, ops::Range};
 
 use crate::api::*;
+use crate::dll::user32::{self, HWND_DESKTOP};
 use crate::export;
 use crate::session::Session;
 use crate::surface::Fmt;
@@ -388,11 +389,19 @@ fn create_device(s: &mut Session) -> ApiResult {
     {
         return ret(NOT_AVAILABLE);
     }
-    let hwnd = if hwnd == 0 { focus } else { hwnd };
-    let Some(window) = s.user.windows.get(&hwnd) else {
-        return ret(INVALID_CALL);
+    let hwnd = match (hwnd, focus) {
+        (0, 0) => HWND_DESKTOP,
+        (0, focus) => focus,
+        (hwnd, _) => hwnd,
     };
-    let client = crate::dll::user32::client_from_window(window);
+    let client = if hwnd == HWND_DESKTOP {
+        user32::desktop_rect(s)
+    } else {
+        let Some(window) = s.window(hwnd) else {
+            return ret(INVALID_CALL);
+        };
+        user32::client_from_window(window)
+    };
     if width == 0 {
         width = (client.right - client.left).max(1) as u32;
     }
@@ -488,7 +497,11 @@ fn device(s: &mut Session) -> Result<&mut Device, ApiError> {
 
 pub(crate) fn presented_client_rect(s: &Session) -> Option<[i32; 4]> {
     let device = s.host.d3d9_devices.values().find(|d| d.front == Some(s.display.front))?;
-    let rect = s.window(device.presentation_window)?.client;
+    let rect = if device.presentation_window == HWND_DESKTOP {
+        user32::desktop_rect(s)
+    } else {
+        s.window(device.presentation_window)?.client
+    };
     (rect.left < rect.right && rect.top < rect.bottom)
         .then_some([rect.left, rect.top, rect.right, rect.bottom])
 }
@@ -1564,6 +1577,21 @@ fn clear(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
+fn validate_device(s: &mut Session) -> ApiResult {
+    const CONFLICTING_RENDER_STATE: u32 = 0x8876_0821;
+
+    let [_, passes] = s.args::<2>()?;
+    if passes == 0 {
+        return ret(INVALID_CALL);
+    }
+    if device(s)?.renderer.has_conflicting_depth_state() {
+        return ret(CONFLICTING_RENDER_STATE);
+    }
+    // The supported texture pipeline uses one pass and filterable textures.
+    s.mem.write_u32(passes, 1)?;
+    ret(S_OK)
+}
+
 fn set_fixed_function_shader(s: &mut Session) -> ApiResult {
     ret(if s.arg(1)? == 0 { S_OK } else { NOT_AVAILABLE })
 }
@@ -2021,7 +2049,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("SetTextureStageState", 4, fragment_state::set_texture_stage_state),
         export!("GetSamplerState", 4, fragment_state::get_sampler_state),
         export!("SetSamplerState", 4, fragment_state::set_sampler_state),
-        export!("ValidateDevice", 2, unsupported),
+        export!("ValidateDevice", 2, validate_device),
         export!("SetPaletteEntries", 3, unsupported),
         export!("GetPaletteEntries", 3, unsupported),
         export!("SetCurrentTexturePalette", 2, unsupported),

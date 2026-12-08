@@ -1538,10 +1538,14 @@ fn get_parent(s: &mut Session) -> ApiResult {
     ))
 }
 
+pub(crate) fn desktop_rect(s: &Session) -> Rect {
+    Rect::new(0, 0, s.user.mode.width as i32, s.user.mode.height as i32)
+}
+
 fn get_window_rect(s: &mut Session) -> ApiResult {
     let [h, p] = s.args::<2>()?;
     let r = if h == HWND_DESKTOP || h == 0 {
-        Rect::new(0, 0, s.user.mode.width as i32, s.user.mode.height as i32)
+        desktop_rect(s)
     } else {
         match s.window(h) {
             Some(w) => w.rect,
@@ -1558,7 +1562,7 @@ fn get_window_rect(s: &mut Session) -> ApiResult {
 fn get_client_rect(s: &mut Session) -> ApiResult {
     let [h, p] = s.args::<2>()?;
     let r = if h == HWND_DESKTOP {
-        Rect::new(0, 0, s.user.mode.width as i32, s.user.mode.height as i32)
+        desktop_rect(s)
     } else {
         match s.window(h) {
             Some(w) => Rect::new(0, 0, w.client.w(), w.client.h()),
