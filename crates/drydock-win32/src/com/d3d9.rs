@@ -260,7 +260,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         (RENDER_TARGET, SURFACE | TEXTURE) => ColorFormat::try_from(format).is_ok(),
         (0, SURFACE) => ColorFormat::try_from(format).is_ok(),
         (0x40000, TEXTURE | SURFACE) => ColorFormat::try_from(format).is_ok(),
-        (0 | DYNAMIC_TEXTURE | 0x20000, TEXTURE) => TextureFormat::try_from(format).is_ok(),
+        (0 | DYNAMIC_TEXTURE | 0x10000 | 0x20000, TEXTURE) => TextureFormat::try_from(format).is_ok(),
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
         _ => false,
     };

@@ -17,6 +17,7 @@ pub(super) struct State {
     sampler: SamplerState,
     mip_filter: u32,
     max_mip_level: u32,
+    srgb_texture: u32,
     address_w: AddressMode,
     texture_factor: Option<u32>,
     color_writes: Option<u32>,
@@ -301,6 +302,14 @@ pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
     if index != 0 {
         return ret(NOT_AVAILABLE);
     }
+    if state == 11 {
+        // Preserve the DWORD for GetSamplerState. Use its low bit for sampling.
+        let result = d.renderer.set_srgb_sampling(index, value & 1 != 0);
+        if result.is_ok() {
+            d.fragment_state.srgb_texture = value;
+        }
+        return status(result);
+    }
     let mut sampler = d.fragment_state.sampler;
     let result = match (state, value) {
         (1, _) => address(value).map(|mode| sampler.address_u = mode),
@@ -345,6 +354,7 @@ pub(super) fn get_sampler_state(s: &mut Session) -> ApiResult {
         6 => filter_bits(state_data.sampler.min_filter),
         7 => state_data.mip_filter,
         9 => state_data.max_mip_level,
+        11 => state_data.srgb_texture,
         _ => return ret(NOT_AVAILABLE),
     };
     s.mem.write_u32(out, value)?;
