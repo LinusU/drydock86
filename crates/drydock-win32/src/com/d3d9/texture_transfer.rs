@@ -455,6 +455,10 @@ fn scale_dirty(rect: Rect, level: u32, desc: TextureDesc<TextureFormat>) -> Rect
     }
 }
 
+pub(super) fn rgb565(red: u8, green: u8, blue: u8) -> u16 {
+    (u16::from(red >> 3) << 11) | (u16::from(green >> 2) << 5) | u16::from(blue >> 3)
+}
+
 fn transfer_level(
     mem: &AddressSpace,
     renderer: &d3d9_wgpu::Device,
@@ -480,9 +484,7 @@ fn transfer_level(
         let row = mem.slice(base + layout.offset(rect.left, y), width * 4)?;
         for &[blue, green, red, _] in row.as_chunks::<4>().0 {
             if dst.format == R5G6B5 {
-                let pixel = (u16::from(red >> 3) << 11)
-                    | (u16::from(green >> 2) << 5)
-                    | u16::from(blue >> 3);
+                let pixel = rgb565(red, green, blue);
                 converted.extend_from_slice(&pixel.to_le_bytes());
             } else {
                 converted.extend_from_slice(&[blue, green, red, 255]);
@@ -568,10 +570,12 @@ fn copy_plain_rect(
     destination_layout: &Layout,
     destination_rect: Rect,
 ) -> ApiResult {
-    let row_bytes = (source_rect.right - source_rect.left) as u32 * 4;
-    for row in 0..source_rect.bottom - source_rect.top {
-        let from = source + source_layout.offset(source_rect.left, source_rect.top + row);
-        let to = destination + destination_layout.offset(destination_rect.left, destination_rect.top + row);
+    let row_bytes = ((source_rect.right - source_rect.left) as u32)
+        .div_ceil(source_layout.block_width) * source_layout.block_bytes;
+    let height = (source_rect.bottom - source_rect.top) as u32;
+    for row in (0..height).step_by(source_layout.block_height as usize) {
+        let from = source + source_layout.offset(source_rect.left, source_rect.top + row as i32);
+        let to = destination + destination_layout.offset(destination_rect.left, destination_rect.top + row as i32);
         let data = mem.read_vec(from, row_bytes)?;
         mem.write(to, &data)?;
     }
@@ -611,10 +615,11 @@ pub(super) fn update_surface(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     if let Some((desc, dest_guest)) = cpu_surface(device, destination, DEFAULT_POOL) {
-        if source_desc.format != desc.format || !in_bounds(target, desc) {
+        let dest_layout = layout(desc);
+        if source_desc.format != desc.format || !in_bounds(target, desc) || !dest_layout.aligned(target, desc) {
             return ret(INVALID_CALL);
         }
-        return copy_plain_rect(&mut s.mem, guest, &source_layout, rect, dest_guest, &layout(desc), target);
+        return copy_plain_rect(&mut s.mem, guest, &source_layout, rect, dest_guest, &dest_layout, target);
     }
     let texture = match device.surfaces.get(&destination) {
         Some(Surface::Color(target)) if !device.color_locks.contains_key(&destination) => target.as_texture(),
@@ -670,12 +675,36 @@ pub(super) fn stretch_rect(s: &mut Session) -> ApiResult {
         let (Some(src), Some(dst)) = (read_rect(&s.mem, source_rect, source_desc)?, read_rect(&s.mem, dest_rect, dest_desc)?) else {
             return ret(INVALID_CALL);
         };
-        if source_desc.format != dest_desc.format || src.right - src.left != dst.right - dst.left
-            || src.bottom - src.top != dst.bottom - dst.top
+        let src_layout = layout(source_desc);
+        let dst_layout = layout(dest_desc);
+        if src.right - src.left != dst.right - dst.left || src.bottom - src.top != dst.bottom - dst.top
+            || !src_layout.aligned(src, source_desc) || !dst_layout.aligned(dst, dest_desc)
         {
             return ret(INVALID_CALL);
         }
-        return copy_plain_rect(&mut s.mem, source_guest, &layout(source_desc), src, dest_guest, &layout(dest_desc), dst);
+        if source_desc.format == dest_desc.format {
+            return copy_plain_rect(&mut s.mem, source_guest, &src_layout, src, dest_guest, &dst_layout, dst);
+        }
+        if source_desc.format != TextureFormat::Yuy2 || dest_desc.format != TextureFormat::R5G6B5 {
+            return ret(INVALID_CALL);
+        }
+        let width = (src.right - src.left) as u32;
+        let height = (src.bottom - src.top) as u32;
+        let offset = src_layout.offset(src.left, src.top);
+        let data = s.mem.slice(source_guest + offset, src_layout.size().unwrap() - offset)?;
+        let decoded = match d3d9_wgpu::decode_yuy2_bgra(width, height, src_layout.pitch, data) {
+            Ok(decoded) => decoded,
+            Err(err) => return status(Err(err)),
+        };
+        let mut packed = Vec::with_capacity(width as usize * 2);
+        for (y, row) in decoded.chunks_exact(width as usize * 4).enumerate() {
+            packed.clear();
+            for &[blue, green, red, _] in row.as_chunks::<4>().0 {
+                packed.extend_from_slice(&rgb565(red, green, blue).to_le_bytes());
+            }
+            s.mem.write(dest_guest + dst_layout.offset(dst.left, dst.top + y as i32), &packed)?;
+        }
+        return ret(S_OK);
     }
 
     let Some(Surface::Color(target)) = device.surfaces.get(&destination) else {
@@ -695,6 +724,9 @@ pub(super) fn stretch_rect(s: &mut Session) -> ApiResult {
             Err(err) => return status(Err(err)),
         };
         let layout = layout(desc);
+        if !layout.aligned(src, desc) {
+            return ret(INVALID_CALL);
+        }
         let offset = layout.offset(src.left, src.top);
         let data = s.mem.slice(guest + offset, layout.size().unwrap() - offset)?;
         if let Err(err) = renderer.write_texture_region(&texture, src, layout.pitch, data) {

@@ -281,7 +281,8 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         return ret(NOT_AVAILABLE);
     }
     let supported = match (base_usage, resource) {
-        (RENDER_TARGET | 0, SURFACE) => ColorFormat::try_from(format).is_ok(),
+        (RENDER_TARGET, SURFACE) => ColorFormat::try_from(format).is_ok(),
+        (0, SURFACE) => surface_readback::plain_format(format).is_some(),
         (RENDER_TARGET, TEXTURE) => display_format(format).is_some(),
         (0x40000, TEXTURE | SURFACE) => display_format(format).is_some(),
         (0 | DYNAMIC_TEXTURE | 0x10000 | 0x20000, TEXTURE) => {
@@ -294,6 +295,25 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         return ret(NOT_AVAILABLE);
     }
     ret(if autogen && ColorFormat::try_from(format).is_err() { NO_AUTOGEN } else { S_OK })
+}
+
+fn check_device_format_conversion(s: &mut Session) -> ApiResult {
+    let [_, adapter, kind, source, destination] = s.args::<5>()?;
+    if adapter != 0 || kind != 1 {
+        return ret(INVALID_CALL);
+    }
+    // A same-format request involves no conversion or capability check.
+    if source == destination {
+        return ret(S_OK);
+    }
+    let (Ok(source), Ok(destination)) = (TextureFormat::try_from(source), TextureFormat::try_from(destination)) else {
+        return ret(NOT_AVAILABLE);
+    };
+    use TextureFormat::*;
+    let supported = matches!((source, destination),
+        (A8R8G8B8 | X8R8G8B8 | R5G6B5 | Yuy2, A8R8G8B8 | X8R8G8B8) | (Yuy2, R5G6B5)
+    );
+    ret(if supported { S_OK } else { NOT_AVAILABLE })
 }
 
 fn check_depth_stencil_match(s: &mut Session) -> ApiResult {
@@ -686,6 +706,15 @@ pub fn destroy_surface(s: &mut Session, id: u32, device: u32, texture: Option<u3
     if !implicit {
         s.com_release(texture.unwrap_or(device));
     }
+}
+
+fn create_volume_texture(s: &mut Session) -> ApiResult {
+    let [_, _, _, _, _, _, _, _, out, _] = s.args::<10>()?;
+    if out != 0 {
+        s.mem.write_u32(out, 0)?;
+    }
+    // This adapter has no volume-texture capability.
+    ret(INVALID_CALL)
 }
 
 fn create_texture(s: &mut Session) -> ApiResult {
@@ -2227,7 +2256,7 @@ pub static IDIRECT3D9: IfaceDef = IfaceDef {
         export!("CheckDeviceFormat", 7, check_device_format),
         export!("CheckDeviceMultiSampleType", 7, unsupported),
         export!("CheckDepthStencilMatch", 6, check_depth_stencil_match),
-        export!("CheckDeviceFormatConversion", 5, unsupported),
+        export!("CheckDeviceFormatConversion", 5, check_device_format_conversion),
         export!("GetDeviceCaps", 4, adapter_caps),
         unhandled!("GetAdapterMonitor", 2),
         export!("CreateDevice", 7, create_device),
@@ -2263,7 +2292,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         unhandled!("SetGammaRamp", 4),
         unhandled!("GetGammaRamp", 3),
         export!("CreateTexture", 9, create_texture),
-        export!("CreateVolumeTexture", 10, unsupported),
+        export!("CreateVolumeTexture", 10, create_volume_texture),
         export!("CreateCubeTexture", 8, unsupported),
         export!("CreateVertexBuffer", 7, create_vertex_buffer),
         export!("CreateIndexBuffer", 7, create_index_buffer),

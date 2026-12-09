@@ -30,6 +30,12 @@ fn color_desc(target: &RenderTarget) -> TextureDesc<TextureFormat> {
     }
 }
 
+pub(super) fn plain_format(format: u32) -> Option<TextureFormat> {
+    let format = TextureFormat::try_from(format).ok()?;
+    matches!(format, TextureFormat::A8R8G8B8 | TextureFormat::X8R8G8B8
+        | TextureFormat::A32B32G32R32F | TextureFormat::R5G6B5 | TextureFormat::Yuy2).then_some(format)
+}
+
 pub(super) fn create(s: &mut Session) -> ApiResult {
     let [_, width, height, format, pool, out, shared] = s.args::<7>()?;
     if out == 0 {
@@ -42,10 +48,13 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
     if width.max(height) > device(s)?.renderer.capabilities().max_texture_dimension_2d {
         return ret(NOT_AVAILABLE);
     }
-    let Ok(format) = ColorFormat::try_from(format) else {
+    let Some(format) = plain_format(format) else {
         return ret(NOT_AVAILABLE);
     };
-    let desc = TextureDesc { width, height, format: format.into() };
+    if format == TextureFormat::Yuy2 && !width.is_multiple_of(2) {
+        return ret(INVALID_CALL);
+    }
+    let desc = TextureDesc { width, height, format };
     let Some(size) = texture_transfer::layout(desc).size() else {
         return ret(E_OUTOFMEMORY);
     };
@@ -180,6 +189,11 @@ pub(super) fn color_fill(s: &mut Session) -> ApiResult {
                     let pixel = [r, g, b, a].map(|channel| (f32::from(channel) / 255.0).to_le_bytes());
                     pixel.as_flattened().repeat(width)
                 }
+                TextureFormat::R5G6B5 => {
+                    let [_, red, green, blue] = color.to_be_bytes();
+                    texture_transfer::rgb565(red, green, blue).to_le_bytes().repeat(width)
+                }
+                TextureFormat::Yuy2 => return ret(INVALID_CALL),
                 TextureFormat::X8R8G8B8 => (color | 0xff00_0000).to_le_bytes().repeat(width),
                 _ => color.to_le_bytes().repeat(width),
             };

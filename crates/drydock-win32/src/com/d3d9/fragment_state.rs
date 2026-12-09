@@ -7,6 +7,7 @@ use d3d9_wgpu::{
 };
 
 const SLOPE_SCALE_DEPTH_BIAS: u32 = 175;
+const ANTIALIASED_LINE_ENABLE: u32 = 176;
 const DEPTH_BIAS: u32 = 195;
 
 pub(super) struct State {
@@ -20,6 +21,7 @@ pub(super) struct State {
     texture_factor: Option<u32>,
     color_writes: Option<u32>,
     shade_mode: u32,
+    antialiased_line_enable: u32,
 }
 
 struct Stage {
@@ -65,6 +67,7 @@ impl Default for State {
             texture_factor: None,
             color_writes: None,
             shade_mode: 2,
+            antialiased_line_enable: 0,
         }
     }
 }
@@ -127,6 +130,11 @@ impl State {
             168 => {
                 self.color_writes = Some(value);
                 renderer.set_color_writes(d3d9_wgpu::wgpu::ColorWrites::from_bits_truncate(value));
+                return Some(Ok(()));
+            }
+            ANTIALIASED_LINE_ENABLE => {
+                // There is no line-antialiasing capability on this adapter.
+                self.antialiased_line_enable = value;
                 return Some(Ok(()));
             }
             DEPTH_BIAS => {
@@ -274,6 +282,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         SCISSOR_ENABLE => u32::from(d.renderer.scissor_enabled()),
         SRGB_WRITE => u32::from(d.renderer.srgb_write()),
         171 => state_data.blend.operation as u32,
+        ANTIALIASED_LINE_ENABLE => state_data.antialiased_line_enable,
         DEPTH_BIAS => d.renderer.depth_bias()[0].to_bits(),
         SLOPE_SCALE_DEPTH_BIAS => d.renderer.depth_bias()[1].to_bits(),
         _ => match state_data
