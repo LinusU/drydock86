@@ -444,9 +444,10 @@ fn check_device_format(s: &mut Session) -> ApiResult {
                 }),
         (0x08000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::is_bump_map),
         (0x10000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::supports_srgb_sampling),
-        (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
+        (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format)
+            .is_ok_and(|format| format.supported_by(features)),
         (DEPTH_STENCIL, TEXTURE) => DepthFormat::try_from(format)
-            .is_ok_and(|format| format.texture_format().is_some()),
+            .is_ok_and(|format| format.supported_by(features) && format.texture_format().is_some()),
         _ => false,
     };
     if !supported || display_format(display).is_none() {
@@ -483,9 +484,10 @@ fn check_depth_stencil_match(s: &mut Session) -> ApiResult {
     if adapter != 0 || kind != 1 {
         return ret(INVALID_CALL);
     }
+    let features = s.renderer().map(|renderer| renderer.gpu.device.features()).unwrap_or_default();
     if display_format(display).is_none()
         || ColorFormat::try_from(color).is_err()
-        || DepthFormat::try_from(depth).is_err()
+        || !DepthFormat::try_from(depth).is_ok_and(|format| format.supported_by(features))
     {
         return ret(NOT_AVAILABLE);
     }
