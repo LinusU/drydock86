@@ -380,11 +380,15 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[38] = MAX_TEXTURE_STAGES as u32; // MaxSimultaneousTextures
     caps[39] = 0x3a; // Material sources, directional and positional lights, local viewer.
     caps[40] = d3d9_wgpu::MAX_ACTIVE_LIGHTS as u32;
+    caps[51] = 0xffff_0200; // PixelShaderVersion
+    caps[52] = 8.0f32.to_bits(); // PixelShader1xMaxValue
     caps[53] = 0x10; // D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES
     caps[58] = 1; // NumberOfAdaptersInGroup
     caps[59] = 0x23; // UBYTE4, UBYTE4N and USHORT4N vertex declaration formats.
     caps[61] = 0x0300_0300; // Point and linear StretchRect filtering.
     caps[60] = 1; // NumSimultaneousRTs
+    caps[68] = 32; // PS20Caps.NumTemps
+    caps[70] = 96; // PS20Caps.NumInstructionSlots
     for (i, value) in caps.into_iter().enumerate() {
         s.mem.write_u32(out + i as u32 * 4, value)?;
     }
