@@ -6,6 +6,7 @@
 use crate::api::*;
 use crate::export;
 use crate::objects::KObj;
+use crate::sched::ThreadState;
 use crate::session::Session;
 use serde::{Deserialize, Serialize};
 
@@ -224,7 +225,32 @@ pub fn timer_due(s: &Session) -> bool {
 }
 
 pub fn next_event(s: &Session) -> Option<u64> {
-    let t = s.winmm.timers.iter().map(|t| t.due).min();
+    // Callback timers share one thread. A queued callback can wake that thread
+    // from its timer wait, but cannot wake it from a wait inside another callback.
+    let waiting_for_timer = s
+        .winmm
+        .timer_thread
+        .and_then(|tid| s.sched.threads.get(&tid))
+        .is_some_and(|thread| {
+            thread.suspend == 0
+                && matches!(
+                    thread.state,
+                    ThreadState::Blocked {
+                        block: Block {
+                            wait: WaitKind::MmTimer,
+                            ..
+                        },
+                        ..
+                    }
+                )
+        });
+    let t = s
+        .winmm
+        .timers
+        .iter()
+        .filter(|t| t.flags & 0x30 != 0 || waiting_for_timer)
+        .map(|t| t.due)
+        .min();
     let w = crate::dll::waveout::next_event(s);
     match (t, w) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -475,3 +501,43 @@ pub static WINMM_EXPORTS: &[ExportDef] = &[
     export!("timeKillEvent", 1, time_kill_event),
     export!("timeSetEvent", 5, time_set_event),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_callbacks_do_not_hold_the_clock_during_a_callback_wait() {
+        let mut s = crate::testutil::session_with(&drydock_fixtures::exit_with(0));
+        let tid = *s.sched.threads.keys().next().unwrap();
+        s.winmm.timer_thread = Some(tid);
+        s.winmm.timers = [(10, 1), (100, 0x10)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (due, flags))| MmTimer {
+                id: i as u32 + 1,
+                period_ns: 10,
+                due,
+                callback: 1,
+                user: 0,
+                periodic: true,
+                flags,
+            })
+            .collect();
+        let wait_on = |wait, deadline| ThreadState::Blocked {
+            api: 0,
+            block: Block {
+                wait,
+                deadline,
+                cont: Cont::ReturnConst(0),
+            },
+        };
+        s.clock.advance_to(20);
+        s.sched.threads.get_mut(&tid).unwrap().state = wait_on(WaitKind::CritSec { addr: 0 }, None);
+        assert_eq!(next_event(&s), Some(100));
+
+        s.sched.threads.get_mut(&tid).unwrap().state = wait_on(WaitKind::MmTimer, Some(100));
+        s.winmm.timers[0].due = 30;
+        assert_eq!(next_event(&s), Some(30));
+    }
+}
