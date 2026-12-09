@@ -344,7 +344,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[0] = 1; // D3DDEVTYPE_HAL
     caps[3] = 0x4000_0000; // D3DCAPS2_CANAUTOGENMIPMAP
     caps[5] = 0x8000_0000; // D3DPRESENT_INTERVAL_IMMEDIATE
-    caps[8] = 0x200; // D3DPMISCCAPS_CLIPTLVERTS
+    caps[8] = 0x8600; // Clip transformed vertices, texture-stage temp and constants.
     caps[9] = 0x0131_0180; // Scissor, vertex, table, range, W and Z fog.
     caps[10] = 0xff; // All eight depth comparison functions.
     caps[11] = 0x7ff; // Source factors from ZERO through SRCALPHASAT.
@@ -1951,11 +1951,10 @@ fn get_scissor_rect(s: &mut Session) -> ApiResult {
 fn set_transform(s: &mut Session) -> ApiResult {
     let [_, state, ptr] = s.args::<3>()?;
     let transform = match state {
-        2 => Transform::View,
-        3 => Transform::Projection,
-        16 => Transform::Texture0,
-        17 => Transform::Texture1,
-        256 => Transform::World,
+        2 => Some(Transform::View),
+        3 => Some(Transform::Projection),
+        16..=23 => None,
+        256 => Some(Transform::World),
         _ => return ret(NOT_AVAILABLE),
     };
     if ptr == 0 {
@@ -1965,8 +1964,13 @@ fn set_transform(s: &mut Session) -> ApiResult {
     for (i, value) in matrix.iter_mut().flatten().enumerate() {
         *value = f32::from_bits(s.mem.read_u32(ptr + i as u32 * 4)?);
     }
-    device(s)?.renderer.set_transform(transform, Matrix(matrix));
-    ret(S_OK)
+    let renderer = &mut device(s)?.renderer;
+    if let Some(transform) = transform {
+        renderer.set_transform(transform, Matrix(matrix));
+        ret(S_OK)
+    } else {
+        status(renderer.set_stage_texture_matrix(state - 16, Matrix(matrix)))
+    }
 }
 
 fn set_render_state(s: &mut Session) -> ApiResult {

@@ -35,6 +35,8 @@ struct Stage {
     address_w: AddressMode,
     color_arg0: StageArgument,
     alpha_arg0: StageArgument,
+    result: StageArgument,
+    constant: u32,
 }
 
 impl Stage {
@@ -50,6 +52,8 @@ impl Stage {
             address_w: AddressMode::default(),
             color_arg0: StageArgument::Current,
             alpha_arg0: StageArgument::Current,
+            result: StageArgument::Current,
+            constant: 0xffff_ffff,
         }
     }
 }
@@ -302,8 +306,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
 pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
     let [_, index, state, value] = s.args::<4>()?;
     if index as usize >= MAX_TEXTURE_STAGES {
-        // Later fixed-function stages are permanently disabled.
-        return ret(if index < 8 && state == 1 && value == 1 { S_OK } else { NOT_AVAILABLE });
+        return ret(NOT_AVAILABLE);
     }
     let d = device(s)?;
     let state_data = &mut d.fragment_state.stages[index as usize];
@@ -369,7 +372,24 @@ pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
             }
             return status(result);
         }
-        (28, 1) => Ok(()),
+        (28, _) => {
+            let result = match StageArgument::try_from(value) {
+                Ok(arg) => arg,
+                Err(err) => return status(Err(err)),
+            };
+            let status_code = d.renderer.set_texture_stage_result(index, result);
+            if status_code.is_ok() {
+                state_data.result = result;
+            }
+            return status(status_code);
+        }
+        (32, _) => {
+            let result = d.renderer.set_texture_stage_constant(index, d3d9_wgpu::Color(value));
+            if result.is_ok() {
+                state_data.constant = value;
+            }
+            return status(result);
+        }
         _ => return ret(NOT_AVAILABLE),
     };
     status(result.and_then(|()| {
@@ -400,7 +420,8 @@ pub(super) fn get_texture_stage_state(s: &mut Session) -> ApiResult {
         24 => state_data.transform_flags,
         26 => state_data.color_arg0.bits(),
         27 => state_data.alpha_arg0.bits(),
-        28 => 1,
+        28 => state_data.result.bits(),
+        32 => state_data.constant,
         _ => return ret(NOT_AVAILABLE),
     };
     s.mem.write_u32(out, value)?;
