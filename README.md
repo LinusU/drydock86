@@ -117,10 +117,11 @@ Linux, the user needs access to the controller's `/dev/hidraw*` node (a udev rul
 On macOS and Linux, `--network-address` gives guest Winsock programs access to
 host IPv4 TCP and UDP sockets. Pass the IPv4 address of the interface on the LAN.
 For headless network sessions, use `--pacing realtime` so guest timeouts follow
-wall time.
+wall time. Use `--computer-name` to give each guest a distinct Windows name.
 
 ```bash
-drydock run --mode play --exe app.exe --root /path/to/app --network-address 192.168.1.20
+drydock run --mode play --exe app.exe --root /path/to/app \
+  --network-address 192.168.1.20 --computer-name DOCK-ONE
 ```
 
 By default the guest is offline. For local socket tests, selecting `127.0.0.1`

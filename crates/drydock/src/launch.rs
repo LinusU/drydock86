@@ -46,6 +46,9 @@ pub struct RunArgs {
     /// Enable IPv4 Winsock using this host interface address. The guest is offline by default.
     #[arg(long)]
     pub network_address: Option<std::net::Ipv4Addr>,
+    /// Guest computer name. Use distinct names for peers on a LAN.
+    #[arg(long, value_parser = parse_computer_name)]
+    pub computer_name: Option<String>,
     /// Stop after this much virtual time (seconds).
     #[arg(long, default_value_t = 30.0)]
     pub seconds: f64,
@@ -120,6 +123,14 @@ pub struct RunArgs {
 }
 
 /// Schedule every event of a recorded input timeline at its original virtual time.
+fn parse_computer_name(name: &str) -> Result<String, String> {
+    if (1..=15).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        Ok(name.to_owned())
+    } else {
+        Err("use 1 to 15 ASCII letters, digits or hyphens".into())
+    }
+}
+
 pub fn schedule_replay(s: &mut Session, path: &std::path::Path) -> Result<usize> {
     let events = read_timeline(path)?;
     let now = s.clock.now_ns();
@@ -197,11 +208,15 @@ pub fn build_session(a: &RunArgs) -> Result<Session> {
             registry.import_reg(&std::fs::read(p)?).map_err(anyhow::Error::msg)?;
         }
     }
+    let mut windows = WindowsProfile::default();
+    if let Some(name) = &a.computer_name {
+        windows.computer_name.clone_from(name);
+    }
     let config = SessionConfig {
         exe: guest_exe.display(),
         args: a.args.clone(),
         cwd: None,
-        windows: WindowsProfile::default(),
+        windows,
         cpu: if a.cpu_mhz == 800 && a.cpu_mips.is_none_or(|m| m == 800) {
             Default::default()
         } else {

@@ -12,7 +12,6 @@ pub(super) const WSAENETDOWN: u32 = 10050;
 const WSAHOST_NOT_FOUND: u32 = 11001;
 const SOCKET_ERROR: u32 = !0;
 pub(super) const AF_INET: u16 = 2;
-const HOST_NAME: &str = "DRYDOCK";
 const HOSTENT_SIZE: u32 = 48;
 
 pub(super) fn fail(s: &mut Session, err: u32, ret: u32) -> ApiResult {
@@ -202,7 +201,8 @@ offline!(
 
 fn gethostname(s: &mut Session) -> ApiResult {
     let [buf, cap] = s.args::<2>()?;
-    match s.write_str_buf(buf, cap, HOST_NAME)? {
+    let name = s.config.windows.computer_name.clone();
+    match s.write_str_buf(buf, cap, &name)? {
         Ok(_) => Ok(ApiRet::Ret(0)),
         Err(_) => fail(s, WSAEFAULT, SOCKET_ERROR),
     }
@@ -243,8 +243,9 @@ fn hostent(s: &mut Session, name: &str, address: Ipv4Addr) -> ApiResult {
 fn gethostbyname(s: &mut Session) -> ApiResult {
     let [name] = s.args::<1>()?;
     let name = s.read_str_opt(name)?.unwrap_or_default();
-    if name.is_empty() || name.eq_ignore_ascii_case(HOST_NAME) {
-        return hostent(s, HOST_NAME, local_address(s).unwrap_or(Ipv4Addr::LOCALHOST));
+    let computer_name = s.config.windows.computer_name.clone();
+    if name.is_empty() || name.eq_ignore_ascii_case(&computer_name) {
+        return hostent(s, &computer_name, local_address(s).unwrap_or(Ipv4Addr::LOCALHOST));
     }
     if name.eq_ignore_ascii_case("localhost") {
         return hostent(s, "localhost", Ipv4Addr::LOCALHOST);
@@ -268,7 +269,8 @@ fn gethostbyaddr(s: &mut Session) -> ApiResult {
     if addr == Ipv4Addr::LOCALHOST {
         hostent(s, "localhost", addr)
     } else if local_address(s) == Some(addr) {
-        hostent(s, HOST_NAME, addr)
+        let name = s.config.windows.computer_name.clone();
+        hostent(s, &name, addr)
     } else {
         fail(s, WSAHOST_NOT_FOUND, 0)
     }
@@ -411,6 +413,7 @@ mod tests {
                 a.call(dword_ptr(l.import("KERNEL32.DLL", "ExitProcess")))
             });
         let mut s = crate::testutil::session_with(&pe);
+        s.config.windows.computer_name = "DOCK-TEST".into();
         let stop = s.run(RunLimit {
             until_ns: 1_000_000_000,
             max_insns: None,
@@ -418,6 +421,7 @@ mod tests {
             jump_idle: true,
         });
         assert_eq!(stop, RunStop::Exited { code: 0 });
+        assert_eq!(s.mem.read_vec(result - 16, 10).unwrap(), b"DOCK-TEST\0");
         assert_eq!(s.mem.read_u32(result).unwrap(), 0);
         assert_eq!(s.mem.read_u32(result + 4).unwrap(), 0x0004_0002);
         assert_eq!(s.mem.read_vec(result + 8, 4).unwrap(), [127, 0, 0, 1]);
