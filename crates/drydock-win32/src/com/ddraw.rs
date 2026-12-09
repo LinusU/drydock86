@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::dll::user32::Rect;
-use crate::surface::{ColorKey, Fmt, PixelTarget};
+use crate::surface::{ColorKey, Fmt, PixelTarget, Surface};
 use crate::{export, iunknown, unimpl_method};
 use serde::{Deserialize, Serialize};
 
@@ -1773,20 +1773,7 @@ pub(crate) fn blit(s: &mut Session, dst: u32, dr: Rect, src: u32, sr: Rect, o: B
     let mut sp = s.display.surfaces[&src].clone();
     let dp = s.display.surfaces[&dst].clone();
     if dp.fmt.is_compressed() {
-        if sp.fmt == dp.fmt
-            && sr.w() == dr.w()
-            && sr.h() == dr.h()
-            && sr.left == 0
-            && sr.top == 0
-            && dr.left == 0
-            && dr.top == 0
-        {
-            let n = sp.size.min(dp.size);
-            let data = s.mem.read_vec(sp.mem, n)?;
-            s.mem.write(dp.mem, &data)?;
-            return Ok(());
-        }
-        return Err(ApiError::Unimplemented("partial blit of compressed surfaces".into()));
+        return blit_to_compressed(s, &dp, dr, &mut sp, sr, o);
     }
     // A plain copy between whole-byte pixels of one format moves rows of bytes.
     if sp.fmt == dp.fmt
@@ -1821,19 +1808,7 @@ pub(crate) fn blit(s: &mut Session, dst: u32, dr: Rect, src: u32, sr: Rect, o: B
         }
         return Ok(());
     }
-    let src_data = if sp.fmt.is_compressed() {
-        let packed = s.mem.slice(sp.mem, sp.size)?;
-        let mut pixels = crate::surface_dxt::decode(sp.fmt, sp.w, sp.h, packed);
-        // The decoder produces RGBA bytes, whereas ARGB8888 stores BGRA in memory.
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-        sp.fmt = Fmt::Argb8888;
-        sp.pitch = sp.w * 4;
-        pixels
-    } else {
-        s.mem.read_vec(sp.mem, sp.pitch * sp.h)?
-    };
+    let src_data = uncompressed_pixels(s, &mut sp)?;
     let convert = sp.fmt != dp.fmt;
     let spal = s.palette_of(src);
     // Converting into an indexed format picks the nearest entry of its palette.
@@ -1965,6 +1940,110 @@ pub(crate) fn blit(s: &mut Session, dst: u32, dr: Rect, src: u32, sr: Rect, o: B
             dp.fmt.set_raw(&mut row, di, out);
         }
         s.mem.write(row_addr, &row)?;
+    }
+    Ok(())
+}
+
+fn uncompressed_pixels(s: &Session, surface: &mut Surface) -> Result<Vec<u8>, ApiError> {
+    if !surface.fmt.is_compressed() {
+        return Ok(s.mem.read_vec(surface.mem, surface.pitch * surface.h)?);
+    }
+    let packed = s.mem.slice(surface.mem, surface.size)?;
+    let mut pixels = crate::surface_dxt::decode(surface.fmt, surface.w, surface.h, packed);
+    // The decoder produces RGBA bytes, whereas ARGB8888 stores BGRA in memory.
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    surface.fmt = Fmt::Argb8888;
+    surface.pitch = surface.w * 4;
+    Ok(pixels)
+}
+
+fn compressed_rect(surface: &Surface, rect: Rect) -> bool {
+    !rect.is_empty()
+        && rect.left >= 0
+        && rect.top >= 0
+        && rect.right <= surface.w as i32
+        && rect.bottom <= surface.h as i32
+        && rect.left % 4 == 0
+        && rect.top % 4 == 0
+        && (rect.right % 4 == 0 || rect.right == surface.w as i32)
+        && (rect.bottom % 4 == 0 || rect.bottom == surface.h as i32)
+}
+
+fn blit_to_compressed(
+    s: &mut Session,
+    dst: &Surface,
+    dr: Rect,
+    src: &mut Surface,
+    sr: Rect,
+    options: BltOpts,
+) -> Result<(), ApiError> {
+    if !compressed_rect(dst, dr)
+        || sr.is_empty()
+        || sr.left < 0
+        || sr.top < 0
+        || sr.right > src.w as i32
+        || sr.bottom > src.h as i32
+    {
+        return unimpl("blit outside a block-aligned compressed rectangle");
+    }
+    if options.src_key.is_some() || options.dst_key.is_some() || src.fmt.is_depth() {
+        return unimpl("colour-key or depth blit to a compressed surface");
+    }
+    let block_bytes = if dst.fmt == Fmt::Dxt1 { 8 } else { 16 };
+    let cols = (dr.w() as u32).div_ceil(4);
+    let rows = (dr.h() as u32).div_ceil(4);
+    let line_bytes = cols * block_bytes;
+    let dst_addr = dst.mem + dr.top as u32 / 4 * dst.pitch + dr.left as u32 / 4 * block_bytes;
+    if src.fmt == dst.fmt
+        && compressed_rect(src, sr)
+        && sr.w() == dr.w()
+        && sr.h() == dr.h()
+        && !options.mirror_lr
+        && !options.mirror_ud
+    {
+        let src_addr = sr.top as u32 / 4 * src.pitch + sr.left as u32 / 4 * block_bytes;
+        // Snapshot the source, including for overlapping copies within a surface.
+        let data = s.mem.read_vec(src.mem, src.size)?;
+        for y in 0..rows {
+            let start = (src_addr + y * src.pitch) as usize;
+            s.mem
+                .write(dst_addr + y * dst.pitch, &data[start..start + line_bytes as usize])?;
+        }
+        return Ok(());
+    }
+
+    let pixels = uncompressed_pixels(s, src)?;
+    let palette = s.palette_of(src.id);
+    let sample = |x: i32, y: i32| {
+        let mut x = (i64::from(x) * i64::from(sr.w()) / i64::from(dr.w())) as i32;
+        let mut y = (i64::from(y) * i64::from(sr.h()) / i64::from(dr.h())) as i32;
+        if options.mirror_lr {
+            x = sr.w() - 1 - x;
+        }
+        if options.mirror_ud {
+            y = sr.h() - 1 - y;
+        }
+        let y = (sr.top + y) as u32;
+        let row = if src.bottom_up { src.h - 1 - y } else { y };
+        let raw = src
+            .fmt
+            .get_raw(&pixels[(row * src.pitch) as usize..], (sr.left + x) as u32);
+        let [b, g, r, a] = src.fmt.decode_raw(raw, palette.as_ref()).to_le_bytes();
+        [r, g, b, a]
+    };
+    let mut line = vec![0; line_bytes as usize];
+    for y in 0..rows {
+        for (x, out) in line.chunks_exact_mut(block_bytes as usize).enumerate() {
+            let block = std::array::from_fn(|i| {
+                let bx = (x as i32 * 4 + (i % 4) as i32).min(dr.w() - 1);
+                let by = (y as i32 * 4 + (i / 4) as i32).min(dr.h() - 1);
+                sample(bx, by)
+            });
+            crate::surface_dxt::encode_block(dst.fmt, &block, out);
+        }
+        s.mem.write(dst_addr + y * dst.pitch, &line)?;
     }
     Ok(())
 }
@@ -2592,7 +2671,9 @@ mod tests {
         let mut s = crate::testutil::session_with(&drydock_fixtures::exit_with(0));
         let source = s.alloc_surface(4, 4, Fmt::Dxt3, false, 0).unwrap();
         let target = s.alloc_surface(4, 4, Fmt::Argb4444, false, 0).unwrap();
-        let block = [0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0, 0xf8, 0, 0, 0, 0, 0, 0];
+        let block = [
+            0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0, 0xf8, 0, 0, 0, 0, 0, 0,
+        ];
         s.mem.write(s.display.surfaces[&source].mem, &block).unwrap();
         blit(
             &mut s,
@@ -2606,8 +2687,38 @@ mod tests {
         let surface = &s.display.surfaces[&target];
         for y in 0..4 {
             for x in 0..4 {
-                let expected = if (1..3).contains(&x) && (1..3).contains(&y) { 0x7f00 } else { 0 };
+                let expected = if (1..3).contains(&x) && (1..3).contains(&y) {
+                    0x7f00
+                } else {
+                    0
+                };
                 assert_eq!(s.mem.read_u16(surface.row_addr(y) + x * 2).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn blit_compresses_xrgb1555_to_dxt1_at_partial_block_edges() {
+        let mut s = crate::testutil::session_with(&drydock_fixtures::exit_with(0));
+        let source = s.alloc_surface(5, 3, Fmt::Xrgb1555, false, 0).unwrap();
+        let target = s.alloc_surface(5, 3, Fmt::Dxt1, false, 0).unwrap();
+        let source_surface = &s.display.surfaces[&source];
+        for y in 0..3 {
+            for x in 0..5 {
+                let raw = if x < 2 { 0x7c00 } else { 0x03e0 };
+                s.mem.write_u16(source_surface.row_addr(y) + x * 2, raw).unwrap();
+            }
+        }
+        let rect = Rect::new(0, 0, 5, 3);
+        blit(&mut s, target, rect, source, rect, BltOpts::default()).unwrap();
+
+        let surface = &s.display.surfaces[&target];
+        let packed = s.mem.slice(surface.mem, surface.size).unwrap();
+        let decoded = crate::surface_dxt::decode(Fmt::Dxt1, 5, 3, packed);
+        for row in decoded.chunks_exact(20) {
+            for (x, pixel) in row.chunks_exact(4).enumerate() {
+                let expected = if x < 2 { [255, 0, 0, 255] } else { [0, 255, 0, 255] };
+                assert_eq!(pixel, expected);
             }
         }
     }
