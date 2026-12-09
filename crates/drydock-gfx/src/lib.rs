@@ -85,7 +85,10 @@ impl Gpu {
         let info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("drydock"),
-            required_features: adapter.features() & wgpu::Features::DEPTH_CLIP_CONTROL,
+            required_features: adapter.features()
+                & (wgpu::Features::DEPTH_CLIP_CONTROL
+                    | wgpu::Features::FLOAT32_FILTERABLE
+                    | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
             required_limits: wgpu::Limits::default(),
             ..Default::default()
         }))

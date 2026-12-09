@@ -427,7 +427,7 @@ pub(super) fn add_dirty_rect(s: &mut Session) -> ApiResult {
 fn update_formats_compatible(source: TextureFormat, destination: TextureFormat) -> bool {
     use TextureFormat::*;
     source == destination || matches!((source, destination),
-        (A8R8G8B8 | X8R8G8B8, A8R8G8B8 | X8R8G8B8 | R5G6B5))
+        (A8R8G8B8 | X8R8G8B8, A8R8G8B8 | X8R8G8B8 | R5G6B5 | R32F))
 }
 
 fn transfer_pair(device: &Device, source: u32, destination: u32) -> Option<(&TextureResource, &Texture)> {
@@ -483,11 +483,10 @@ fn transfer_level(
     for y in rect.top..rect.bottom {
         let row = mem.slice(base + layout.offset(rect.left, y), width * 4)?;
         for &[blue, green, red, _] in row.as_chunks::<4>().0 {
-            if dst.format == R5G6B5 {
-                let pixel = rgb565(red, green, blue);
-                converted.extend_from_slice(&pixel.to_le_bytes());
-            } else {
-                converted.extend_from_slice(&[blue, green, red, 255]);
+            match dst.format {
+                R5G6B5 => converted.extend_from_slice(&rgb565(red, green, blue).to_le_bytes()),
+                R32F => converted.extend_from_slice(&(f32::from(red) / 255.0).to_le_bytes()),
+                _ => converted.extend_from_slice(&[blue, green, red, 255]),
             }
         }
     }
