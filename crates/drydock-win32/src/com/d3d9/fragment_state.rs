@@ -285,6 +285,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         60 => state_data.texture_factor.unwrap_or(0xffff_ffff),
         168 => state_data.color_writes.unwrap_or(0x0f),
         CLIPPING => d.clipping,
+        super::CLIP_PLANE_ENABLE => d.renderer.clip_plane_mask(),
         SCISSOR_ENABLE => u32::from(d.renderer.scissor_enabled()),
         SRGB_WRITE => u32::from(d.renderer.srgb_write()),
         171 => state_data.blend.operation as u32,

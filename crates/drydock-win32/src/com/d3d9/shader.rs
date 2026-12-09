@@ -174,6 +174,96 @@ fn get(s: &mut Session, stage: Stage) -> ApiResult {
     ret(S_OK)
 }
 
+pub(super) fn set_vertex_integers(s: &mut Session) -> ApiResult {
+    set_vertex_control(s, true)
+}
+
+pub(super) fn set_vertex_booleans(s: &mut Session) -> ApiResult {
+    set_vertex_control(s, false)
+}
+
+fn set_vertex_control(s: &mut Session, is_integer: bool) -> ApiResult {
+    let [_, first, ptr, count] = s.args::<4>()?;
+    let Some(end) = first.checked_add(count) else {
+        return ret(INVALID_CALL);
+    };
+    if end as usize > d3d9_wgpu::VERTEX_SHADER_CONTROL_CONSTANTS || (ptr == 0 && count != 0) {
+        return ret(INVALID_CALL);
+    }
+    let bytes = if count == 0 {
+        &[]
+    } else {
+        s.mem.slice(ptr, count * if is_integer { 16 } else { 4 })?
+    };
+    if is_integer {
+        let values: Vec<_> = bytes
+            .chunks_exact(16)
+            .map(|value| {
+                std::array::from_fn(|i| {
+                    i32::from_le_bytes(value[i * 4..i * 4 + 4].try_into().unwrap())
+                })
+            })
+            .collect();
+        status(
+            device(s)?
+                .renderer
+                .set_vertex_shader_integers(first, &values),
+        )
+    } else {
+        let values: Vec<_> = bytes
+            .chunks_exact(4)
+            .map(|value| u32::from_le_bytes(value.try_into().unwrap()))
+            .collect();
+        status(
+            device(s)?
+                .renderer
+                .set_vertex_shader_booleans(first, &values),
+        )
+    }
+}
+
+pub(super) fn get_vertex_integers(s: &mut Session) -> ApiResult {
+    get_vertex_control(s, true)
+}
+
+pub(super) fn get_vertex_booleans(s: &mut Session) -> ApiResult {
+    get_vertex_control(s, false)
+}
+
+fn get_vertex_control(s: &mut Session, is_integer: bool) -> ApiResult {
+    let [_, first, out, count] = s.args::<4>()?;
+    let Some(end) = first.checked_add(count) else {
+        return ret(INVALID_CALL);
+    };
+    if out == 0 && count != 0 {
+        return ret(INVALID_CALL);
+    }
+    let range = first as usize..end as usize;
+    let renderer = &device(s)?.renderer;
+    let bytes: Vec<_> = if is_integer {
+        match renderer.vertex_shader_integers(range) {
+            Ok(values) => values
+                .iter()
+                .flatten()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+            Err(err) => return status(Err(err)),
+        }
+    } else {
+        match renderer.vertex_shader_booleans(range) {
+            Ok(values) => values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+            Err(err) => return status(Err(err)),
+        }
+    };
+    if count != 0 {
+        s.mem.write(out, &bytes)?;
+    }
+    ret(S_OK)
+}
+
 pub(super) fn set_vertex_constants(s: &mut Session) -> ApiResult {
     set_constants(s, Stage::Vertex)
 }

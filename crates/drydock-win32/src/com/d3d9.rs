@@ -33,6 +33,7 @@ const DEVICE_NOT_RESET: u32 = 0x8876_0869;
 const MAX_VERTEX_STREAMS: usize = 16;
 const SOFTWARE_VERTEX_PROCESSING: u32 = 0x20;
 const CLIPPING: u32 = 136;
+const CLIP_PLANE_ENABLE: u32 = 152;
 const SCISSOR_ENABLE: u32 = 174;
 const SRGB_WRITE: u32 = 194;
 
@@ -380,8 +381,9 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[38] = MAX_TEXTURE_STAGES as u32; // MaxSimultaneousTextures
     caps[39] = 0x3a; // Material sources, directional and positional lights, local viewer.
     caps[40] = d3d9_wgpu::MAX_ACTIVE_LIGHTS as u32;
+    caps[41] = d3d9_wgpu::MAX_CLIP_PLANES as u32; // MaxUserClipPlanes
     caps[44] = 1.0f32.to_bits(); // MaxPointSize
-    caps[49] = 0xfffe_0101; // VertexShaderVersion
+    caps[49] = 0xfffe_0200; // VertexShaderVersion
     caps[50] = d3d9_wgpu::VERTEX_SHADER_CONSTANTS as u32; // MaxVertexShaderConst
     caps[51] = 0xffff_0200; // PixelShaderVersion
     caps[52] = 8.0f32.to_bits(); // PixelShader1xMaxValue
@@ -390,6 +392,8 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[59] = 0x23; // UBYTE4, UBYTE4N and USHORT4N vertex declaration formats.
     caps[61] = 0x0300_0300; // Point and linear StretchRect filtering.
     caps[60] = 1; // NumSimultaneousRTs
+    caps[64] = 12; // VS20Caps.NumTemps
+    caps[65] = 4; // VS20Caps.StaticFlowControlDepth
     caps[68] = 32; // PS20Caps.NumTemps
     caps[70] = 96; // PS20Caps.NumInstructionSlots
     for (i, value) in caps.into_iter().enumerate() {
@@ -2025,6 +2029,32 @@ fn set_transform(s: &mut Session) -> ApiResult {
     }
 }
 
+fn set_clip_plane(s: &mut Session) -> ApiResult {
+    let [_, index, ptr] = s.args::<3>()?;
+    if ptr == 0 || index >= d3d9_wgpu::MAX_CLIP_PLANES as u32 {
+        return ret(INVALID_CALL);
+    }
+    let bytes = s.mem.slice(ptr, 16)?;
+    let equation = std::array::from_fn(|i| {
+        f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+    });
+    status(device(s)?.renderer.set_clip_plane(index, equation))
+}
+
+fn get_clip_plane(s: &mut Session) -> ApiResult {
+    let [_, index, out] = s.args::<3>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    let equation = match device(s)?.renderer.clip_plane(index) {
+        Ok(value) => value,
+        Err(err) => return status(Err(err)),
+    };
+    let bytes = equation.map(f32::to_le_bytes);
+    s.mem.write(out, bytes.as_flattened())?;
+    ret(S_OK)
+}
+
 fn set_render_state(s: &mut Session) -> ApiResult {
     let [_, state, value] = s.args::<3>()?;
     let d = device(s)?;
@@ -2046,9 +2076,11 @@ fn set_render_state(s: &mut Session) -> ApiResult {
                 if let Err(err) = r.set_depth_clip_enable(value != 0) {
                     return status(Err(err));
                 }
+                r.set_user_clipping(value != 0);
             }
             d.clipping = value;
         }
+        (CLIP_PLANE_ENABLE, _) => return status(r.set_clip_plane_mask(value)),
         (SCISSOR_ENABLE, _) => r.set_scissor_enable(value != 0),
         (SRGB_WRITE, _) => r.set_srgb_write(value != 0),
         (137, _) => r.set_lighting(value != 0),
@@ -2395,8 +2427,8 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetLight", 3, vertex_state::get_light),
         export!("LightEnable", 3, vertex_state::light_enable),
         export!("GetLightEnable", 3, vertex_state::get_light_enable),
-        export!("SetClipPlane", 3, unsupported),
-        export!("GetClipPlane", 3, unsupported),
+        export!("SetClipPlane", 3, set_clip_plane),
+        export!("GetClipPlane", 3, get_clip_plane),
         export!("SetRenderState", 3, set_render_state),
         export!("GetRenderState", 3, fragment_state::get_render_state),
         export!("CreateStateBlock", 3, unsupported),
@@ -2436,10 +2468,10 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetVertexShader", 2, shader::get_vertex),
         export!("SetVertexShaderConstantF", 4, shader::set_vertex_constants),
         export!("GetVertexShaderConstantF", 4, shader::get_vertex_constants),
-        export!("SetVertexShaderConstantI", 4, unsupported),
-        export!("GetVertexShaderConstantI", 4, unsupported),
-        export!("SetVertexShaderConstantB", 4, unsupported),
-        export!("GetVertexShaderConstantB", 4, unsupported),
+        export!("SetVertexShaderConstantI", 4, shader::set_vertex_integers),
+        export!("GetVertexShaderConstantI", 4, shader::get_vertex_integers),
+        export!("SetVertexShaderConstantB", 4, shader::set_vertex_booleans),
+        export!("GetVertexShaderConstantB", 4, shader::get_vertex_booleans),
         export!("SetStreamSource", 5, set_stream_source),
         export!("GetStreamSource", 5, get_stream_source),
         export!("SetStreamSourceFreq", 3, unsupported),
