@@ -141,9 +141,10 @@ pub enum ComKind {
         device: u32,
         index: bool,
     },
-    D3D9VertexShader {
+    D3D9Shader {
         device: u32,
         bytecode: Vec<u32>,
+        pixel: bool,
     },
     D3D9Declaration {
         device: u32,
@@ -309,7 +310,7 @@ impl Session {
             ComKind::D3D9Texture { device } => d3d9::destroy_texture(self, id, device),
             ComKind::D3D9Surface { device, texture, implicit } => d3d9::destroy_surface(self, id, device, texture, implicit),
             ComKind::D3D9Buffer { device, .. } => d3d9::destroy_buffer(self, id, device),
-            ComKind::D3D9VertexShader { device, .. } => d3d9::shader::destroy(self, id, device),
+            ComKind::D3D9Shader { device, .. } => d3d9::shader::destroy(self, id, device),
             ComKind::D3D9Declaration { device, .. } => {
                 self.com_release(device);
             }
@@ -427,7 +428,7 @@ fn supported(kind: &ComKind) -> Vec<&'static IfaceDef> {
         ComKind::D3D9Surface { .. } => vec![&d3d9::IDIRECT3DSURFACE9],
         ComKind::D3D9Buffer { index, .. } => vec![d3d9::buffer_interface(*index)],
         ComKind::D3D9Declaration { .. } => vec![&d3d9::declaration::IDIRECT3DVERTEXDECLARATION9],
-        ComKind::D3D9VertexShader { .. } => vec![&d3d9::shader::IDIRECT3DVERTEXSHADER9],
+        ComKind::D3D9Shader { pixel, .. } => vec![d3d9::shader::shader_interface(*pixel)],
         ComKind::DirectDraw(_) => ddraw::DDRAW_IFACES.to_vec(),
         ComKind::Surface(sf) => {
             let mut v = ddraw::SURFACE_IFACES.to_vec();

@@ -53,8 +53,8 @@ pub struct Device {
     streams: [Option<StreamBinding>; MAX_VERTEX_STREAMS],
     index_id: Option<u32>,
     declaration: Option<declaration::Binding>,
-    vertex_shaders: BTreeMap<u32, d3d9_wgpu::VertexShader>,
-    vertex_shader: Option<shader::Binding>,
+    shaders: BTreeMap<u32, shader::Program>,
+    shader_bindings: [Option<shader::Binding>; 2],
     fragment_state: fragment_state::State,
 }
 
@@ -514,8 +514,8 @@ fn create_device(s: &mut Session) -> ApiResult {
             streams: [None; MAX_VERTEX_STREAMS],
             index_id: None,
             declaration: None,
-            vertex_shaders: BTreeMap::new(),
-            vertex_shader: None,
+            shaders: BTreeMap::new(),
+            shader_bindings: [None, None],
             fragment_state: fragment_state::State::default(),
         },
     );
@@ -553,7 +553,7 @@ fn reset(s: &mut Session) -> ApiResult {
     d.reset_required = false;
     d.clipping = 1;
     d.declaration = None;
-    d.vertex_shader = None;
+    d.shader_bindings = [None, None];
     d.fragment_state = fragment_state::State::default();
 
     for id in retired_surfaces {
@@ -1726,10 +1726,6 @@ fn validate_device(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
-fn set_fixed_function_shader(s: &mut Session) -> ApiResult {
-    ret(if s.arg(1)? == 0 { S_OK } else { NOT_AVAILABLE })
-}
-
 fn set_fvf(s: &mut Session) -> ApiResult {
     let fvf = Fvf::from_bits(s.arg(1)?);
     let d = device(s)?;
@@ -2208,11 +2204,11 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetVertexDeclaration", 2, declaration::get),
         export!("SetFVF", 2, set_fvf),
         export!("GetFVF", 2, unsupported),
-        export!("CreateVertexShader", 3, shader::create),
-        export!("SetVertexShader", 2, shader::set),
-        export!("GetVertexShader", 2, shader::get),
-        export!("SetVertexShaderConstantF", 4, shader::set_constants),
-        export!("GetVertexShaderConstantF", 4, shader::get_constants),
+        export!("CreateVertexShader", 3, shader::create_vertex),
+        export!("SetVertexShader", 2, shader::set_vertex),
+        export!("GetVertexShader", 2, shader::get_vertex),
+        export!("SetVertexShaderConstantF", 4, shader::set_vertex_constants),
+        export!("GetVertexShaderConstantF", 4, shader::get_vertex_constants),
         export!("SetVertexShaderConstantI", 4, unsupported),
         export!("GetVertexShaderConstantI", 4, unsupported),
         export!("SetVertexShaderConstantB", 4, unsupported),
@@ -2223,11 +2219,11 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetStreamSourceFreq", 3, unsupported),
         export!("SetIndices", 2, set_indices),
         export!("GetIndices", 2, get_indices),
-        export!("CreatePixelShader", 3, unsupported),
-        export!("SetPixelShader", 2, set_fixed_function_shader),
-        export!("GetPixelShader", 2, unsupported),
-        export!("SetPixelShaderConstantF", 4, unsupported),
-        export!("GetPixelShaderConstantF", 4, unsupported),
+        export!("CreatePixelShader", 3, shader::create_pixel),
+        export!("SetPixelShader", 2, shader::set_pixel),
+        export!("GetPixelShader", 2, shader::get_pixel),
+        export!("SetPixelShaderConstantF", 4, shader::set_pixel_constants),
+        export!("GetPixelShaderConstantF", 4, shader::get_pixel_constants),
         export!("SetPixelShaderConstantI", 4, unsupported),
         export!("GetPixelShaderConstantI", 4, unsupported),
         export!("SetPixelShaderConstantB", 4, unsupported),

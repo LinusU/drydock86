@@ -1,15 +1,56 @@
-//! Shader Model 1.1 vertex shader objects and float constants.
+//! D3D9 shader objects and floating-point constant registers.
 
 use super::*;
-use d3d9_wgpu::{VERTEX_SHADER_CONSTANTS, VertexShader};
+use d3d9_wgpu::{PIXEL_SHADER_CONSTANTS, PixelShader, VERTEX_SHADER_CONSTANTS, VertexShader};
+
+#[derive(Clone)]
+pub(super) enum Program {
+    Vertex(VertexShader),
+    Pixel(PixelShader),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Vertex,
+    Pixel,
+}
+
+impl Stage {
+    fn index(self) -> usize {
+        usize::from(self == Self::Pixel)
+    }
+
+    fn max_constants(self) -> usize {
+        match self {
+            Self::Vertex => VERTEX_SHADER_CONSTANTS,
+            Self::Pixel => PIXEL_SHADER_CONSTANTS,
+        }
+    }
+
+    fn interface(self) -> &'static IfaceDef {
+        shader_interface(self == Self::Pixel)
+    }
+}
+
+pub(in crate::com) fn shader_interface(pixel: bool) -> &'static IfaceDef {
+    if pixel { &IDIRECT3DPIXELSHADER9 } else { &IDIRECT3DVERTEXSHADER9 }
+}
 
 pub(super) struct Binding {
     id: u32,
     bytecode: Vec<u32>,
-    shader: VertexShader,
+    shader: Program,
 }
 
-pub(super) fn create(s: &mut Session) -> ApiResult {
+pub(super) fn create_vertex(s: &mut Session) -> ApiResult {
+    create(s, Stage::Vertex)
+}
+
+pub(super) fn create_pixel(s: &mut Session) -> ApiResult {
+    create(s, Stage::Pixel)
+}
+
+fn create(s: &mut Session, stage: Stage) -> ApiResult {
     let [_, ptr, out] = s.args::<3>()?;
     if out == 0 || ptr == 0 {
         return ret(INVALID_CALL);
@@ -22,11 +63,15 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
         bytecode.push(token);
         Some(token)
     });
-    let shader = match VertexShader::from_tokens(tokens) {
+    let shader = match stage {
+        Stage::Vertex => VertexShader::from_tokens(tokens).map(Program::Vertex),
+        Stage::Pixel => PixelShader::from_tokens(tokens).map(Program::Pixel),
+    };
+    let shader = match shader {
         Ok(shader) => shader,
         Err(err) => return status(Err(err)),
     };
-    make_shader(s, owner, out, bytecode, shader)?;
+    make_shader(s, owner, out, bytecode, shader, stage)?;
     ret(S_OK)
 }
 
@@ -35,11 +80,13 @@ fn make_shader(
     device: u32,
     out: u32,
     bytecode: Vec<u32>,
-    shader: VertexShader,
+    shader: Program,
+    stage: Stage,
 ) -> Result<u32, ApiError> {
-    let id = s.com_new(ComKind::D3D9VertexShader { device, bytecode });
+    let pixel = stage == Stage::Pixel;
+    let id = s.com_new(ComKind::D3D9Shader { device, bytecode, pixel });
     s.com_addref(device);
-    if let Err(err) = s.out_iface(out, id, &IDIRECT3DVERTEXSHADER9) {
+    if let Err(err) = s.out_iface(out, id, stage.interface()) {
         s.com_release(id);
         return Err(err);
     }
@@ -47,70 +94,100 @@ fn make_shader(
         .d3d9_devices
         .get_mut(&device)
         .unwrap()
-        .vertex_shaders
+        .shaders
         .insert(id, shader);
     Ok(id)
 }
 
 pub(in crate::com) fn destroy(s: &mut Session, id: u32, device: u32) {
     if let Some(device) = s.host.d3d9_devices.get_mut(&device) {
-        device.vertex_shaders.remove(&id);
+        device.shaders.remove(&id);
     }
     s.com_release(device);
 }
 
-pub(super) fn set(s: &mut Session) -> ApiResult {
+pub(super) fn set_vertex(s: &mut Session) -> ApiResult {
+    set(s, Stage::Vertex)
+}
+
+pub(super) fn set_pixel(s: &mut Session) -> ApiResult {
+    set(s, Stage::Pixel)
+}
+
+fn set(s: &mut Session, stage: Stage) -> ApiResult {
     let [_, ptr] = s.args::<2>()?;
+    let owner = s.this_obj()?;
     if ptr == 0 {
         let d = device(s)?;
-        d.vertex_shader = None;
-        d.renderer.set_vertex_shader(None);
+        d.shader_bindings[stage.index()] = None;
+        match stage {
+            Stage::Vertex => d.renderer.set_vertex_shader(None),
+            Stage::Pixel => d.renderer.set_pixel_shader(None),
+        }
         return ret(S_OK);
     }
     let Some(id) = s.obj_of(ptr) else {
         return ret(INVALID_CALL);
     };
-    let Some(ComKind::D3D9VertexShader { bytecode, .. }) = s.com_obj(id).map(|o| &o.kind) else {
+    let Some(ComKind::D3D9Shader { device: parent, bytecode, pixel }) = s.com_obj(id).map(|o| &o.kind) else {
         return ret(INVALID_CALL);
     };
+    if *parent != owner || *pixel != (stage == Stage::Pixel) {
+        return ret(INVALID_CALL);
+    }
     let bytecode = bytecode.clone();
     let d = device(s)?;
-    let Some(shader) = d.vertex_shaders.get(&id) else {
+    let Some(shader) = d.shaders.get(&id) else {
         return ret(INVALID_CALL);
     };
-    d.renderer.set_vertex_shader(Some(shader));
-    d.vertex_shader = Some(Binding {
-        id,
-        bytecode,
-        shader: shader.clone(),
-    });
+    match shader {
+        Program::Vertex(shader) => d.renderer.set_vertex_shader(Some(shader)),
+        Program::Pixel(shader) => d.renderer.set_pixel_shader(Some(shader)),
+    }
+    d.shader_bindings[stage.index()] = Some(Binding { id, bytecode, shader: shader.clone() });
     ret(S_OK)
 }
 
-pub(super) fn get(s: &mut Session) -> ApiResult {
+pub(super) fn get_vertex(s: &mut Session) -> ApiResult {
+    get(s, Stage::Vertex)
+}
+
+pub(super) fn get_pixel(s: &mut Session) -> ApiResult {
+    get(s, Stage::Pixel)
+}
+
+fn get(s: &mut Session, stage: Stage) -> ApiResult {
     let [_, out] = s.args::<2>()?;
     if out == 0 {
         return ret(INVALID_CALL);
     }
-    let Some(binding) = device(s)?.vertex_shader.as_ref() else {
+    let Some(binding) = device(s)?.shader_bindings[stage.index()].as_ref() else {
         s.mem.write_u32(out, 0)?;
         return ret(S_OK);
     };
     let (id, bytecode, shader) = (binding.id, binding.bytecode.clone(), binding.shader.clone());
     if s.com_obj(id).is_some() {
-        return out_resource(s, out, id, &IDIRECT3DVERTEXSHADER9);
+        return out_resource(s, out, id, stage.interface());
     }
-    let id = make_shader(s, s.this_obj()?, out, bytecode, shader)?;
-    device(s)?.vertex_shader.as_mut().unwrap().id = id;
+    let id = make_shader(s, s.this_obj()?, out, bytecode, shader, stage)?;
+    device(s)?.shader_bindings[stage.index()].as_mut().unwrap().id = id;
     ret(S_OK)
 }
 
-pub(super) fn set_constants(s: &mut Session) -> ApiResult {
+pub(super) fn set_vertex_constants(s: &mut Session) -> ApiResult {
+    set_constants(s, Stage::Vertex)
+}
+
+pub(super) fn set_pixel_constants(s: &mut Session) -> ApiResult {
+    set_constants(s, Stage::Pixel)
+}
+
+fn set_constants(s: &mut Session, stage: Stage) -> ApiResult {
     let [_, first, ptr, count] = s.args::<4>()?;
     let Some(end) = first.checked_add(count) else {
         return ret(INVALID_CALL);
     };
-    if end as usize > VERTEX_SHADER_CONSTANTS || (ptr == 0 && count != 0) {
+    if end as usize > stage.max_constants() || (ptr == 0 && count != 0) {
         return ret(INVALID_CALL);
     }
     let mut values = Vec::with_capacity(count as usize);
@@ -121,10 +198,22 @@ pub(super) fn set_constants(s: &mut Session) -> ApiResult {
             }));
         }
     }
-    status(device(s)?.renderer.set_vertex_shader_constants(first, &values))
+    let renderer = &mut device(s)?.renderer;
+    status(match stage {
+        Stage::Vertex => renderer.set_vertex_shader_constants(first, &values),
+        Stage::Pixel => renderer.set_pixel_shader_constants(first, &values),
+    })
 }
 
-pub(super) fn get_constants(s: &mut Session) -> ApiResult {
+pub(super) fn get_vertex_constants(s: &mut Session) -> ApiResult {
+    get_constants(s, Stage::Vertex)
+}
+
+pub(super) fn get_pixel_constants(s: &mut Session) -> ApiResult {
+    get_constants(s, Stage::Pixel)
+}
+
+fn get_constants(s: &mut Session, stage: Stage) -> ApiResult {
     let [_, first, out, count] = s.args::<4>()?;
     let Some(end) = first.checked_add(count) else {
         return ret(INVALID_CALL);
@@ -132,10 +221,12 @@ pub(super) fn get_constants(s: &mut Session) -> ApiResult {
     if out == 0 && count != 0 {
         return ret(INVALID_CALL);
     }
-    let values = match device(s)?
-        .renderer
-        .vertex_shader_constants(first as usize..end as usize)
-    {
+    let range = first as usize..end as usize;
+    let renderer = &device(s)?.renderer;
+    let values = match match stage {
+        Stage::Vertex => renderer.vertex_shader_constants(range),
+        Stage::Pixel => renderer.pixel_shader_constants(range),
+    } {
         Ok(values) => values.to_vec(),
         Err(err) => return status(Err(err)),
     };
@@ -151,7 +242,7 @@ fn get_device(s: &mut Session) -> ApiResult {
     if out == 0 {
         return ret(INVALID_CALL);
     }
-    let Some(ComKind::D3D9VertexShader { device, .. }) = s.com_obj(s.this_obj()?).map(|o| &o.kind) else {
+    let Some(ComKind::D3D9Shader { device, .. }) = s.com_obj(s.this_obj()?).map(|o| &o.kind) else {
         return ret(INVALID_CALL);
     };
     out_resource(s, out, *device, &IDIRECT3DDEVICE9)
@@ -162,7 +253,7 @@ fn get_function(s: &mut Session) -> ApiResult {
     if size == 0 {
         return ret(INVALID_CALL);
     }
-    let Some(ComKind::D3D9VertexShader { bytecode, .. }) = s.com_obj(s.this_obj()?).map(|o| &o.kind) else {
+    let Some(ComKind::D3D9Shader { bytecode, .. }) = s.com_obj(s.this_obj()?).map(|o| &o.kind) else {
         return ret(INVALID_CALL);
     };
     let required = bytecode.len() as u32 * 4;
@@ -177,15 +268,24 @@ fn get_function(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
-pub(crate) static IDIRECT3DVERTEXSHADER9: IfaceDef = IfaceDef {
+static SHADER_METHODS: &[crate::api::ExportDef] = &[
+    export!("QueryInterface", 3, query_interface),
+    export!("AddRef", 1, add_ref),
+    export!("Release", 1, release),
+    export!("GetDevice", 2, get_device),
+    export!("GetFunction", 3, get_function),
+];
+
+static IDIRECT3DVERTEXSHADER9: IfaceDef = IfaceDef {
     name: "IDirect3DVertexShader9",
     iid: guid("efc5557e-6265-4613-8a94-43857889eb36"),
     module: "D3D9.DLL",
-    methods: &[
-        export!("QueryInterface", 3, query_interface),
-        export!("AddRef", 1, add_ref),
-        export!("Release", 1, release),
-        export!("GetDevice", 2, get_device),
-        export!("GetFunction", 3, get_function),
-    ],
+    methods: SHADER_METHODS,
+};
+
+static IDIRECT3DPIXELSHADER9: IfaceDef = IfaceDef {
+    name: "IDirect3DPixelShader9",
+    iid: guid("6d3bdbdc-5b02-4415-b852-ce5e8bccb289"),
+    module: "D3D9.DLL",
+    methods: SHADER_METHODS,
 };
