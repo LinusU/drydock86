@@ -11,7 +11,6 @@ pub(super) struct StateBlock {
     shader: Option<shader::Binding>,
     refs: [Option<u32>; 2],
     clipping: u32,
-    point_size: u32,
     adaptive_tess_y: u32,
     nvdb_states: [u32; 3],
 }
@@ -33,7 +32,6 @@ impl StateBlock {
             shader,
             refs,
             clipping: d.clipping,
-            point_size: d.point_size,
             adaptive_tess_y: d.adaptive_tess_y,
             nvdb_states: d.nvdb_states,
         };
@@ -131,7 +129,6 @@ fn apply(s: &mut Session) -> ApiResult {
     d.declaration = block.declaration.clone();
     d.shader_bindings[0] = block.shader.clone();
     d.clipping = block.clipping;
-    d.point_size = block.point_size;
     d.adaptive_tess_y = block.adaptive_tess_y;
     d.nvdb_states = block.nvdb_states;
     d.update_depth_bounds();

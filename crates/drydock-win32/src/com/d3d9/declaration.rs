@@ -84,9 +84,10 @@ fn as_fvf(elements: &[[u8; 8]]) -> Option<Fvf> {
             (2, 0, 0) => (0, Fvf::XYZ, 12),
             (3, 9, 0) => (0, Fvf::XYZRHW, 16),
             (2, 3, 0) => (1, Fvf::NORMAL, 12),
-            (4, 10, 0) => (2, Fvf::DIFFUSE, 4),
-            (4, 10, 1) => (3, Fvf::SPECULAR, 4),
-            (1, 5, 0) => (4, Fvf::TEX1, 8),
+            (0, 4, 0) => (2, Fvf::PSIZE, 4),
+            (4, 10, 0) => (3, Fvf::DIFFUSE, 4),
+            (4, 10, 1) => (4, Fvf::SPECULAR, 4),
+            (1, 5, 0) => (5, Fvf::TEX1, 8),
             _ => return None,
         };
         if order.is_some_and(|order| next <= order) {

@@ -43,6 +43,12 @@ const SOFTWARE_PROCESSING_USAGE: u32 = 0x10;
 const CLIPPING: u32 = 136;
 const CLIP_PLANE_ENABLE: u32 = 152;
 const POINT_SIZE: u32 = 154;
+const POINT_SIZE_MIN: u32 = 155;
+const POINT_SPRITE_ENABLE: u32 = 156;
+const POINT_SCALE_ENABLE: u32 = 157;
+const POINT_SCALE_A: u32 = 158;
+const POINT_SCALE_C: u32 = 160;
+const POINT_SIZE_MAX: u32 = 166;
 const RESZ_FORMAT: u32 = u32::from_le_bytes(*b"RESZ");
 const RESZ_TRIGGER: u32 = 0x7fa0_5000;
 const MULTISAMPLE_MASK: u32 = 162;
@@ -73,7 +79,6 @@ pub struct Device {
     software_vertex_processing: bool,
     mixed_vertex_processing: bool,
     clipping: u32,
-    point_size: u32,
     nvdb_states: [u32; 3],
     adaptive_tess_y: u32,
     textures: BTreeMap<u32, TextureResource>,
@@ -541,7 +546,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[39] = 0x3a; // Material sources, directional and positional lights, local viewer.
     caps[40] = d3d9_wgpu::MAX_ACTIVE_LIGHTS as u32;
     caps[41] = d3d9_wgpu::MAX_CLIP_PLANES as u32; // MaxUserClipPlanes
-    caps[44] = 1.0f32.to_bits(); // MaxPointSize
+    caps[44] = d3d9_wgpu::MAX_POINT_SIZE.to_bits(); // MaxPointSize
     caps[49] = 0xfffe_0300; // VertexShaderVersion
     caps[50] = d3d9_wgpu::VERTEX_SHADER_CONSTANTS as u32; // MaxVertexShaderConst
     caps[51] = 0xffff_0300; // PixelShaderVersion
@@ -789,7 +794,6 @@ fn create_device(s: &mut Session) -> ApiResult {
             software_vertex_processing: vertex_processing == SOFTWARE_VERTEX_PROCESSING,
             mixed_vertex_processing: vertex_processing == MIXED_VERTEX_PROCESSING,
             clipping: 1,
-            point_size: 1.0f32.to_bits(),
             nvdb_states: DEFAULT_NVDB_STATES,
             adaptive_tess_y: 0,
             front: None,
@@ -860,7 +864,6 @@ fn reset(s: &mut Session) -> ApiResult {
     d.auto_depth = d.renderer.depth_surface();
     d.reset_required = false;
     d.clipping = 1;
-    d.point_size = 1.0f32.to_bits();
     d.nvdb_states = DEFAULT_NVDB_STATES;
     d.adaptive_tess_y = 0;
     d.declaration = None;
@@ -2523,7 +2526,9 @@ fn set_render_state(s: &mut Session) -> ApiResult {
         return ret(S_OK);
     }
     if state == POINT_SIZE {
-        d.point_size = value;
+        let mut point = d.renderer.point_state();
+        point.size = f32::from_bits(value);
+        d.renderer.set_point_state(point);
         if value == RESZ_TRIGGER && !surface_readback::bound_depth_locked(d) {
             let source = d.renderer.depth_surface();
             let target = d.texture_bindings[0].and_then(|id| d.textures[&id].depth_target.as_ref());
@@ -2535,6 +2540,18 @@ fn set_render_state(s: &mut Session) -> ApiResult {
                 return status(d.renderer.resolve_depth_to_intz(&source, target));
             }
         }
+        return ret(S_OK);
+    }
+    if matches!(state, POINT_SIZE_MIN..=POINT_SCALE_C | POINT_SIZE_MAX) {
+        let mut point = d.renderer.point_state();
+        match state {
+            POINT_SIZE_MIN => point.min_size = f32::from_bits(value),
+            POINT_SIZE_MAX => point.max_size = f32::from_bits(value),
+            POINT_SPRITE_ENABLE => point.sprite_enabled = value != 0,
+            POINT_SCALE_ENABLE => point.scale_enabled = value != 0,
+            _ => point.attenuation[(state - POINT_SCALE_A) as usize] = f32::from_bits(value),
+        }
+        d.renderer.set_point_state(point);
         return ret(S_OK);
     }
     let r = &mut d.renderer;
@@ -2608,7 +2625,7 @@ fn draw_primitive_up(s: &mut Session) -> ApiResult {
     };
     let (kind, len) = len;
     let d = device(s)?;
-    if let Err(err) = d.renderer.check_primitive_up_streams() {
+    if let Err(err) = d.renderer.check_primitive_up_streams_for(kind) {
         return status(Err(err));
     }
     if count == 0 {

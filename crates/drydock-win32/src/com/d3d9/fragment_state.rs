@@ -309,6 +309,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
     }
     let d = device(s)?;
     let state_data = &d.fragment_state;
+    let point = d.renderer.point_state();
     let value = match state {
         9 => state_data.shade_mode,
         15 => u32::from(state_data.alpha_enabled),
@@ -323,7 +324,12 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         CLIPPING => d.clipping,
         super::CLIP_PLANE_ENABLE => d.renderer.clip_plane_mask(),
         super::MULTISAMPLE_MASK => d.renderer.sample_mask(),
-        super::POINT_SIZE => d.point_size,
+        POINT_SIZE => point.size.to_bits(),
+        POINT_SIZE_MIN => point.min_size.to_bits(),
+        POINT_SIZE_MAX => point.max_size.to_bits(),
+        POINT_SPRITE_ENABLE => u32::from(point.sprite_enabled),
+        POINT_SCALE_ENABLE => u32::from(point.scale_enabled),
+        POINT_SCALE_A..=POINT_SCALE_C => point.attenuation[(state - POINT_SCALE_A) as usize].to_bits(),
         SCISSOR_ENABLE => u32::from(d.renderer.scissor_enabled()),
         SRGB_WRITE => u32::from(d.renderer.srgb_write()),
         171 => state_data.blend.operation as u32,
