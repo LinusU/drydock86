@@ -91,6 +91,7 @@ pub fn can_satisfy(s: &Session, tid: u32, w: &WaitKind) -> bool {
     let any = |objs: &[ObjId]| objs.iter().any(|&o| is_signaled(s, o, tid));
     match w {
         WaitKind::Sleep => false,
+        WaitKind::ConditionVariable { notified, .. } => *notified,
         WaitKind::Objects { objs, all } => {
             !objs.is_empty()
                 && if *all {
@@ -118,6 +119,7 @@ pub fn can_satisfy(s: &Session, tid: u32, w: &WaitKind) -> bool {
 pub fn try_satisfy(s: &mut Session, tid: u32, w: &WaitKind) -> Option<Resume> {
     match w {
         WaitKind::Sleep => None,
+        WaitKind::ConditionVariable { notified, .. } => notified.then_some(Resume::Signaled(0)),
         WaitKind::Objects { objs, all } => try_objects(s, tid, objs, *all),
         WaitKind::Message { objs, wake_mask } => {
             if let Some(r) = try_objects(s, tid, objs, false) {

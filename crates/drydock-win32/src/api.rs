@@ -143,6 +143,7 @@ pub enum WaitKind {
     MmTimer,
     /// A contended SRWLOCK at this guest address.
     SrwLock { addr: u32, exclusive: bool },
+    ConditionVariable { addr: u32, notified: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

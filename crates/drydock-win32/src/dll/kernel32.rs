@@ -25,6 +25,7 @@ pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 pub const ERROR_MOD_NOT_FOUND: u32 = 126;
 pub const ERROR_PROC_NOT_FOUND: u32 = 127;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_TIMEOUT: u32 = 1460;
 pub const ERROR_NOT_SUPPORTED: u32 = 50;
 pub const ERROR_INVALID_ADDRESS: u32 = 487;
 pub const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
@@ -41,6 +42,10 @@ pub enum K32Cont {
         calls: Vec<StartupCall>,
         next: usize,
     },
+    ReacquireSrw {
+        lock: u32,
+        exclusive: bool,
+    },
 }
 
 pub fn resume(s: &mut Session, c: K32Cont, v: Resume) -> ApiResult {
@@ -51,6 +56,13 @@ pub fn resume(s: &mut Session, c: K32Cont, v: Resume) -> ApiResult {
                 return Ok(ApiRet::Ret(0));
             }
             run_init_calls(base, calls, next)
+        }
+        K32Cont::ReacquireSrw { lock, exclusive } => {
+            let success = !matches!(v, Resume::TimedOut);
+            if !success {
+                s.set_last_error(ERROR_TIMEOUT);
+            }
+            acquire_srw_or_wait(s, lock, exclusive, u32::from(success))
         }
     }
 }
@@ -881,13 +893,17 @@ fn acquire_srw_lock_shared(s: &mut Session) -> ApiResult {
 
 fn acquire_srw_lock(s: &mut Session, exclusive: bool) -> ApiResult {
     let [addr] = s.args::<1>()?;
+    acquire_srw_or_wait(s, addr, exclusive, 0)
+}
+
+fn acquire_srw_or_wait(s: &mut Session, addr: u32, exclusive: bool, result: u32) -> ApiResult {
     if crate::sync::try_acquire_srw(s, addr, exclusive)? {
-        return Ok(ApiRet::Ret(0));
+        return Ok(ApiRet::Ret(result));
     }
     Ok(ApiRet::Block(Block {
         wait: WaitKind::SrwLock { addr, exclusive },
         deadline: None,
-        cont: Cont::ReturnConst(0),
+        cont: Cont::ReturnConst(result),
     }))
 }
 
@@ -910,6 +926,63 @@ fn release_srw_lock_exclusive(s: &mut Session) -> ApiResult {
 fn release_srw_lock_shared(s: &mut Session) -> ApiResult {
     let [addr] = s.args::<1>()?;
     crate::sync::release_srw(s, addr, false)?;
+    Ok(ApiRet::Ret(0))
+}
+
+fn initialize_condition_variable(s: &mut Session) -> ApiResult {
+    let [addr] = s.args::<1>()?;
+    s.mem.write_u32(addr, 0)?;
+    Ok(ApiRet::Ret(0))
+}
+
+fn sleep_condition_variable_srw(s: &mut Session) -> ApiResult {
+    const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 1;
+    let [addr, lock, timeout, flags] = s.args::<4>()?;
+    if flags & !CONDITION_VARIABLE_LOCKMODE_SHARED != 0 {
+        s.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiRet::Ret(0));
+    }
+    let exclusive = flags == 0;
+    s.mem.read_u32(addr)?;
+    // API transitions are atomic with respect to the guest scheduler. The wait
+    // will be published before another thread can take the released lock.
+    crate::sync::release_srw(s, lock, exclusive)?;
+    Ok(ApiRet::Block(Block {
+        wait: WaitKind::ConditionVariable { addr, notified: false },
+        deadline: s.deadline(timeout),
+        cont: Cont::Kernel32(K32Cont::ReacquireSrw { lock, exclusive }),
+    }))
+}
+
+fn wake_condition_variable(s: &mut Session) -> ApiResult {
+    notify_condition_variable(s, false)
+}
+
+fn wake_all_condition_variable(s: &mut Session) -> ApiResult {
+    notify_condition_variable(s, true)
+}
+
+fn notify_condition_variable(s: &mut Session, all: bool) -> ApiResult {
+    let [addr] = s.args::<1>()?;
+    s.mem.read_u32(addr)?;
+    for thread in s.sched.threads.values_mut() {
+        let ThreadState::Blocked { block, .. } = &mut thread.state else {
+            continue;
+        };
+        let WaitKind::ConditionVariable {
+            addr: waiting_on,
+            notified,
+        } = &mut block.wait
+        else {
+            continue;
+        };
+        if *waiting_on == addr && !*notified {
+            *notified = true;
+            if !all {
+                break;
+            }
+        }
+    }
     Ok(ApiRet::Ret(0))
 }
 
@@ -1974,6 +2047,10 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("HeapReAlloc", 4, heap_realloc),
     export!("HeapSize", 3, heap_size),
     export!("HeapValidate", 3, heap_validate),
+    export!("InitializeConditionVariable", 1, initialize_condition_variable),
+    export!("SleepConditionVariableSRW", 4, sleep_condition_variable_srw),
+    export!("WakeConditionVariable", 1, wake_condition_variable),
+    export!("WakeAllConditionVariable", 1, wake_all_condition_variable),
     export!("InitializeSRWLock", 1, initialize_srw_lock),
     export!("AcquireSRWLockExclusive", 1, acquire_srw_lock_exclusive),
     export!("AcquireSRWLockShared", 1, acquire_srw_lock_shared),
