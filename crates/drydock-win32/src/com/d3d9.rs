@@ -37,6 +37,9 @@ const DEVICE_LOST: u32 = 0x8876_0868;
 const DEVICE_NOT_RESET: u32 = 0x8876_0869;
 const MAX_VERTEX_STREAMS: usize = 16;
 const SOFTWARE_VERTEX_PROCESSING: u32 = 0x20;
+const HARDWARE_VERTEX_PROCESSING: u32 = 0x40;
+const MIXED_VERTEX_PROCESSING: u32 = 0x80;
+const SOFTWARE_PROCESSING_USAGE: u32 = 0x10;
 const CLIPPING: u32 = 136;
 const CLIP_PLANE_ENABLE: u32 = 152;
 const POINT_SIZE: u32 = 154;
@@ -68,6 +71,7 @@ pub struct Device {
     auto_depth: Option<DepthSurface>,
     in_scene: bool,
     software_vertex_processing: bool,
+    mixed_vertex_processing: bool,
     clipping: u32,
     point_size: u32,
     nvdb_states: [u32; 3],
@@ -719,7 +723,8 @@ fn create_device(s: &mut Session) -> ApiResult {
     if adapter != 0 || kind != 1 {
         return ret(INVALID_CALL);
     }
-    if !matches!(behavior & 0xe0, 0x20 | 0x40) {
+    let vertex_processing = behavior & 0xe0;
+    if !matches!(vertex_processing, SOFTWARE_VERTEX_PROCESSING | HARDWARE_VERTEX_PROCESSING | MIXED_VERTEX_PROCESSING) {
         return ret(NOT_AVAILABLE);
     }
     let presentation = match read_presentation(s, params, focus)? {
@@ -755,6 +760,18 @@ fn create_device(s: &mut Session) -> ApiResult {
         }
         device.set_depth_enable(true);
     }
+    if vertex_processing != HARDWARE_VERTEX_PROCESSING {
+        match device.enable_software_vertex_constants() {
+            Ok(()) if vertex_processing == SOFTWARE_VERTEX_PROCESSING => {
+                if let Err(err) = device.set_software_vertex_processing(true) {
+                    return status(Err(err));
+                }
+            }
+            Ok(()) => (),
+            Err(err) if vertex_processing == MIXED_VERTEX_PROCESSING => return status(Err(err)),
+            Err(_) => (), // Keep the basic software-mode path on adapters without vertex storage.
+        }
+    }
     let auto_depth = device.depth_surface();
     let creator_thread = s.tid();
     let parent = s.this_obj()?;
@@ -769,7 +786,8 @@ fn create_device(s: &mut Session) -> ApiResult {
         Device {
             renderer: device,
             in_scene: false,
-            software_vertex_processing: behavior & SOFTWARE_VERTEX_PROCESSING != 0,
+            software_vertex_processing: vertex_processing == SOFTWARE_VERTEX_PROCESSING,
+            mixed_vertex_processing: vertex_processing == MIXED_VERTEX_PROCESSING,
             clipping: 1,
             point_size: 1.0f32.to_bits(),
             nvdb_states: DEFAULT_NVDB_STATES,
@@ -2088,6 +2106,17 @@ fn upload_mapped_streams(
     ret(S_OK)
 }
 
+fn mixed_software_streams_valid(d: &Device, indexed: bool) -> bool {
+    if !d.mixed_vertex_processing || !d.software_vertex_processing {
+        return true;
+    }
+    let valid_buffer = |id| d.buffers.get(&id).is_some_and(|buffer| buffer.usage & SOFTWARE_PROCESSING_USAGE != 0);
+    (!indexed || d.index_id.is_some_and(valid_buffer))
+        && d.streams.iter().enumerate().all(|(index, stream)| {
+            !d.renderer.uses_vertex_stream(index as u32) || stream.is_none_or(|stream| valid_buffer(stream.id))
+        })
+}
+
 fn draw_primitive(s: &mut Session) -> ApiResult {
     let [_, kind, start, count] = s.args::<4>()?;
     let Ok(kind) = PrimitiveType::try_from(kind) else {
@@ -2096,6 +2125,9 @@ fn draw_primitive(s: &mut Session) -> ApiResult {
     let owner = s.this_obj()?;
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     if d.in_scene && count != 0 {
+        if !mixed_software_streams_valid(d, false) {
+            return ret(INVALID_CALL);
+        }
         match residency::prepare_draw(&s.mem, d)? {
             ApiRet::Ret(S_OK) => (),
             failure => return Ok(failure),
@@ -2121,6 +2153,9 @@ fn draw_indexed_primitive(s: &mut Session) -> ApiResult {
     let owner = s.this_obj()?;
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     if d.in_scene && count != 0 {
+        if !mixed_software_streams_valid(d, true) {
+            return ret(INVALID_CALL);
+        }
         match residency::prepare_draw(&s.mem, d)? {
             ApiRet::Ret(S_OK) => (),
             failure => return Ok(failure),
@@ -2534,6 +2569,31 @@ fn set_render_state(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
+fn set_software_vertex_processing(s: &mut Session) -> ApiResult {
+    let enabled = s.arg(1)? != 0;
+    let d = device(s)?;
+    if !d.mixed_vertex_processing {
+        return ret(INVALID_CALL);
+    }
+    if d.software_vertex_processing == enabled {
+        return ret(S_OK);
+    }
+    let clipping = !enabled || d.clipping != 0;
+    if let Err(err) = d.renderer.set_depth_clip_enable(clipping) {
+        return status(Err(err));
+    }
+    if let Err(err) = d.renderer.set_software_vertex_processing(enabled) {
+        return status(Err(err));
+    }
+    d.renderer.set_user_clipping(clipping);
+    d.software_vertex_processing = enabled;
+    ret(S_OK)
+}
+
+fn get_software_vertex_processing(s: &mut Session) -> ApiResult {
+    ret(u32::from(device(s)?.software_vertex_processing))
+}
+
 fn draw_primitive_up(s: &mut Session) -> ApiResult {
     let [_, raw, count, ptr, stride] = s.args::<5>()?;
     let len = match PrimitiveType::try_from(raw).and_then(|kind| {
@@ -2919,8 +2979,8 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetCurrentTexturePalette", 2, unsupported),
         export!("SetScissorRect", 2, set_scissor_rect),
         export!("GetScissorRect", 2, get_scissor_rect),
-        export!("SetSoftwareVertexProcessing", 2, unsupported),
-        unhandled!("GetSoftwareVertexProcessing", 1),
+        export!("SetSoftwareVertexProcessing", 2, set_software_vertex_processing),
+        export!("GetSoftwareVertexProcessing", 1, get_software_vertex_processing),
         export!("SetNPatchMode", 2, unsupported),
         unhandled!("GetNPatchMode", 1),
         export!("DrawPrimitive", 4, draw_primitive),

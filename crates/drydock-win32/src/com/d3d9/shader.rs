@@ -20,9 +20,9 @@ impl Stage {
         usize::from(self == Self::Pixel)
     }
 
-    fn max_constants(self) -> usize {
+    fn max_constants(self, device: &Device) -> usize {
         match self {
-            Self::Vertex => VERTEX_SHADER_CONSTANTS,
+            Self::Vertex => device.renderer.vertex_shader_constant_count(),
             Self::Pixel => PIXEL_SHADER_3_CONSTANTS,
         }
     }
@@ -58,6 +58,8 @@ fn create(s: &mut Session, stage: Stage) -> ApiResult {
     }
     s.mem.write_u32(out, 0)?;
     let owner = s.this_obj()?;
+    let extended_vertex_constants = stage == Stage::Vertex
+        && device(s)?.renderer.vertex_shader_constant_count() > VERTEX_SHADER_CONSTANTS;
     let mut bytecode = Vec::new();
     let tokens = (0..=65_536).map_while(|i| {
         let token = s.mem.read_u32(ptr.checked_add(i * 4)?).ok()?;
@@ -65,6 +67,9 @@ fn create(s: &mut Session, stage: Stage) -> ApiResult {
         Some(token)
     });
     let shader = match stage {
+        Stage::Vertex if extended_vertex_constants => {
+            VertexShader::from_tokens_with_software_constants(tokens).map(Program::Vertex)
+        }
         Stage::Vertex => VertexShader::from_tokens(tokens).map(Program::Vertex),
         Stage::Pixel => PixelShader::from_tokens(tokens).map(Program::Pixel),
     };
@@ -302,7 +307,7 @@ fn set_constants(s: &mut Session, stage: Stage) -> ApiResult {
     let Some(end) = first.checked_add(count) else {
         return ret(INVALID_CALL);
     };
-    if end as usize > stage.max_constants() || (ptr == 0 && count != 0) {
+    if end as usize > stage.max_constants(device(s)?) || (ptr == 0 && count != 0) {
         return ret(INVALID_CALL);
     }
     let mut values = Vec::with_capacity(count as usize);
