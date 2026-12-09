@@ -165,7 +165,7 @@ fn get_command_line_w(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(s.process.cmdline_w))
 }
 
-fn get_startup_info_a(s: &mut Session) -> ApiResult {
+fn get_startup_info(s: &mut Session) -> ApiResult {
     let [p] = s.args::<1>()?;
     let mut b = vec![0u8; 68];
     b[0..4].copy_from_slice(&68u32.to_le_bytes());
@@ -747,6 +747,13 @@ fn duplicate_handle(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(1))
 }
 
+fn initialize_slist_head(s: &mut Session) -> ApiResult {
+    let [head] = s.args::<1>()?;
+    // The PE32 header contains a 32-bit pointer and 16-bit depth and sequence.
+    s.mem.fill(head, 8, 0)?;
+    Ok(ApiRet::Ret(0))
+}
+
 // Critical sections (the guest-memory struct is authoritative).
 fn initialize_critical_section(s: &mut Session) -> ApiResult {
     let [cs] = s.args::<1>()?;
@@ -759,6 +766,16 @@ fn initialize_critical_section(s: &mut Session) -> ApiResult {
 fn initialize_critical_section_and_spin_count(s: &mut Session) -> ApiResult {
     initialize_critical_section(s)?;
     Ok(ApiRet::Ret(1))
+}
+
+fn initialize_critical_section_ex(s: &mut Session) -> ApiResult {
+    const CRITICAL_SECTION_NO_DEBUG_INFO: u32 = 0x0100_0000;
+    let [_cs, _spin_count, flags] = s.args::<3>()?;
+    if flags & !CRITICAL_SECTION_NO_DEBUG_INFO != 0 {
+        s.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiRet::Ret(0));
+    }
+    initialize_critical_section_and_spin_count(s)
 }
 
 fn delete_critical_section(s: &mut Session) -> ApiResult {
@@ -1395,12 +1412,20 @@ fn load_library_w(s: &mut Session) -> ApiResult {
     load_library_common(s, &name)
 }
 fn load_library_ex_a(s: &mut Session) -> ApiResult {
-    let [p, _f, flags] = s.args::<3>()?;
+    let [p, _file, flags] = s.args::<3>()?;
     let name = s.read_str(p)?;
+    load_library_ex(s, &name, flags)
+}
+fn load_library_ex_w(s: &mut Session) -> ApiResult {
+    let [p, _file, flags] = s.args::<3>()?;
+    let name = s.read_wstr(p)?;
+    load_library_ex(s, &name, flags)
+}
+fn load_library_ex(s: &mut Session, name: &str, flags: u32) -> ApiResult {
     if flags & 0x2 != 0 {
         s.missing("LoadLibraryEx", format!("LOAD_LIBRARY_AS_DATAFILE for {name}"));
     }
-    load_library_common(s, &name)
+    load_library_common(s, name)
 }
 
 fn free_library(s: &mut Session) -> ApiResult {
@@ -1829,7 +1854,8 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("GetPriorityClass", 1, get_priority_class),
     export!("GetProcAddress", 2, get_proc_address),
     export!("GetProcessHeap", 0, get_process_heap),
-    export!("GetStartupInfoA", 1, get_startup_info_a),
+    export!("GetStartupInfoA", 1, get_startup_info),
+    export!("GetStartupInfoW", 1, get_startup_info),
     export!("GetStdHandle", 1, get_std_handle),
     export!("GetStringTypeA", 5, get_string_type_a),
     export!("GetStringTypeExA", 5, get_string_type_ex_a),
@@ -1872,6 +1898,8 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("HeapReAlloc", 4, heap_realloc),
     export!("HeapSize", 3, heap_size),
     export!("HeapValidate", 3, heap_validate),
+    export!("InitializeSListHead", 1, initialize_slist_head),
+    export!("InitializeCriticalSectionEx", 3, initialize_critical_section_ex),
     export!("InitializeCriticalSection", 1, initialize_critical_section),
     export!(
         "InitializeCriticalSectionAndSpinCount",
@@ -1895,6 +1923,7 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("LeaveCriticalSection", 1, leave_critical_section),
     export!("LoadLibraryA", 1, load_library_a),
     export!("LoadLibraryExA", 3, load_library_ex_a),
+    export!("LoadLibraryExW", 3, load_library_ex_w),
     export!("LoadLibraryW", 1, load_library_w),
     export!("LoadResource", 2, load_resource),
     export!("LocalAlloc", 2, global_alloc),
