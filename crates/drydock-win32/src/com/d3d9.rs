@@ -250,7 +250,7 @@ fn write_display_mode(s: &mut Session, out: u32, mode: crate::dll::user32::Displ
 fn display_format(format: u32) -> Option<ColorFormat> {
     match ColorFormat::try_from(format).ok()? {
         format @ (ColorFormat::A8R8G8B8 | ColorFormat::X8R8G8B8) => Some(format),
-        ColorFormat::A32B32G32R32F => None,
+        _ => None,
     }
 }
 
@@ -323,19 +323,30 @@ fn check_device_format(s: &mut Session) -> ApiResult {
     if autogen && (resource != TEXTURE || !matches!(base_usage, 0 | RENDER_TARGET | DYNAMIC_TEXTURE)) {
         return ret(NOT_AVAILABLE);
     }
+    let features = s.renderer().map(|renderer| renderer.gpu.device.features()).unwrap_or_default();
     let supported = match (base_usage, resource) {
-        (RENDER_TARGET, SURFACE) => ColorFormat::try_from(format).is_ok(),
+        (RENDER_TARGET | 0x80000, TEXTURE | SURFACE) => ColorFormat::try_from(format).is_ok_and(|format| {
+            let Ok(renderer) = s.renderer() else { return false; };
+            let gpu = &renderer.gpu;
+            let factory = Direct3D9::new_on_adapter(gpu.device.clone(), gpu.queue.clone(), gpu.adapter.clone());
+            if base_usage == RENDER_TARGET {
+                factory.supports_render_target(format)
+            } else {
+                factory.supports_render_target_blending(format)
+            }
+        }),
         (0, SURFACE) => {
             surface_readback::plain_format(format).is_some() || PlanarYuvFormat::try_from(format).is_ok()
         }
-        (RENDER_TARGET, TEXTURE) => display_format(format).is_some(),
-        (0x40000, TEXTURE | SURFACE) => display_format(format).is_some(),
-        (0 | DYNAMIC_TEXTURE, TEXTURE) => TextureFormat::try_from(format)
-            .is_ok_and(|format| !matches!(format, TextureFormat::A32B32G32R32F | TextureFormat::Intz)),
-        (0x20000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(|format| {
-            let features = s.renderer().map(|renderer| renderer.gpu.device.features()).unwrap_or_default();
-            format.supports_linear_sampling(features)
+        (0x40000, TEXTURE | SURFACE) => ColorFormat::try_from(format)
+            .is_ok_and(ColorFormat::supports_srgb_write),
+        (0 | DYNAMIC_TEXTURE, TEXTURE) => TextureFormat::try_from(format).is_ok_and(|format| {
+            !matches!(format, TextureFormat::Intz | TextureFormat::P8)
+                && (format != TextureFormat::A16B16G16R16
+                    || features.contains(drydock_gfx::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM))
         }),
+        (0x20000, TEXTURE) => TextureFormat::try_from(format)
+            .is_ok_and(|format| format.supports_linear_sampling(features)),
         (0x08000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::is_bump_map),
         (0x10000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::supports_srgb_sampling),
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
@@ -345,7 +356,8 @@ fn check_device_format(s: &mut Session) -> ApiResult {
     if !supported || display_format(display).is_none() {
         return ret(NOT_AVAILABLE);
     }
-    ret(if autogen && ColorFormat::try_from(format).is_err() { NO_AUTOGEN } else { S_OK })
+    let can_autogen = ColorFormat::try_from(format).is_ok_and(ColorFormat::supports_srgb_write);
+    ret(if autogen && !can_autogen { NO_AUTOGEN } else { S_OK })
 }
 
 fn check_device_format_conversion(s: &mut Session) -> ApiResult {
@@ -824,7 +836,7 @@ fn create_texture(s: &mut Session) -> ApiResult {
     {
         return ret(NOT_AVAILABLE);
     }
-    if format == TextureFormat::A32B32G32R32F as u32
+    if format == TextureFormat::P8 as u32
         || (format == TextureFormat::Intz as u32) != (base_usage == DEPTH_STENCIL)
     {
         return ret(NOT_AVAILABLE);
@@ -853,7 +865,9 @@ fn create_texture(s: &mut Session) -> ApiResult {
         };
         depth_target = Some(surface);
         (TextureStorage::Gpu(texture), None)
-    } else if autogen && let Ok(format) = ColorFormat::try_from(format) {
+    } else if autogen && let Ok(format) = ColorFormat::try_from(format)
+        && format.supports_srgb_write()
+    {
         let desc = TextureDesc { width, height, format };
         let texture = match renderer.create_autogen_texture(desc) {
             Ok(texture) => texture,

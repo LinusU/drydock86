@@ -56,7 +56,11 @@ fn color_desc(target: &RenderTarget) -> TextureDesc<TextureFormat> {
 pub(super) fn plain_format(format: u32) -> Option<TextureFormat> {
     let format = TextureFormat::try_from(format).ok()?;
     matches!(format, TextureFormat::A8R8G8B8 | TextureFormat::X8R8G8B8
-        | TextureFormat::A32B32G32R32F | TextureFormat::R5G6B5 | TextureFormat::Yuy2 | TextureFormat::Uyvy).then_some(format)
+        | TextureFormat::R5G6B5 | TextureFormat::G16R16 | TextureFormat::A16B16G16R16
+        | TextureFormat::P8 | TextureFormat::L8 | TextureFormat::Dxt1
+        | TextureFormat::R16F | TextureFormat::G16R16F | TextureFormat::A16B16G16R16F
+        | TextureFormat::R32F | TextureFormat::G32R32F | TextureFormat::A32B32G32R32F
+        | TextureFormat::Yuy2 | TextureFormat::Uyvy).then_some(format)
 }
 
 pub(super) fn create(s: &mut Session) -> ApiResult {
@@ -126,6 +130,9 @@ pub(super) fn lock(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, fl
                 return ret(INVALID_CALL);
             };
             let layout = texture_transfer::layout(surface.desc);
+            if !layout.aligned(rect, surface.desc) {
+                return ret(INVALID_CALL);
+            }
             (layout.pitch, surface.guest + layout.offset(rect.left, rect.top), &mut surface.locked)
         }
         Some(Surface::PlanarYuv(surface)) if !surface.locked => {
@@ -232,6 +239,17 @@ fn unlock_target(s: &mut Session, owner: u32, id: u32) -> ApiResult {
     ret(S_OK)
 }
 
+// Every nonzero byte divided by 255 is a normal binary16 value.
+fn unorm8_to_half(channel: u8) -> u16 {
+    if channel == 0 {
+        return 0;
+    }
+    let bits = (f32::from(channel) / 255.0).to_bits();
+    let base = ((bits >> 13) - (112 << 10)) as u16;
+    let remainder = bits & 0x1fff;
+    base + u16::from(remainder > 0x1000 || (remainder == 0x1000 && base & 1 != 0))
+}
+
 pub(super) fn color_fill(s: &mut Session) -> ApiResult {
     let [_, surface, rect, color] = s.args::<4>()?;
     let Some(id) = s.obj_of(surface) else {
@@ -251,22 +269,48 @@ pub(super) fn color_fill(s: &mut Session) -> ApiResult {
                 return ret(INVALID_CALL);
             };
             let layout = texture_transfer::layout(surface.desc);
-            let width = (rect.right - rect.left) as usize;
-            let row = match surface.desc.format {
-                TextureFormat::A32B32G32R32F => {
-                    let [a, r, g, b] = color.to_be_bytes();
-                    let pixel = [r, g, b, a].map(|channel| (f32::from(channel) / 255.0).to_le_bytes());
-                    pixel.as_flattened().repeat(width)
+            if !layout.aligned(rect, surface.desc) {
+                return ret(INVALID_CALL);
+            }
+            use TextureFormat::*;
+            let [a, r, g, b] = color.to_be_bytes();
+            let channels = [r, g, b, a];
+            let pixel = match surface.desc.format {
+                A8R8G8B8 => color.to_le_bytes().to_vec(),
+                X8R8G8B8 => (color | 0xff00_0000).to_le_bytes().to_vec(),
+                R5G6B5 => texture_transfer::rgb565(r, g, b).to_le_bytes().to_vec(),
+                P8 => vec![b],
+                L8 => vec![r],
+                G16R16 | A16B16G16R16 => {
+                    let bytes = channels.map(|channel| [channel, channel]);
+                    bytes.as_flattened()[..surface.desc.format.bytes_per_block() as usize].to_vec()
                 }
-                TextureFormat::R5G6B5 => {
-                    let [_, red, green, blue] = color.to_be_bytes();
-                    texture_transfer::rgb565(red, green, blue).to_le_bytes().repeat(width)
+                R16F | G16R16F | A16B16G16R16F => {
+                    let bytes = channels.map(|channel| unorm8_to_half(channel).to_le_bytes());
+                    bytes.as_flattened()[..surface.desc.format.bytes_per_block() as usize].to_vec()
                 }
-                TextureFormat::Yuy2 | TextureFormat::Uyvy => return ret(INVALID_CALL),
-                TextureFormat::X8R8G8B8 => (color | 0xff00_0000).to_le_bytes().repeat(width),
-                _ => color.to_le_bytes().repeat(width),
+                R32F | G32R32F | A32B32G32R32F => {
+                    let bytes = channels.map(|channel| (f32::from(channel) / 255.0).to_le_bytes());
+                    bytes.as_flattened()[..surface.desc.format.bytes_per_block() as usize].to_vec()
+                }
+                Dxt1 => {
+                    let mut block = [0; 8];
+                    if a < 128 {
+                        // Equal endpoints and selector 3 encode transparent black.
+                        block[4..].fill(0xff);
+                    } else {
+                        let endpoint = texture_transfer::rgb565(r, g, b).to_le_bytes();
+                        block[..2].copy_from_slice(&endpoint);
+                        block[2..4].copy_from_slice(&endpoint);
+                    }
+                    block.to_vec()
+                }
+                _ => return ret(INVALID_CALL),
             };
-            for y in rect.top..rect.bottom {
+            let [block_width, block_height] = surface.desc.format.block_extent();
+            let width = (rect.right - rect.left) as u32;
+            let row = pixel.repeat(width.div_ceil(block_width) as usize);
+            for y in (rect.top..rect.bottom).step_by(block_height as usize) {
                 s.mem.write(surface.guest + layout.offset(rect.left, y), &row)?;
             }
             ret(S_OK)

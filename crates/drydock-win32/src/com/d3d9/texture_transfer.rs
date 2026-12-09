@@ -37,7 +37,7 @@ impl Layout {
         y as u32 / self.block_height * self.pitch + x as u32 / self.block_width * self.block_bytes
     }
 
-    fn aligned(&self, rect: Rect, desc: TextureDesc<TextureFormat>) -> bool {
+    pub(super) fn aligned(&self, rect: Rect, desc: TextureDesc<TextureFormat>) -> bool {
         (rect.left as u32).is_multiple_of(self.block_width)
             && (rect.top as u32).is_multiple_of(self.block_height)
             && (rect.right as u32 == desc.width || (rect.right as u32).is_multiple_of(self.block_width))
