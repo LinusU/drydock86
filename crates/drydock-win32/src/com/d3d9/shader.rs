@@ -175,14 +175,22 @@ fn get(s: &mut Session, stage: Stage) -> ApiResult {
 }
 
 pub(super) fn set_vertex_integers(s: &mut Session) -> ApiResult {
-    set_vertex_control(s, true)
+    set_control(s, Stage::Vertex, true)
 }
 
 pub(super) fn set_vertex_booleans(s: &mut Session) -> ApiResult {
-    set_vertex_control(s, false)
+    set_control(s, Stage::Vertex, false)
 }
 
-fn set_vertex_control(s: &mut Session, is_integer: bool) -> ApiResult {
+pub(super) fn set_pixel_integers(s: &mut Session) -> ApiResult {
+    set_control(s, Stage::Pixel, true)
+}
+
+pub(super) fn set_pixel_booleans(s: &mut Session) -> ApiResult {
+    set_control(s, Stage::Pixel, false)
+}
+
+fn set_control(s: &mut Session, stage: Stage, is_integer: bool) -> ApiResult {
     let [_, first, ptr, count] = s.args::<4>()?;
     let Some(end) = first.checked_add(count) else {
         return ret(INVALID_CALL);
@@ -204,33 +212,41 @@ fn set_vertex_control(s: &mut Session, is_integer: bool) -> ApiResult {
                 })
             })
             .collect();
-        status(
-            device(s)?
-                .renderer
-                .set_vertex_shader_integers(first, &values),
-        )
+        let renderer = &mut device(s)?.renderer;
+        status(match stage {
+            Stage::Vertex => renderer.set_vertex_shader_integers(first, &values),
+            Stage::Pixel => renderer.set_pixel_shader_integers(first, &values),
+        })
     } else {
         let values: Vec<_> = bytes
             .chunks_exact(4)
             .map(|value| u32::from_le_bytes(value.try_into().unwrap()))
             .collect();
-        status(
-            device(s)?
-                .renderer
-                .set_vertex_shader_booleans(first, &values),
-        )
+        let renderer = &mut device(s)?.renderer;
+        status(match stage {
+            Stage::Vertex => renderer.set_vertex_shader_booleans(first, &values),
+            Stage::Pixel => renderer.set_pixel_shader_booleans(first, &values),
+        })
     }
 }
 
 pub(super) fn get_vertex_integers(s: &mut Session) -> ApiResult {
-    get_vertex_control(s, true)
+    get_control(s, Stage::Vertex, true)
 }
 
 pub(super) fn get_vertex_booleans(s: &mut Session) -> ApiResult {
-    get_vertex_control(s, false)
+    get_control(s, Stage::Vertex, false)
 }
 
-fn get_vertex_control(s: &mut Session, is_integer: bool) -> ApiResult {
+pub(super) fn get_pixel_integers(s: &mut Session) -> ApiResult {
+    get_control(s, Stage::Pixel, true)
+}
+
+pub(super) fn get_pixel_booleans(s: &mut Session) -> ApiResult {
+    get_control(s, Stage::Pixel, false)
+}
+
+fn get_control(s: &mut Session, stage: Stage, is_integer: bool) -> ApiResult {
     let [_, first, out, count] = s.args::<4>()?;
     let Some(end) = first.checked_add(count) else {
         return ret(INVALID_CALL);
@@ -241,7 +257,11 @@ fn get_vertex_control(s: &mut Session, is_integer: bool) -> ApiResult {
     let range = first as usize..end as usize;
     let renderer = &device(s)?.renderer;
     let bytes: Vec<_> = if is_integer {
-        match renderer.vertex_shader_integers(range) {
+        let values = match stage {
+            Stage::Vertex => renderer.vertex_shader_integers(range),
+            Stage::Pixel => renderer.pixel_shader_integers(range),
+        };
+        match values {
             Ok(values) => values
                 .iter()
                 .flatten()
@@ -250,7 +270,11 @@ fn get_vertex_control(s: &mut Session, is_integer: bool) -> ApiResult {
             Err(err) => return status(Err(err)),
         }
     } else {
-        match renderer.vertex_shader_booleans(range) {
+        let values = match stage {
+            Stage::Vertex => renderer.vertex_shader_booleans(range),
+            Stage::Pixel => renderer.pixel_shader_booleans(range),
+        };
+        match values {
             Ok(values) => values
                 .iter()
                 .flat_map(|value| value.to_le_bytes())
