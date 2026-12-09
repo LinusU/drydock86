@@ -302,6 +302,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
             .stencil
             .get(state)
             .or_else(|| fog_state(d.renderer.fog_state(), state))
+            .or_else(|| super::nvdb_state_index(state).map(|slot| d.nvdb_states[slot]))
             .or_else(|| super::vertex_state::render_state(&d.renderer, state))
         {
             Some(value) => value,

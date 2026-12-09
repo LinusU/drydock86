@@ -42,6 +42,11 @@ const RESZ_FORMAT: u32 = u32::from_le_bytes(*b"RESZ");
 const RESZ_TRIGGER: u32 = 0x7fa0_5000;
 const MULTISAMPLE_MASK: u32 = 162;
 const SCISSOR_ENABLE: u32 = 174;
+const ADAPTIVE_TESS_X: u32 = 180;
+const ADAPTIVE_TESS_Z: u32 = 182;
+const ADAPTIVE_TESS_W: u32 = 183;
+const NVDB_FORMAT: u32 = u32::from_le_bytes(*b"NVDB");
+const DEFAULT_NVDB_STATES: [u32; 3] = [0, 1.0f32.to_bits(), 0];
 const SRGB_WRITE: u32 = 194;
 
 pub struct Device {
@@ -58,6 +63,7 @@ pub struct Device {
     software_vertex_processing: bool,
     clipping: u32,
     point_size: u32,
+    nvdb_states: [u32; 3],
     textures: BTreeMap<u32, TextureResource>,
     texture_bindings: [Option<u32>; MAX_TEXTURE_SAMPLERS],
     managed_bindings_evicted: bool,
@@ -383,6 +389,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
                 factory.supports_render_target_blending(format)
             }
         }),
+        (0, SURFACE) if format == NVDB_FORMAT => s.renderer().is_ok(),
         (0, SURFACE) => {
             surface_readback::plain_format(format).is_some() || PlanarYuvFormat::try_from(format).is_ok()
         }
@@ -694,6 +701,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             software_vertex_processing: behavior & SOFTWARE_VERTEX_PROCESSING != 0,
             clipping: 1,
             point_size: 1.0f32.to_bits(),
+            nvdb_states: DEFAULT_NVDB_STATES,
             front: None,
             swap_chain: None,
             presentation_parameters: presentation.parameters,
@@ -756,6 +764,7 @@ fn reset(s: &mut Session) -> ApiResult {
     d.reset_required = false;
     d.clipping = 1;
     d.point_size = 1.0f32.to_bits();
+    d.nvdb_states = DEFAULT_NVDB_STATES;
     d.declaration = None;
     d.shader_bindings = [None, None];
     d.fragment_state = fragment_state::State::default();
@@ -2306,6 +2315,15 @@ fn get_clip_plane(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
+fn nvdb_state_index(state: u32) -> Option<usize> {
+    match state {
+        ADAPTIVE_TESS_X => Some(0),
+        ADAPTIVE_TESS_Z => Some(1),
+        ADAPTIVE_TESS_W => Some(2),
+        _ => None,
+    }
+}
+
 fn set_render_state(s: &mut Session) -> ApiResult {
     let [_, state, value] = s.args::<3>()?;
     let d = device(s)?;
@@ -2314,6 +2332,14 @@ fn set_render_state(s: &mut Session) -> ApiResult {
     }
     if let Some(result) = vertex_state::set_render_state(&mut d.renderer, state, value) {
         return status(result);
+    }
+    if let Some(slot) = nvdb_state_index(state) {
+        d.nvdb_states[slot] = value;
+        let [mode, min, max] = d.nvdb_states;
+        d.renderer.set_depth_bounds(
+            (mode == NVDB_FORMAT).then(|| [f32::from_bits(min), f32::from_bits(max)]),
+        );
+        return ret(S_OK);
     }
     if state == POINT_SIZE {
         d.point_size = value;
