@@ -621,7 +621,7 @@ pub(super) fn update_surface(s: &mut Session) -> ApiResult {
         return copy_plain_rect(&mut s.mem, guest, &source_layout, rect, dest_guest, &dest_layout, target);
     }
     let texture = match device.surfaces.get(&destination) {
-        Some(Surface::Color(target)) if !device.color_locks.contains_key(&destination) => target.as_texture(),
+        Some(Surface::Color(target)) if !device.target_locks.contains_key(&destination) => target.as_texture(),
         Some(Surface::TextureLevel(id, level)) => {
             let resource = &device.textures[id];
             if resource.pool != DEFAULT_POOL || resource.locks.contains_key(level) {
@@ -651,7 +651,7 @@ pub(super) fn stretch_rect(s: &mut Session) -> ApiResult {
     };
     let owner = s.this_obj()?;
     let device = &s.host.d3d9_devices[&owner];
-    if source == destination || device.color_locks.contains_key(&source) || device.color_locks.contains_key(&destination) {
+    if source == destination || device.target_locks.contains_key(&source) || device.target_locks.contains_key(&destination) {
         return ret(INVALID_CALL);
     }
     if let (Some(Surface::Depth(source)), Some(Surface::Depth(target))) =

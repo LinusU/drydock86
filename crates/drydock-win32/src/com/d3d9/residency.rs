@@ -137,6 +137,9 @@ pub(super) fn evict_managed_resources(s: &mut Session) -> ApiResult {
 }
 
 pub(super) fn prepare_draw(mem: &AddressSpace, d: &mut Device) -> ApiResult {
+    if surface_readback::bound_depth_locked(d) {
+        return ret(INVALID_CALL);
+    }
     if !d.managed_bindings_evicted {
         return ret(S_OK);
     }

@@ -23,10 +23,25 @@ pub(super) struct PlanarSurface {
     pub(super) locked: bool,
 }
 
-pub(super) struct ColorLock {
+pub(super) struct TargetLock {
     pub(super) guest: u32,
+    offset: u32,
+    pitch: u32,
+    size: u32,
     rect: Rect,
     read_only: bool,
+}
+
+pub(super) fn bound_depth_locked(d: &Device) -> bool {
+    if d.target_locks.is_empty() {
+        return false;
+    }
+    let Some(active) = d.renderer.depth_surface() else {
+        return false;
+    };
+    d.target_locks.keys().any(|id| {
+        matches!(d.surfaces.get(id), Some(Surface::Depth(surface)) if active.same_surface(surface))
+    })
 }
 
 fn color_desc(target: &RenderTarget) -> TextureDesc<TextureFormat> {
@@ -98,8 +113,8 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
 }
 
 pub(super) fn lock(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, flags: u32) -> ApiResult {
-    if matches!(s.host.d3d9_devices[&owner].surfaces.get(&id), Some(Surface::Color(_))) {
-        return lock_color(s, owner, id, out, rect, flags);
+    if matches!(s.host.d3d9_devices[&owner].surfaces.get(&id), Some(Surface::Color(_) | Surface::Depth(_))) {
+        return lock_target(s, owner, id, out, rect, flags);
     }
     if out == 0 || flags & !(LOCK_READ_ONLY | texture_transfer::NO_SYS_LOCK) != 0 {
         return ret(INVALID_CALL);
@@ -130,8 +145,8 @@ pub(super) fn lock(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, fl
 }
 
 pub(super) fn unlock(s: &mut Session, owner: u32, id: u32) -> ApiResult {
-    if matches!(s.host.d3d9_devices[&owner].surfaces.get(&id), Some(Surface::Color(_))) {
-        return unlock_color(s, owner, id);
+    if matches!(s.host.d3d9_devices[&owner].surfaces.get(&id), Some(Surface::Color(_) | Surface::Depth(_))) {
+        return unlock_target(s, owner, id);
     }
     let surfaces = &mut s.host.d3d9_devices.get_mut(&owner).unwrap().surfaces;
     let locked = match surfaces.get_mut(&id) {
@@ -146,60 +161,73 @@ pub(super) fn unlock(s: &mut Session, owner: u32, id: u32) -> ApiResult {
     ret(S_OK)
 }
 
-fn lock_color(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, flags: u32) -> ApiResult {
-    let d = &s.host.d3d9_devices[&owner];
-    let Some(Surface::Color(target)) = d.surfaces.get(&id) else {
-        return ret(INVALID_CALL);
-    };
-    if out == 0 || !target.is_lockable() || d.color_locks.contains_key(&id)
+fn lock_target(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, flags: u32) -> ApiResult {
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    if out == 0 || d.target_locks.contains_key(&id)
         || flags & !(LOCK_READ_ONLY | texture_transfer::NO_SYS_LOCK) != 0
     {
         return ret(INVALID_CALL);
     }
-    let desc = color_desc(target);
-    let Some(rect) = texture_transfer::read_rect(&s.mem, rect, desc)? else {
+    let surface = d.surfaces.get(&id);
+    let (width, height, bytes_per_pixel) = match surface {
+        Some(Surface::Color(target)) if target.is_lockable() => {
+            let desc = color_desc(target);
+            (desc.width, desc.height, desc.format.bytes_per_block())
+        }
+        Some(Surface::Depth(target)) if target.desc().format == DepthFormat::D16Lockable => {
+            let desc = target.desc();
+            (desc.width, desc.height, 2)
+        }
+        _ => return ret(INVALID_CALL),
+    };
+    let Some(rect) = texture_transfer::read_rect(&s.mem, rect, TextureDesc { width, height, format: () })? else {
         return ret(INVALID_CALL);
     };
-    let layout = texture_transfer::layout(desc);
-    let Some(size) = layout.size() else {
+    let pitch = width * bytes_per_pixel;
+    let Some(size) = pitch.checked_mul(height) else {
         return ret(E_OUTOFMEMORY);
     };
-    let data = match d.renderer.read_render_target_raw(target) {
+    let data = match surface.unwrap() {
+        Surface::Color(target) => d.renderer.read_render_target_raw(target),
+        Surface::Depth(target) => d.renderer.read_depth16(target),
+        _ => unreachable!("only color and depth targets can reach this lock"),
+    };
+    let data = match data {
         Ok(data) => data,
         Err(err) => return status(Err(err)),
     };
     let Some(guest) = s.heaps.alloc(&mut s.mem, s.process.sys_heap, size, false) else {
         return ret(E_OUTOFMEMORY);
     };
-    let bits = guest + layout.offset(rect.left, rect.top);
+    let offset = rect.top as u32 * pitch + rect.left as u32 * bytes_per_pixel;
     let mut output = [0; 8];
-    output[..4].copy_from_slice(&layout.pitch.to_le_bytes());
-    output[4..].copy_from_slice(&bits.to_le_bytes());
+    output[..4].copy_from_slice(&pitch.to_le_bytes());
+    output[4..].copy_from_slice(&(guest + offset).to_le_bytes());
     if let Err(err) = s.mem.write(guest, &data).and_then(|()| s.mem.write(out, &output)) {
         s.heaps.free(s.process.sys_heap, guest);
         return Err(err.into());
     }
-    s.host.d3d9_devices.get_mut(&owner).unwrap().color_locks.insert(
-        id,
-        ColorLock { guest, rect, read_only: flags & LOCK_READ_ONLY != 0 },
-    );
+    d.target_locks.insert(id, TargetLock { guest, offset, pitch, size, rect, read_only: flags & LOCK_READ_ONLY != 0 });
     ret(S_OK)
 }
 
-fn unlock_color(s: &mut Session, owner: u32, id: u32) -> ApiResult {
+fn unlock_target(s: &mut Session, owner: u32, id: u32) -> ApiResult {
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
-    let (Some(Surface::Color(target)), Some(lock)) = (d.surfaces.get(&id), d.color_locks.get(&id)) else {
+    let (Some(target), Some(lock)) = (d.surfaces.get(&id), d.target_locks.get(&id)) else {
         return ret(INVALID_CALL);
     };
     if !lock.read_only {
-        let layout = texture_transfer::layout(color_desc(target));
-        let offset = layout.offset(lock.rect.left, lock.rect.top);
-        let data = s.mem.slice(lock.guest + offset, layout.size().unwrap() - offset)?;
-        if let Err(err) = d.renderer.write_locked_target_raw(target, lock.rect, layout.pitch, data) {
+        let data = s.mem.slice(lock.guest + lock.offset, lock.size - lock.offset)?;
+        let result = match target {
+            Surface::Color(target) => d.renderer.write_locked_target_raw(target, lock.rect, lock.pitch, data),
+            Surface::Depth(target) => d.renderer.write_depth16(target, lock.rect, lock.pitch, data),
+            _ => return ret(INVALID_CALL),
+        };
+        if let Err(err) = result {
             return status(Err(err));
         }
     }
-    let lock = d.color_locks.remove(&id).unwrap();
+    let lock = d.target_locks.remove(&id).unwrap();
     s.heaps.free(s.process.sys_heap, lock.guest);
     ret(S_OK)
 }
@@ -212,7 +240,7 @@ pub(super) fn color_fill(s: &mut Session) -> ApiResult {
     let owner = s.this_obj()?;
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     match d.surfaces.get(&id) {
-        Some(Surface::Color(target)) if !d.color_locks.contains_key(&id) => {
+        Some(Surface::Color(target)) if !d.target_locks.contains_key(&id) => {
             let Some(rect) = texture_transfer::read_rect(&s.mem, rect, color_desc(target))? else {
                 return ret(INVALID_CALL);
             };
@@ -257,7 +285,7 @@ pub(super) fn get_render_target_data(s: &mut Session) -> ApiResult {
     let Some(Surface::Color(target)) = d.surfaces.get(&source) else {
         return ret(INVALID_CALL);
     };
-    if d.color_locks.contains_key(&source) {
+    if d.target_locks.contains_key(&source) {
         return ret(INVALID_CALL);
     }
     let (desc, guest, texture) = match d.surfaces.get(&destination) {

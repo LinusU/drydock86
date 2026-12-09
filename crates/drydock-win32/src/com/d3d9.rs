@@ -51,7 +51,7 @@ pub struct Device {
     texture_bindings: [Option<u32>; MAX_TEXTURE_STAGES],
     managed_bindings_evicted: bool,
     surfaces: BTreeMap<u32, Surface>,
-    color_locks: BTreeMap<u32, surface_readback::ColorLock>,
+    target_locks: BTreeMap<u32, surface_readback::TargetLock>,
     buffers: BTreeMap<u32, Buffer>,
     streams: [Option<StreamBinding>; MAX_VERTEX_STREAMS],
     index_id: Option<u32>,
@@ -351,7 +351,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[3] = 0x4000_0000; // D3DCAPS2_CANAUTOGENMIPMAP
     caps[5] = 0x8000_0000; // D3DPRESENT_INTERVAL_IMMEDIATE
     caps[8] = 0x8600; // Clip transformed vertices, texture-stage temp and constants.
-    caps[9] = 0x0131_0180; // Scissor, vertex, table, range, W and Z fog.
+    caps[9] = 0x0731_0180; // Scissor, fog, constant and slope-scaled depth bias.
     caps[10] = 0xff; // All eight depth comparison functions.
     caps[11] = 0x7ff; // Source factors from ZERO through SRCALPHASAT.
     caps[12] = 0x3ff; // Destination factors from ZERO through INVDESTCOLOR.
@@ -476,6 +476,9 @@ fn read_presentation(s: &Session, params: u32, focus: u32) -> Result<Result<Pres
         let Ok(format) = DepthFormat::try_from(depth_format) else {
             return Ok(Err(NOT_AVAILABLE));
         };
+        if format == DepthFormat::D16Lockable && flags & DISCARD_DEPTHSTENCIL != 0 {
+            return Ok(Err(INVALID_CALL));
+        }
         Some(format)
     } else {
         None
@@ -553,7 +556,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             texture_bindings: [None; MAX_TEXTURE_STAGES],
             managed_bindings_evicted: false,
             surfaces: BTreeMap::new(),
-            color_locks: BTreeMap::new(),
+            target_locks: BTreeMap::new(),
             buffers: BTreeMap::new(),
             streams: [None; MAX_VERTEX_STREAMS],
             index_id: None,
@@ -717,7 +720,7 @@ pub fn destroy_surface(s: &mut Session, id: u32, device: u32, texture: Option<u3
         if let Some(guest) = guest {
             s.heaps.free(s.process.sys_heap, guest);
         }
-        if let Some(lock) = d.color_locks.remove(&id) {
+        if let Some(lock) = d.target_locks.remove(&id) {
             s.heaps.free(s.process.sys_heap, lock.guest);
         }
     }
@@ -1021,7 +1024,7 @@ fn set_render_target(s: &mut Session) -> ApiResult {
 }
 
 fn create_depth_surface(s: &mut Session) -> ApiResult {
-    let [_, width, height, format, samples, quality, _discard, out, shared] = s.args::<9>()?;
+    let [_, width, height, format, samples, quality, discard, out, shared] = s.args::<9>()?;
     if out == 0 {
         return ret(INVALID_CALL);
     }
@@ -1032,6 +1035,9 @@ fn create_depth_surface(s: &mut Session) -> ApiResult {
     let Ok(format) = DepthFormat::try_from(format) else {
         return ret(NOT_AVAILABLE);
     };
+    if format == DepthFormat::D16Lockable && discard != 0 {
+        return ret(INVALID_CALL);
+    }
     let desc = DepthSurfaceDesc { width, height, format };
     let surface = match device(s)?.renderer.create_depth_surface(desc) {
         Ok(surface) => surface,
@@ -1861,7 +1867,11 @@ fn clear(s: &mut Session) -> ApiResult {
         }
     }
     let rects = (ptr != 0).then_some(rects.as_slice());
-    let renderer = &mut device(s)?.renderer;
+    let d = device(s)?;
+    if flags & 6 != 0 && surface_readback::bound_depth_locked(d) {
+        return ret(INVALID_CALL);
+    }
+    let renderer = &mut d.renderer;
     let depth = (flags & 2 != 0).then(|| f32::from_bits(depth));
     let stencil = (flags & 4 != 0).then_some(stencil as u8);
     if flags & 6 != 0
