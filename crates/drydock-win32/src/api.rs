@@ -196,6 +196,8 @@ pub enum Cont {
     Seh(crate::seh::SehCont),
     Com(crate::com::ComCont),
     Winmm(crate::dll::winmm::MmCont),
+    #[cfg(unix)]
+    WinsockSelect(u64),
     Dialog(crate::dll::dialog::DlgCont),
     /// Finish the first continuation, then feed its result to the second.
     Chain(Box<Cont>, Box<Cont>),

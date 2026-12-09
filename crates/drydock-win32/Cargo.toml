@@ -31,6 +31,9 @@ sha1 = "0.10"
 num-bigint = "0.4"
 iced-x86 = { workspace = true, features = ["code_asm"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 drydock-fixtures.workspace = true
 iced-x86 = { workspace = true, features = ["code_asm"] }

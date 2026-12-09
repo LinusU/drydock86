@@ -112,6 +112,21 @@ throttle once after it connects. `--save-descriptor <file>` writes the
 controller's HID report descriptor, which is what to attach to a bug report. On
 Linux, the user needs access to the controller's `/dev/hidraw*` node (a udev rule).
 
+## LAN networking
+
+On macOS and Linux, `--network-address` gives guest Winsock programs access to
+host IPv4 TCP and UDP sockets. Pass the IPv4 address of the interface on the LAN.
+For headless network sessions, use `--pacing realtime` so guest timeouts follow
+wall time.
+
+```bash
+drydock run --mode play --exe app.exe --root /path/to/app --network-address 192.168.1.20
+```
+
+By default the guest is offline. For local socket tests, selecting `127.0.0.1`
+restricts sockets to loopback. Checkpoint save and restore require all guest
+sockets to be closed.
+
 ## Agent protocol
 
 `drydock serve --stdio` accepts one JSON request per line and answers each with a

@@ -417,14 +417,15 @@ pub fn step(
         }
         Step::Savepoint { savepoint } => {
             let t0 = std::time::Instant::now();
-            ctx.savepoints.insert(savepoint.clone(), d.s.checkpoint(savepoint));
+            let cp = d.s.checkpoint(savepoint).map_err(anyhow::Error::msg)?;
+            ctx.savepoints.insert(savepoint.clone(), cp);
             log.push(serde_json::json!({ "savepoint": savepoint, "host_ms": t0.elapsed().as_secs_f64() * 1e3 }));
             None
         }
         Step::Save { save } => {
             let t0 = std::time::Instant::now();
             let path = artifacts.join(save);
-            let cp = d.s.checkpoint(save);
+            let cp = d.s.checkpoint(save).map_err(anyhow::Error::msg)?;
             cp.write_to(&path).map_err(anyhow::Error::msg)?;
             let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             log.push(serde_json::json!({ "saved": path, "bytes": bytes, "host_ms": t0.elapsed().as_secs_f64() * 1e3 }));

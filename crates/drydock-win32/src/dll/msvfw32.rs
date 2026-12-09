@@ -921,7 +921,7 @@ mod tests {
     fn checkpoint_mid_movie_resumes_identically() {
         let (mut s, _) = movie_session();
         assert_eq!(run_to(&mut s, 120), RunStop::TimeReached);
-        let cp = s.checkpoint("movie");
+        let cp = s.checkpoint("movie").unwrap();
         let observe = |s: &mut Session| {
             let front = s.front_surface();
             (

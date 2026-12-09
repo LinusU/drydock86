@@ -826,6 +826,7 @@ dependencies = [
  "fontdue",
  "hex",
  "iced-x86",
+ "libc",
  "log",
  "md-5",
  "num-bigint",

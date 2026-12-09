@@ -164,10 +164,9 @@ verified: completing a level, two-player mode, preferences, saved scores, music.
   timed on virtual time and mixed with the other sources; window, event and thread
   completion callbacks, not function callbacks; device capabilities), no recording
   device.
-- **wsock32, ws2_32:** the stack starts, byte-order and IPv4 address conversions work, and
-  the guest name resolves to loopback. External names and socket creation fail on the
-  offline machine.
-  `InetIsOffline` reports offline.
+- **wsock32, ws2_32:** IPv4 name and address conversions and an opt-in Unix host
+  transport for TCP and UDP, including socket selection and event waits. The guest
+  starts offline by default. External DNS and WinINet transport remain unavailable.
 - **comctl32:** `InitCommonControls` and the progress bar class; other common controls
   are not implemented.
 - **msvfw32:** MCIWnd windows playing AVI files on the virtual clock (Indeo 5 video,
@@ -189,8 +188,7 @@ reported at run time as a structured diagnostic, never as fake success.
   implemented and no General MIDI DLS collection is available (`gm.dls` is a Windows
   system file); the game runs without music. CD audio is unavailable because no
   CD-ROM drive can be mapped.
-- **DirectPlay:** `DirectPlayCreate` reports `DPERR_UNAVAILABLE`; multiplayer is
-  unavailable.
+- **DirectPlay:** `DirectPlayCreate` reports `DPERR_UNAVAILABLE`.
 - **Direct3D:** stencil buffers, wireframe/point fill modes, more than two texture
   stages, user clip planes, ProcessVertices; texture coordinate generation beyond
   camera-space normal/position/reflection.

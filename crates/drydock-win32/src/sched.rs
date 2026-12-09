@@ -54,6 +54,8 @@ pub struct Thread {
     /// Thread-local storage for legacy Winsock name and address results.
     #[serde(default)]
     pub(crate) winsock_buffer: u32,
+    #[serde(default)]
+    pub(crate) winsock_error: u32,
     /// Object generation at which this thread's wait on objects was last found
     /// unsatisfied (it need not be checked again until an object changes).
     #[serde(skip)]

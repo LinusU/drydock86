@@ -43,6 +43,9 @@ pub struct RunArgs {
     /// Directory holding the persistent writable overlay (saves, settings).
     #[arg(long)]
     pub overlay: Option<PathBuf>,
+    /// Enable IPv4 Winsock using this host interface address. The guest is offline by default.
+    #[arg(long)]
+    pub network_address: Option<std::net::Ipv4Addr>,
     /// Stop after this much virtual time (seconds).
     #[arg(long, default_value_t = 30.0)]
     pub seconds: f64,
@@ -264,6 +267,9 @@ pub fn audio_sink(spec: &str) -> Result<Option<Box<dyn drydock_audio::AudioSink>
 }
 
 pub fn configure_host(s: &mut Session, a: &RunArgs) -> Result<()> {
+    if let Some(address) = a.network_address {
+        drydock_win32::dll::winsock::enable_network(s, address).map_err(anyhow::Error::msg)?;
+    }
     s.host.gpu_options = drydock_gfx::GpuOptions {
         software: a.software_gpu,
         backends: a.gpu_backend.clone(),
@@ -297,6 +303,7 @@ pub fn provenance(s: &Session, a: &RunArgs) -> serde_json::Value {
         "windows_profile": s.config.windows,
         "cpu_profile": s.config.cpu,
         "pacing": a.pacing,
+        "network_address": a.network_address,
         "audio": a.audio_spec(),
         "gpu": s.host.renderer.as_ref().map(|r| serde_json::to_value(&r.gpu.report).unwrap()),
         "gpu_error": s.host.gpu_error,

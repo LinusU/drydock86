@@ -34,6 +34,8 @@ pub mod waveout;
 pub mod winmm;
 pub mod winspool;
 pub mod winsock;
+#[cfg(unix)]
+pub(crate) mod winsock_net;
 
 use crate::api::ExportDef;
 

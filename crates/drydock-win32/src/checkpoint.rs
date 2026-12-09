@@ -116,8 +116,18 @@ fn rebind(records: &[ThunkRecord], specials: [u32; 3]) -> Result<Thunks, String>
 }
 
 impl Session {
+    /// Host sockets cannot be captured or rolled back with guest memory.
+    fn check_checkpoint_sockets(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        if self.host.sockets.is_live() {
+            return Err("checkpoints are unavailable while guest network sockets are open".into());
+        }
+        Ok(())
+    }
+
     /// Capture the complete guest state. Must be called between [`Session::run`] calls.
-    pub fn checkpoint(&mut self, label: &str) -> Checkpoint {
+    pub fn checkpoint(&mut self, label: &str) -> Result<Checkpoint, String> {
+        self.check_checkpoint_sockets()?;
         self.sync_regs();
         // GPU-only surface contents become guest memory so the snapshot is complete.
         let ids: Vec<u32> = self
@@ -137,7 +147,7 @@ impl Session {
             tsc_insn_base: st.tsc_insn_base,
         };
         let exe_sha256 = self.modules.get(self.process.exe_module).and_then(|m| m.sha256.clone());
-        Checkpoint {
+        Ok(Checkpoint {
             info: CheckpointInfo {
                 format: FORMAT_VERSION,
                 drydock_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -177,13 +187,14 @@ impl Session {
             pending_present_stop: self.pending_present_stop,
             exited: self.exited,
             stats: self.stats.clone(),
-        }
+        })
     }
 
     /// Replace the guest state with a checkpoint. Host bindings (renderer, audio
     /// output, breakpoints) are kept; host mounts are kept when `keep_mounts` is set,
     /// so a checkpoint taken elsewhere runs against this machine's installation.
     pub fn restore(&mut self, cp: &Checkpoint, keep_mounts: bool) -> Result<(), String> {
+        self.check_checkpoint_sockets()?;
         if cp.info.format != FORMAT_VERSION {
             return Err(format!(
                 "checkpoint format {} is not supported (expected {FORMAT_VERSION})",
@@ -381,7 +392,7 @@ mod tests {
         let pe = counter_pe();
         let mut s = crate::testutil::session_with(&pe);
         assert_eq!(run_to(&mut s, 50), RunStop::TimeReached);
-        let cp = s.checkpoint("t50");
+        let cp = s.checkpoint("t50").unwrap();
         let at_cp = observe(&mut s);
         assert!(
             at_cp.2 > 2,

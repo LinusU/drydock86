@@ -172,8 +172,6 @@ pub struct ProcessState {
     pub std_handles: [u32; 3],
     pub comdlg_error: u32,
     #[serde(default)]
-    pub wsa_error: u32,
-    #[serde(default)]
     pub(crate) symbol_options: u32,
     #[serde(default)]
     pub crypt: crate::dll::advapi32_crypt::CryptState,
@@ -189,6 +187,8 @@ pub struct ProcessState {
 /// Host-side device bindings that are not part of guest state.
 #[derive(Default)]
 pub struct Host {
+    #[cfg(unix)]
+    pub(crate) sockets: crate::dll::winsock_net::Sockets,
     pub cancel: Arc<AtomicBool>,
     pub api_breaks: Vec<String>,
     pub gpu_options: drydock_gfx::GpuOptions,
@@ -793,6 +793,8 @@ impl Session {
             Cont::Seh(c) => crate::seh::resume(self, c, v),
             Cont::Com(c) => crate::com::resume(self, c, v),
             Cont::Winmm(c) => crate::dll::winmm::resume(self, c, v),
+            #[cfg(unix)]
+            Cont::WinsockSelect(deadline) => crate::dll::winsock_net::select_until(self, Some(deadline)),
             Cont::Dialog(c) => crate::dll::dialog::resume(self, c, v),
             Cont::Chain(a, b) => crate::dll::dialog::resume_chain(self, *a, *b, v),
         }
@@ -829,6 +831,8 @@ impl Session {
         }
         self.process.exit_code = Some(code);
         self.exited = Some(code);
+        #[cfg(unix)]
+        self.host.sockets.clear();
         if let Some(KObj::Process { exit_code }) = self.objects.get_mut(self.process.process_obj) {
             *exit_code = Some(code);
         }
@@ -894,6 +898,8 @@ impl Session {
         take(crate::dll::msvfw32::next_event(self));
         take(crate::dll::user32::next_event(self));
         take(crate::com::next_event(self));
+        #[cfg(unix)]
+        take(crate::dll::winsock_net::next_event(self));
         t
     }
 
@@ -903,6 +909,8 @@ impl Session {
         crate::dll::msvfw32::service(self);
         crate::dll::user32::service(self);
         crate::com::service(self);
+        #[cfg(unix)]
+        crate::dll::winsock_net::service(self);
     }
 
     fn wake_threads(&mut self) {

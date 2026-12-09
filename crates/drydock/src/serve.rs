@@ -446,7 +446,7 @@ impl Server {
             "savepoint.create" => {
                 let name = p["name"].as_str().ok_or_else(|| anyhow!("missing name"))?.to_string();
                 let o = self.session()?;
-                let cp = o.d.s.checkpoint(&name);
+                let cp = o.d.s.checkpoint(&name).map_err(anyhow::Error::msg)?;
                 let info = cp.info.clone();
                 o.ctx.savepoints.insert(name, cp);
                 Ok(serde_json::to_value(info)?)
@@ -477,7 +477,7 @@ impl Server {
                 let path = PathBuf::from(p["path"].as_str().ok_or_else(|| anyhow!("missing path"))?);
                 let label = p.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let o = self.session()?;
-                let cp = o.d.s.checkpoint(&label);
+                let cp = o.d.s.checkpoint(&label).map_err(anyhow::Error::msg)?;
                 cp.write_to(&path).map_err(|e| anyhow!(e))?;
                 Ok(json!({ "path": path, "bytes": std::fs::metadata(&path)?.len(), "info": cp.info }))
             }

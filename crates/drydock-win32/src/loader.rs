@@ -930,6 +930,7 @@ pub fn create_thread(
             quantum_end: 0,
             internal,
             winsock_buffer: 0,
+            winsock_error: 0,
             wait_checked: None,
         },
     );

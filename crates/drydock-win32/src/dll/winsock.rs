@@ -1,27 +1,22 @@
-//! wsock32 and ws2_32: Winsock 1.1 and 2.2 for a machine with no network adapter,
-//! plus the small network-adjacent DLLs (url).
-//!
-//! The emulated machine is offline. Local name lookups and IPv4 address conversions
-//! work, but no socket can be created (WSAENETDOWN).
+//! Winsock 1.1 and 2.2, with opt-in IPv4 sockets on Unix hosts.
 
 use crate::api::*;
 use crate::export;
 use crate::session::Session;
 use std::net::Ipv4Addr;
 
-const WSAEFAULT: u32 = 10014;
+pub(super) const WSAEFAULT: u32 = 10014;
 const WSAENOBUFS: u32 = 10055;
 const WSAEAFNOSUPPORT: u32 = 10047;
-const WSAENETDOWN: u32 = 10050;
+pub(super) const WSAENETDOWN: u32 = 10050;
 const WSAHOST_NOT_FOUND: u32 = 11001;
-const INVALID_SOCKET: u32 = !0;
 const SOCKET_ERROR: u32 = !0;
-const AF_INET: u16 = 2;
+pub(super) const AF_INET: u16 = 2;
 const HOST_NAME: &str = "DRYDOCK";
 const HOSTENT_SIZE: u32 = 48;
 
-fn fail(s: &mut Session, err: u32, ret: u32) -> ApiResult {
-    s.process.wsa_error = err;
+pub(super) fn fail(s: &mut Session, err: u32, ret: u32) -> ApiResult {
+    s.sched.cur_mut().winsock_error = err;
     Ok(ApiRet::Ret(ret))
 }
 
@@ -45,7 +40,12 @@ fn startup(s: &mut Session, high: u16, description: &str) -> ApiResult {
     s.mem.write_u16(data, used)?;
     s.mem.write_u16(data + 2, high)?;
     s.write_str_trunc(data + 4, 257, description)?;
-    s.write_str_trunc(data + 261, 129, "Running (no network adapter)")?;
+    let status = if local_address(s).is_some() {
+        "Running"
+    } else {
+        "Running (no network adapter)"
+    };
+    s.write_str_trunc(data + 261, 129, status)?;
     // Winsock 2 reports 0 for the obsolete socket and datagram limits.
     if hmajor < 2 {
         s.mem.write_u16(data + 390, 32767)?;
@@ -66,11 +66,11 @@ fn wsa_cleanup(_s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(0))
 }
 fn wsa_get_last_error(s: &mut Session) -> ApiResult {
-    Ok(ApiRet::Ret(s.process.wsa_error))
+    Ok(ApiRet::Ret(s.sched.cur().winsock_error))
 }
 fn wsa_set_last_error(s: &mut Session) -> ApiResult {
     let [e] = s.args::<1>()?;
-    s.process.wsa_error = e;
+    s.sched.cur_mut().winsock_error = e;
     Ok(ApiRet::Ret(0))
 }
 
@@ -128,19 +128,77 @@ fn inet_ntoa(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(base + HOSTENT_SIZE))
 }
 
-fn socket(s: &mut Session) -> ApiResult {
-    fail(s, WSAENETDOWN, INVALID_SOCKET)
+/// Enable host sockets explicitly. The selected address is also reported as the
+/// guest machine's IPv4 address. Fresh sessions otherwise remain offline.
+pub fn enable_network(s: &mut Session, address: Ipv4Addr) -> Result<(), &'static str> {
+    #[cfg(unix)]
+    {
+        if address.is_unspecified() || address.is_broadcast() || address.is_multicast() {
+            return Err("select a concrete local IPv4 address for Winsock");
+        }
+        s.host.sockets.local = Some(address);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (s, address);
+        Err("host Winsock sockets are supported on Unix")
+    }
 }
-/// Every operation on a socket fails: no socket handle can exist.
+
+fn local_address(s: &Session) -> Option<Ipv4Addr> {
+    #[cfg(unix)]
+    {
+        s.host.sockets.local
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = s;
+        None
+    }
+}
+
+#[cfg(unix)]
+use super::winsock_net::{
+    accept, bind, closesocket, connect, enum_network_events, event_select, getpeername, getsockname, getsockopt,
+    ioctlsocket, listen, recv, recvfrom, select, send, sendto, setsockopt, shutdown, socket, wsa_fd_is_set,
+};
+
+#[cfg(not(unix))]
 fn net_down(s: &mut Session) -> ApiResult {
     fail(s, WSAENETDOWN, SOCKET_ERROR)
 }
-fn accept(s: &mut Session) -> ApiResult {
-    fail(s, WSAENETDOWN, INVALID_SOCKET)
+
+#[cfg(not(unix))]
+macro_rules! offline {
+    ($($name:ident),* $(,)?) => {
+        $(use net_down as $name;)*
+    };
 }
-fn closesocket(s: &mut Session) -> ApiResult {
-    fail(s, 10038, SOCKET_ERROR) // WSAENOTSOCK
-}
+
+#[cfg(not(unix))]
+offline!(
+    accept,
+    bind,
+    closesocket,
+    connect,
+    enum_network_events,
+    event_select,
+    getpeername,
+    getsockname,
+    getsockopt,
+    ioctlsocket,
+    listen,
+    recv,
+    recvfrom,
+    select,
+    send,
+    sendto,
+    setsockopt,
+    shutdown,
+    socket,
+    wsa_fd_is_set,
+);
 
 fn gethostname(s: &mut Session) -> ApiResult {
     let [buf, cap] = s.args::<2>()?;
@@ -186,7 +244,7 @@ fn gethostbyname(s: &mut Session) -> ApiResult {
     let [name] = s.args::<1>()?;
     let name = s.read_str_opt(name)?.unwrap_or_default();
     if name.is_empty() || name.eq_ignore_ascii_case(HOST_NAME) {
-        return hostent(s, HOST_NAME, Ipv4Addr::LOCALHOST);
+        return hostent(s, HOST_NAME, local_address(s).unwrap_or(Ipv4Addr::LOCALHOST));
     }
     if name.eq_ignore_ascii_case("localhost") {
         return hostent(s, "localhost", Ipv4Addr::LOCALHOST);
@@ -209,6 +267,8 @@ fn gethostbyaddr(s: &mut Session) -> ApiResult {
     let addr = Ipv4Addr::from(octets);
     if addr == Ipv4Addr::LOCALHOST {
         hostent(s, "localhost", addr)
+    } else if local_address(s) == Some(addr) {
+        hostent(s, HOST_NAME, addr)
     } else {
         fail(s, WSAHOST_NOT_FOUND, 0)
     }
@@ -216,19 +276,27 @@ fn gethostbyaddr(s: &mut Session) -> ApiResult {
 
 pub static WSOCK32_EXPORTS: &[ExportDef] = &[
     export!("accept" @ 1, 3, accept),
-    export!("bind" @ 2, 3, net_down),
+    export!("bind" @ 2, 3, bind),
     export!("closesocket" @ 3, 1, closesocket),
-    export!("connect" @ 4, 3, net_down),
-    export!("getsockname" @ 6, 3, net_down),
+    export!("connect" @ 4, 3, connect),
+    export!("getpeername" @ 5, 3, getpeername),
+    export!("getsockname" @ 6, 3, getsockname),
+    export!("getsockopt" @ 7, 5, getsockopt),
     export!("htonl" @ 8, 1, htonl),
     export!("htons" @ 9, 1, htons),
+    export!("ioctlsocket" @ 10, 3, ioctlsocket),
     export!("inet_addr" @ 11, 1, inet_addr),
     export!("inet_ntoa" @ 12, 1, inet_ntoa),
-    export!("listen" @ 13, 2, net_down),
+    export!("listen" @ 13, 2, listen),
     export!("ntohl" @ 14, 1, htonl),
     export!("ntohs" @ 15, 1, htons),
-    export!("recv" @ 16, 4, net_down),
-    export!("send" @ 19, 4, net_down),
+    export!("recv" @ 16, 4, recv),
+    export!("recvfrom" @ 17, 6, recvfrom),
+    export!("select" @ 18, 5, select),
+    export!("send" @ 19, 4, send),
+    export!("sendto" @ 20, 6, sendto),
+    export!("setsockopt" @ 21, 5, setsockopt),
+    export!("shutdown" @ 22, 2, shutdown),
     export!("socket" @ 23, 3, socket),
     export!("gethostbyaddr" @ 51, 3, gethostbyaddr),
     export!("gethostbyname" @ 52, 1, gethostbyname),
@@ -237,29 +305,38 @@ pub static WSOCK32_EXPORTS: &[ExportDef] = &[
     export!("WSASetLastError" @ 112, 1, wsa_set_last_error),
     export!("WSAStartup" @ 115, 2, wsa_startup),
     export!("WSACleanup" @ 116, 0, wsa_cleanup),
+    export!("__WSAFDIsSet" @ 151, 2, wsa_fd_is_set),
 ];
 
-// url.dll: the machine is offline.
-fn inet_is_offline(_s: &mut Session) -> ApiResult {
-    Ok(ApiRet::Ret(1))
+// url.dll: keep Internet availability separate from an optional socket transport.
+fn inet_is_offline(s: &mut Session) -> ApiResult {
+    Ok(ApiRet::Ret(u32::from(local_address(s).is_none())))
 }
 
 /// ws2_32 keeps the Winsock 1.1 ordinals for the functions both versions share.
 pub static WS2_32_EXPORTS: &[ExportDef] = &[
     export!("accept" @ 1, 3, accept),
-    export!("bind" @ 2, 3, net_down),
+    export!("bind" @ 2, 3, bind),
     export!("closesocket" @ 3, 1, closesocket),
-    export!("connect" @ 4, 3, net_down),
-    export!("getsockname" @ 6, 3, net_down),
+    export!("connect" @ 4, 3, connect),
+    export!("getpeername" @ 5, 3, getpeername),
+    export!("getsockname" @ 6, 3, getsockname),
+    export!("getsockopt" @ 7, 5, getsockopt),
     export!("htonl" @ 8, 1, htonl),
     export!("htons" @ 9, 1, htons),
+    export!("ioctlsocket" @ 10, 3, ioctlsocket),
     export!("inet_addr" @ 11, 1, inet_addr),
     export!("inet_ntoa" @ 12, 1, inet_ntoa),
-    export!("listen" @ 13, 2, net_down),
+    export!("listen" @ 13, 2, listen),
     export!("ntohl" @ 14, 1, htonl),
     export!("ntohs" @ 15, 1, htons),
-    export!("recv" @ 16, 4, net_down),
-    export!("send" @ 19, 4, net_down),
+    export!("recv" @ 16, 4, recv),
+    export!("recvfrom" @ 17, 6, recvfrom),
+    export!("select" @ 18, 5, select),
+    export!("send" @ 19, 4, send),
+    export!("sendto" @ 20, 6, sendto),
+    export!("setsockopt" @ 21, 5, setsockopt),
+    export!("shutdown" @ 22, 2, shutdown),
     export!("socket" @ 23, 3, socket),
     export!("gethostbyaddr" @ 51, 3, gethostbyaddr),
     export!("gethostbyname" @ 52, 1, gethostbyname),
@@ -268,6 +345,9 @@ pub static WS2_32_EXPORTS: &[ExportDef] = &[
     export!("WSASetLastError" @ 112, 1, wsa_set_last_error),
     export!("WSAStartup" @ 115, 2, ws2_wsa_startup),
     export!("WSACleanup" @ 116, 0, wsa_cleanup),
+    export!("__WSAFDIsSet" @ 151, 2, wsa_fd_is_set),
+    export!("WSAEventSelect", 3, event_select),
+    export!("WSAEnumNetworkEvents", 3, enum_network_events),
 ];
 
 pub static URL_EXPORTS: &[ExportDef] = &[export!("InetIsOffline", 1, inet_is_offline)];
