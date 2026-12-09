@@ -3,7 +3,7 @@
 use super::*;
 use d3d9_wgpu::{
     AddressMode, AlphaTest, BlendFactor, BlendOperation, BlendState, Filter, FogMode, FogState, SamplerState, StageArgument, StageOp,
-    StencilFace, StencilOp, StencilState, TextureCoordinateSource, TextureStageState, TextureTransform, MAX_TEXTURE_STAGES,
+    StencilFace, StencilOp, StencilState, TextureCoordinateSource, TextureStageState, TextureTransform, MAX_TEXTURE_SAMPLERS, MAX_TEXTURE_STAGES,
 };
 
 const SLOPE_SCALE_DEPTH_BIAS: u32 = 175;
@@ -17,7 +17,7 @@ pub(super) struct State {
     blend_enabled: bool,
     blend: BlendState,
     stencil: Stencil,
-    stages: [Stage; MAX_TEXTURE_STAGES],
+    stages: [Stage; MAX_TEXTURE_SAMPLERS],
     texture_factor: Option<u32>,
     color_writes: Option<u32>,
     shade_mode: u32,
@@ -488,7 +488,7 @@ fn filter_bits(value: Filter) -> u32 {
 pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
     let [_, index, state, value] = s.args::<4>()?;
     let d = device(s)?;
-    if index as usize >= MAX_TEXTURE_STAGES {
+    if index as usize >= MAX_TEXTURE_SAMPLERS {
         return ret(NOT_AVAILABLE);
     }
     let state_data = &mut d.fragment_state.stages[index as usize];
@@ -532,7 +532,7 @@ pub(super) fn get_sampler_state(s: &mut Session) -> ApiResult {
     if out == 0 {
         return ret(INVALID_CALL);
     }
-    if index as usize >= MAX_TEXTURE_STAGES {
+    if index as usize >= MAX_TEXTURE_SAMPLERS {
         return ret(NOT_AVAILABLE);
     }
     let state_data = &device(s)?.fragment_state.stages[index as usize];

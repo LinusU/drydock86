@@ -19,7 +19,7 @@ use drydock_core::mem::AddressSpace;
 use d3d9_wgpu::{
     Color, ColorFormat, CompareFunc, CullMode, DepthFormat, DepthSurface, DepthSurfaceDesc, Direct3D9, Fvf,
     IndexBuffer, IndexFormat, Matrix, PlanarYuvFormat, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, TextureDesc, TextureFormat,
-    Transform, VertexBuffer, Viewport, MAX_TEXTURE_STAGES,
+    Transform, VertexBuffer, Viewport, MAX_TEXTURE_SAMPLERS, MAX_TEXTURE_STAGES,
 };
 
 use super::{
@@ -48,7 +48,7 @@ pub struct Device {
     software_vertex_processing: bool,
     clipping: u32,
     textures: BTreeMap<u32, TextureResource>,
-    texture_bindings: [Option<u32>; MAX_TEXTURE_STAGES],
+    texture_bindings: [Option<u32>; MAX_TEXTURE_SAMPLERS],
     managed_bindings_evicted: bool,
     surfaces: BTreeMap<u32, Surface>,
     target_locks: BTreeMap<u32, surface_readback::TargetLock>,
@@ -554,7 +554,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             reset_required: false,
             auto_depth,
             textures: BTreeMap::new(),
-            texture_bindings: [None; MAX_TEXTURE_STAGES],
+            texture_bindings: [None; MAX_TEXTURE_SAMPLERS],
             managed_bindings_evicted: false,
             surfaces: BTreeMap::new(),
             target_locks: BTreeMap::new(),
@@ -1097,7 +1097,7 @@ fn set_depth_surface(s: &mut Session) -> ApiResult {
 fn set_texture(s: &mut Session) -> ApiResult {
     let [_, index, ptr] = s.args::<3>()?;
     let owner = s.this_obj()?;
-    if index as usize >= MAX_TEXTURE_STAGES {
+    if index as usize >= MAX_TEXTURE_SAMPLERS {
         return status(device(s)?.renderer.set_texture(index, None));
     }
     let id = s.obj_of(ptr);
@@ -1129,7 +1129,7 @@ fn set_texture(s: &mut Session) -> ApiResult {
 
 fn get_texture(s: &mut Session) -> ApiResult {
     let [_, index, out] = s.args::<3>()?;
-    if out == 0 || index as usize >= MAX_TEXTURE_STAGES {
+    if out == 0 || index as usize >= MAX_TEXTURE_SAMPLERS {
         return ret(INVALID_CALL);
     }
     if let Some(id) = device(s)?.texture_bindings[index as usize] {
