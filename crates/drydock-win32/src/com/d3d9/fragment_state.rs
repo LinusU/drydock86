@@ -19,7 +19,7 @@ pub(super) struct State {
     stencil: Stencil,
     stages: [Stage; MAX_SHADER_SAMPLERS],
     texture_factor: Option<u32>,
-    color_writes: Option<u32>,
+    color_writes: [Option<u32>; MAX_RENDER_TARGETS],
     shade_mode: u32,
     antialiased_line_enable: u32,
 }
@@ -77,7 +77,7 @@ impl Default for State {
             stencil: Stencil::default(),
             stages: std::array::from_fn(Stage::new),
             texture_factor: None,
-            color_writes: None,
+            color_writes: [None; MAX_RENDER_TARGETS],
             shade_mode: 2,
             antialiased_line_enable: 0,
         }
@@ -139,10 +139,15 @@ impl State {
                 renderer.set_texture_factor(Color(value));
                 return Some(Ok(()));
             }
-            168 => {
-                self.color_writes = Some(value);
-                renderer.set_color_writes(d3d9_wgpu::wgpu::ColorWrites::from_bits_truncate(value));
-                return Some(Ok(()));
+            168 | 190..=192 => {
+                let slot = color_write_slot(state).unwrap();
+                let result = renderer.set_render_target_color_writes(
+                    slot as u32, d3d9_wgpu::wgpu::ColorWrites::from_bits_truncate(value),
+                );
+                if result.is_ok() {
+                    self.color_writes[slot] = Some(value);
+                }
+                return Some(result);
             }
             ANTIALIASED_LINE_ENABLE => {
                 // There is no line-antialiasing capability on this adapter.
@@ -289,7 +294,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         25 => state_data.alpha_compare as u32,
         27 => u32::from(state_data.blend_enabled),
         60 => state_data.texture_factor.unwrap_or(0xffff_ffff),
-        168 => state_data.color_writes.unwrap_or(0x0f),
+        168 | 190..=192 => state_data.color_writes[color_write_slot(state).unwrap()].unwrap_or(0x0f),
         CLIPPING => d.clipping,
         super::CLIP_PLANE_ENABLE => d.renderer.clip_plane_mask(),
         super::MULTISAMPLE_MASK => d.renderer.sample_mask(),
@@ -313,6 +318,14 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
     };
     s.mem.write_u32(out, value)?;
     ret(S_OK)
+}
+
+fn color_write_slot(state: u32) -> Option<usize> {
+    match state {
+        168 => Some(0),
+        190..=192 => Some((state - 189) as usize),
+        _ => None,
+    }
 }
 
 fn bump_map_index(state: u32) -> Option<usize> {

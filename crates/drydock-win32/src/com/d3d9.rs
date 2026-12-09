@@ -22,7 +22,7 @@ use drydock_core::mem::AddressSpace;
 use d3d9_wgpu::{
     Color, ColorFormat, CompareFunc, CullMode, DepthFormat, DepthSurface, DepthSurfaceDesc, Direct3D9, Fvf,
     IndexBuffer, IndexFormat, Matrix, PlanarYuvFormat, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, TextureDesc, TextureFormat,
-    Transform, VertexBuffer, Viewport, MAX_SHADER_SAMPLERS, MAX_TEXTURE_SAMPLERS, MAX_TEXTURE_STAGES,
+    Transform, VertexBuffer, Viewport, MAX_RENDER_TARGETS, MAX_SHADER_SAMPLERS, MAX_TEXTURE_SAMPLERS, MAX_TEXTURE_STAGES,
     MAX_VERTEX_TEXTURE_SAMPLERS,
 };
 
@@ -486,6 +486,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[16] = 0x0303_0300; // Point and linear minification, magnification and mip filtering.
     caps[19] = 0x17; // Wrap, mirror, clamp and independent U/V addressing.
     caps[34] = 0x1ff; // All eight stencil operations and two-sided stencil.
+    caps[60] = 1; // NumSimultaneousRTs
     if let Ok(renderer) = s.renderer() {
         let limits = renderer.gpu.device.limits();
         let texture_size = limits.max_texture_dimension_2d;
@@ -507,6 +508,10 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
         caps[46] = (buffer_size / xyz_stride).saturating_sub(1) as u32; // MaxVertexIndex
         caps[47] = limits.max_vertex_buffers.min(MAX_VERTEX_STREAMS as u32); // MaxStreams
         caps[48] = limits.max_vertex_buffer_array_stride; // MaxStreamStride
+        caps[60] = limits.max_color_attachments.min(MAX_RENDER_TARGETS as u32);
+        if caps[60] > 1 {
+            caps[8] |= 0x000c_4000; // Independent color masks and bit depths, MRT blending.
+        }
         caps[71] = 0x0303_0300; // VertexTextureFilterCaps
     }
     caps[36] = d3d9_wgpu::StageOp::supported_caps(); // TextureOpCaps
@@ -524,7 +529,6 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[58] = 1; // NumberOfAdaptersInGroup
     caps[59] = 0x323; // UBYTE4, UBYTE4N, USHORT4N, FLOAT16_2 and FLOAT16_4.
     caps[61] = 0x0300_0300; // Point and linear StretchRect filtering.
-    caps[60] = 1; // NumSimultaneousRTs
     caps[64] = 12; // VS20Caps.NumTemps
     caps[65] = 4; // VS20Caps.StaticFlowControlDepth
     caps[68] = 32; // PS20Caps.NumTemps
@@ -1297,15 +1301,25 @@ fn get_back_buffer(s: &mut Session) -> ApiResult {
 
 fn get_render_target(s: &mut Session) -> ApiResult {
     let [_, index, out] = s.args::<3>()?;
-    if out == 0 || index != 0 {
+    if out == 0 {
         return ret(INVALID_CALL);
     }
-    let surface = device(s)?.renderer.render_target();
+    let surface = match device(s)?.renderer.render_target_at(index) {
+        Ok(Some(surface)) => surface,
+        Ok(None) => {
+            s.mem.write_u32(out, 0)?;
+            return ret(0x8876_0866); // D3DERR_NOTFOUND
+        }
+        Err(err) => return status(Err(err)),
+    };
     out_surface(s, out, s.this_obj()?, Surface::Color(surface))
 }
 
 fn set_render_target(s: &mut Session) -> ApiResult {
     let [_, index, ptr] = s.args::<3>()?;
+    if ptr == 0 {
+        return status(device(s)?.renderer.clear_render_target(index));
+    }
     let id = s.obj_of(ptr);
     let d = device(s)?;
     let Some(Surface::Color(surface)) = id.and_then(|id| d.surfaces.get(&id)) else {
