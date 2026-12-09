@@ -72,6 +72,7 @@ struct Buffer {
     usage: u32,
     pool: u32,
     lock: Option<BufferLock>,
+    initial_upload_done: bool,
 }
 
 enum BufferType {
@@ -256,6 +257,7 @@ const RENDER_TARGET: u32 = 1;
 const DEPTH_STENCIL: u32 = 2;
 const TEXTURE: u32 = 3;
 const SURFACE: u32 = 1;
+const MANAGED_POOL: u32 = 1;
 const SYSTEM_MEMORY_POOL: u32 = 2;
 const SCRATCH_POOL: u32 = 3;
 const DYNAMIC_TEXTURE: u32 = 0x200;
@@ -1257,6 +1259,7 @@ fn create_buffer(s: &mut Session, out: u32, size: u32, usage: u32, pool: u32, ra
             usage,
             pool,
             lock: None,
+            initial_upload_done: false,
         },
     );
     if let Err(err) = s.out_iface(out, id, buffer_interface(index)) {
@@ -1369,8 +1372,14 @@ fn buffer_unlock(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     };
     if !lock.read_only {
-        match upload_buffer_range(&s.mem, &d.renderer, b, lock.range.clone())? {
-            ApiRet::Ret(S_OK) => (),
+        // The first upload makes the entire managed allocation resident.
+        let range = if b.pool == MANAGED_POOL && !b.initial_upload_done {
+            0..b.size
+        } else {
+            lock.range.clone()
+        };
+        match upload_buffer_range(&s.mem, &d.renderer, b, range)? {
+            ApiRet::Ret(S_OK) => b.initial_upload_done = true,
             failure => return Ok(failure),
         }
     }

@@ -4,7 +4,6 @@ use super::*;
 use drydock_core::mem::AddressSpace;
 
 const DEFAULT_POOL: u32 = 0;
-const MANAGED_POOL: u32 = 1;
 const NO_DIRTY_UPDATE: u32 = 0x8000;
 pub(super) const NO_SYS_LOCK: u32 = 0x800;
 
@@ -77,15 +76,19 @@ pub(super) fn read_rect(
     if ptr == 0 {
         return Ok(Some(full_rect(desc)));
     }
+    let rect = read_rect_fields(mem, ptr)?;
+    Ok(in_bounds(rect, desc).then_some(rect))
+}
+
+fn read_rect_fields(mem: &AddressSpace, ptr: u32) -> Result<Rect, ApiError> {
     let bytes = mem.slice(ptr, 16)?;
     let at = |i| i32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-    let rect = Rect {
+    Ok(Rect {
         left: at(0),
         top: at(4),
         right: at(8),
         bottom: at(12),
-    };
-    Ok(in_bounds(rect, desc).then_some(rect))
+    })
 }
 
 fn in_bounds(rect: Rect, desc: TextureDesc<TextureFormat>) -> bool {
@@ -439,6 +442,18 @@ pub(super) fn stretch_rect(s: &mut Session) -> ApiResult {
     let device = &s.host.d3d9_devices[&owner];
     if source == destination || device.color_locks.contains_key(&source) || device.color_locks.contains_key(&destination) {
         return ret(INVALID_CALL);
+    }
+    if let (Some(Surface::Depth(source)), Some(Surface::Depth(target))) =
+        (device.surfaces.get(&source), device.surfaces.get(&destination))
+    {
+        let desc = source.desc();
+        let full = Rect { left: 0, top: 0, right: desc.width as i32, bottom: desc.height as i32 };
+        if (source_rect != 0 && read_rect_fields(&s.mem, source_rect)? != full)
+            || (dest_rect != 0 && read_rect_fields(&s.mem, dest_rect)? != full)
+        {
+            return ret(INVALID_CALL);
+        }
+        return status(device.renderer.copy_depth_surface(source, target));
     }
     let plain = cpu_surface(device, source, DEFAULT_POOL);
     if let Some((dest_desc, dest_guest)) = cpu_surface(device, destination, DEFAULT_POOL) {
