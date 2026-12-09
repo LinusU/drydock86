@@ -6,6 +6,8 @@ use d3d9_wgpu::{
     StencilFace, StencilOp, StencilState, TextureCoordinateSource, TextureStageState, TextureTransform, MAX_SHADER_SAMPLERS, MAX_TEXTURE_SAMPLERS, MAX_TEXTURE_STAGES,
 };
 
+const FETCH4_ENABLE: u32 = u32::from_le_bytes(*b"GET4");
+const FETCH4_DISABLE: u32 = u32::from_le_bytes(*b"GET1");
 const SLOPE_SCALE_DEPTH_BIAS: u32 = 175;
 const ANTIALIASED_LINE_ENABLE: u32 = 176;
 const DEPTH_BIAS: u32 = 195;
@@ -547,6 +549,11 @@ pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
     };
     let cube_bound = d.texture_bindings[index as usize].is_some_and(|id| d.textures[&id].cube_dirty.is_some());
     let state_data = &mut d.fragment_state.stages[index as usize];
+    if state == 8 && (index as usize) < MAX_TEXTURE_SAMPLERS
+        && matches!(value, FETCH4_ENABLE | FETCH4_DISABLE)
+    {
+        return status(d.renderer.set_sampler_fetch4(index, value == FETCH4_ENABLE));
+    }
     if state == 8 && index as usize >= MAX_TEXTURE_SAMPLERS {
         let result = d.renderer.set_sampler_lod_bias(index, f32::from_bits(value));
         if result.is_ok() {

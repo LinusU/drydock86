@@ -422,7 +422,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         (0x40000, TEXTURE | SURFACE) => ColorFormat::try_from(format)
             .is_ok_and(ColorFormat::supports_srgb_write),
         (0 | DYNAMIC_TEXTURE | QUERY_VERTEX_TEXTURE, TEXTURE) => TextureFormat::try_from(format).is_ok_and(|format| {
-            !matches!(format, TextureFormat::Intz | TextureFormat::P8 | TextureFormat::Null)
+            !format.is_depth() && !matches!(format, TextureFormat::P8 | TextureFormat::Null)
                 && (format != TextureFormat::A16B16G16R16
                     || features.contains(drydock_gfx::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM))
         }),
@@ -445,7 +445,8 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         (0x08000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::is_bump_map),
         (0x10000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::supports_srgb_sampling),
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
-        (DEPTH_STENCIL, TEXTURE) => format == DepthFormat::Intz as u32,
+        (DEPTH_STENCIL, TEXTURE) => DepthFormat::try_from(format)
+            .is_ok_and(|format| format.texture_format().is_some()),
         _ => false,
     };
     if !supported || display_format(display).is_none() {
@@ -1015,8 +1016,10 @@ fn create_texture(s: &mut Session) -> ApiResult {
     {
         return ret(NOT_AVAILABLE);
     }
+    let sampled_depth = DepthFormat::try_from(format).ok()
+        .filter(|format| format.texture_format().is_some());
     if format == TextureFormat::P8 as u32 || format == TextureFormat::Null as u32
-        || (format == TextureFormat::Intz as u32) != (base_usage == DEPTH_STENCIL)
+        || sampled_depth.is_some() != (base_usage == DEPTH_STENCIL)
     {
         return ret(NOT_AVAILABLE);
     }
@@ -1033,8 +1036,8 @@ fn create_texture(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let mut depth_target = None;
-    let (storage, target) = if base_usage == DEPTH_STENCIL {
-        let surface = match renderer.create_depth_surface(DepthSurfaceDesc { width, height, format: DepthFormat::Intz }) {
+    let (storage, target) = if let Some(format) = sampled_depth {
+        let surface = match renderer.create_depth_surface(DepthSurfaceDesc { width, height, format }) {
             Ok(surface) => surface,
             Err(err) => return status(Err(err)),
         };
