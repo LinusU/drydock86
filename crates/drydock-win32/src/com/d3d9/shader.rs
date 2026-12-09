@@ -1,7 +1,7 @@
 //! D3D9 shader objects and floating-point constant registers.
 
 use super::*;
-use d3d9_wgpu::{PIXEL_SHADER_CONSTANTS, PixelShader, VERTEX_SHADER_CONSTANTS, VertexShader};
+use d3d9_wgpu::{PIXEL_SHADER_3_CONSTANTS, PixelShader, VERTEX_SHADER_CONSTANTS, VertexShader};
 
 #[derive(Clone)]
 pub(super) enum Program {
@@ -23,7 +23,7 @@ impl Stage {
     fn max_constants(self) -> usize {
         match self {
             Self::Vertex => VERTEX_SHADER_CONSTANTS,
-            Self::Pixel => PIXEL_SHADER_CONSTANTS,
+            Self::Pixel => PIXEL_SHADER_3_CONSTANTS,
         }
     }
 

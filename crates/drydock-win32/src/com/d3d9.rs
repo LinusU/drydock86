@@ -512,9 +512,9 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[40] = d3d9_wgpu::MAX_ACTIVE_LIGHTS as u32;
     caps[41] = d3d9_wgpu::MAX_CLIP_PLANES as u32; // MaxUserClipPlanes
     caps[44] = 1.0f32.to_bits(); // MaxPointSize
-    caps[49] = 0xfffe_0200; // VertexShaderVersion
+    caps[49] = 0xfffe_0300; // VertexShaderVersion
     caps[50] = d3d9_wgpu::VERTEX_SHADER_CONSTANTS as u32; // MaxVertexShaderConst
-    caps[51] = 0xffff_0200; // PixelShaderVersion
+    caps[51] = 0xffff_0300; // PixelShaderVersion
     caps[52] = 8.0f32.to_bits(); // PixelShader1xMaxValue
     caps[53] = 0x10; // D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES
     caps[58] = 1; // NumberOfAdaptersInGroup
@@ -525,6 +525,10 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[65] = 4; // VS20Caps.StaticFlowControlDepth
     caps[68] = 32; // PS20Caps.NumTemps
     caps[70] = 96; // PS20Caps.NumInstructionSlots
+    caps[72] = 65535; // MaxVShaderInstructionsExecuted
+    caps[73] = 65535; // MaxPShaderInstructionsExecuted
+    caps[74] = 512; // MaxVertexShader30InstructionSlots
+    caps[75] = 512; // MaxPixelShader30InstructionSlots
     for (i, value) in caps.into_iter().enumerate() {
         s.mem.write_u32(out + i as u32 * 4, value)?;
     }
