@@ -865,6 +865,54 @@ fn leave_critical_section(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(0))
 }
 
+fn initialize_srw_lock(s: &mut Session) -> ApiResult {
+    let [addr] = s.args::<1>()?;
+    s.mem.write_u32(addr, 0)?;
+    Ok(ApiRet::Ret(0))
+}
+
+fn acquire_srw_lock_exclusive(s: &mut Session) -> ApiResult {
+    acquire_srw_lock(s, true)
+}
+
+fn acquire_srw_lock_shared(s: &mut Session) -> ApiResult {
+    acquire_srw_lock(s, false)
+}
+
+fn acquire_srw_lock(s: &mut Session, exclusive: bool) -> ApiResult {
+    let [addr] = s.args::<1>()?;
+    if crate::sync::try_acquire_srw(s, addr, exclusive)? {
+        return Ok(ApiRet::Ret(0));
+    }
+    Ok(ApiRet::Block(Block {
+        wait: WaitKind::SrwLock { addr, exclusive },
+        deadline: None,
+        cont: Cont::ReturnConst(0),
+    }))
+}
+
+fn try_acquire_srw_lock_exclusive(s: &mut Session) -> ApiResult {
+    let [addr] = s.args::<1>()?;
+    Ok(ApiRet::Ret(u32::from(crate::sync::try_acquire_srw(s, addr, true)?)))
+}
+
+fn try_acquire_srw_lock_shared(s: &mut Session) -> ApiResult {
+    let [addr] = s.args::<1>()?;
+    Ok(ApiRet::Ret(u32::from(crate::sync::try_acquire_srw(s, addr, false)?)))
+}
+
+fn release_srw_lock_exclusive(s: &mut Session) -> ApiResult {
+    let [addr] = s.args::<1>()?;
+    crate::sync::release_srw(s, addr, true)?;
+    Ok(ApiRet::Ret(0))
+}
+
+fn release_srw_lock_shared(s: &mut Session) -> ApiResult {
+    let [addr] = s.args::<1>()?;
+    crate::sync::release_srw(s, addr, false)?;
+    Ok(ApiRet::Ret(0))
+}
+
 fn interlocked_increment(s: &mut Session) -> ApiResult {
     let [p] = s.args::<1>()?;
     let v = s.mem.read_u32(p)?.wrapping_add(1);
@@ -1926,6 +1974,13 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("HeapReAlloc", 4, heap_realloc),
     export!("HeapSize", 3, heap_size),
     export!("HeapValidate", 3, heap_validate),
+    export!("InitializeSRWLock", 1, initialize_srw_lock),
+    export!("AcquireSRWLockExclusive", 1, acquire_srw_lock_exclusive),
+    export!("AcquireSRWLockShared", 1, acquire_srw_lock_shared),
+    export!("TryAcquireSRWLockExclusive", 1, try_acquire_srw_lock_exclusive),
+    export!("TryAcquireSRWLockShared", 1, try_acquire_srw_lock_shared),
+    export!("ReleaseSRWLockExclusive", 1, release_srw_lock_exclusive),
+    export!("ReleaseSRWLockShared", 1, release_srw_lock_shared),
     export!("InitializeSListHead", 1, initialize_slist_head),
     export!("InitializeCriticalSectionEx", 3, initialize_critical_section_ex),
     export!("InitializeCriticalSection", 1, initialize_critical_section),

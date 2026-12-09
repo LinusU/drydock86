@@ -141,6 +141,8 @@ pub enum WaitKind {
     Dialog { id: u32 },
     /// The multimedia timer thread waiting for the next due timer.
     MmTimer,
+    /// A contended SRWLOCK at this guest address.
+    SrwLock { addr: u32, exclusive: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

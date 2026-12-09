@@ -4,11 +4,41 @@ use crate::api::{Resume, WaitKind};
 use crate::objects::{KObj, ObjId};
 use crate::sched::ThreadState;
 use crate::session::Session;
+use drydock_core::mem::MemError;
 
 pub const WAIT_OBJECT_0: u32 = 0;
 pub const WAIT_ABANDONED_0: u32 = 0x80;
 pub const WAIT_TIMEOUT: u32 = 0x102;
 pub const WAIT_FAILED: u32 = 0xffff_ffff;
+
+const SRW_EXCLUSIVE: u32 = u32::MAX;
+
+fn srw_available(state: u32, exclusive: bool) -> bool {
+    if exclusive {
+        state == 0
+    } else {
+        state < SRW_EXCLUSIVE - 1
+    }
+}
+
+pub(crate) fn try_acquire_srw(s: &mut Session, addr: u32, exclusive: bool) -> Result<bool, MemError> {
+    let state = s.mem.read_u32(addr)?;
+    if !srw_available(state, exclusive) {
+        return Ok(false);
+    }
+    let next = if exclusive { SRW_EXCLUSIVE } else { state + 1 };
+    s.mem.write_u32(addr, next)?;
+    Ok(true)
+}
+
+pub(crate) fn release_srw(s: &mut Session, addr: u32, exclusive: bool) -> Result<(), MemError> {
+    let state = s.mem.read_u32(addr)?;
+    match state {
+        SRW_EXCLUSIVE if exclusive => s.mem.write_u32(addr, 0),
+        1..SRW_EXCLUSIVE if !exclusive => s.mem.write_u32(addr, state - 1),
+        _ => Ok(()),
+    }
+}
 
 /// Is `obj` signaled from the point of view of thread `tid`?
 pub fn is_signaled(s: &Session, obj: ObjId, tid: u32) -> bool {
@@ -78,6 +108,10 @@ pub fn can_satisfy(s: &Session, tid: u32, w: &WaitKind) -> bool {
             .is_some_and(|d| d.answer.is_some()),
         WaitKind::MmTimer => crate::dll::winmm::timer_due(s),
         WaitKind::CritSec { addr } => s.mem.read_u32(addr + 12).is_ok_and(|owner| owner == 0),
+        WaitKind::SrwLock { addr, exclusive } => s
+            .mem
+            .read_u32(*addr)
+            .is_ok_and(|state| srw_available(state, *exclusive)),
     }
 }
 
@@ -102,6 +136,9 @@ pub fn try_satisfy(s: &mut Session, tid: u32, w: &WaitKind) -> Option<Resume> {
             .and_then(|d| d.answer)
             .map(|_| Resume::Signaled(0)),
         WaitKind::MmTimer => crate::dll::winmm::timer_due(s).then_some(Resume::Signaled(0)),
+        WaitKind::SrwLock { addr, exclusive } => try_acquire_srw(s, *addr, *exclusive)
+            .ok()?
+            .then_some(Resume::Signaled(0)),
         WaitKind::CritSec { addr } => {
             let owner = s.mem.read_u32(addr + 12).ok()?;
             if owner == 0 {
