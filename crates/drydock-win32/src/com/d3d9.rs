@@ -648,6 +648,7 @@ pub fn destroy_texture(s: &mut Session, id: u32, device: u32) {
 }
 
 pub fn destroy_surface(s: &mut Session, id: u32, device: u32, texture: Option<u32>, implicit: bool) {
+    texture_transfer::close_surface_dc(s, device, id);
     if let Some(d) = s.host.d3d9_devices.get_mut(&device) {
         if let Some(Surface::Plain(surface)) = d.surfaces.remove(&id) {
             s.heaps.free(s.process.sys_heap, surface.guest);
@@ -2296,8 +2297,8 @@ pub static IDIRECT3DSURFACE9: IfaceDef = IfaceDef {
         export!("GetDesc", 2, get_surface_desc),
         export!("LockRect", 4, lock_surface),
         export!("UnlockRect", 1, unlock_surface),
-        export!("GetDC", 2, unsupported),
-        export!("ReleaseDC", 2, unsupported),
+        export!("GetDC", 2, texture_transfer::surface_get_dc),
+        export!("ReleaseDC", 2, texture_transfer::surface_release_dc),
     ],
 };
 

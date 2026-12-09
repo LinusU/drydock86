@@ -10,6 +10,14 @@ pub(super) const NO_SYS_LOCK: u32 = 0x800;
 pub(super) struct TextureLock {
     rect: Rect,
     flags: u32,
+    dc: Option<TextureDc>,
+}
+
+#[derive(Clone, Copy)]
+struct TextureDc {
+    owner: u32,
+    handle: u32,
+    staging: u32,
 }
 
 pub(super) struct Layout {
@@ -148,8 +156,121 @@ pub(super) fn lock_texture_level(s: &mut Session, owner: u32, id: u32, level: u3
     let y = rect.top.min(desc.height as i32 - 1);
     s.mem.write_u32(out, layout.pitch)?;
     s.mem.write_u32(out + 4, guest + layout.offset(x, y))?;
-    resource.locks.insert(level, TextureLock { rect, flags });
+    resource.locks.insert(level, TextureLock { rect, flags, dc: None });
     ret(S_OK)
+}
+
+pub(super) fn surface_get_dc(s: &mut Session) -> ApiResult {
+    let [_, out] = s.args::<2>()?;
+    let surface = s.this_obj()?;
+    let Some(ComKind::D3D9Surface { device: owner, .. }) = s.com_obj(surface).map(|object| object.kind.clone()) else {
+        return ret(INVALID_CALL);
+    };
+    let d = &s.host.d3d9_devices[&owner];
+    let Some(&Surface::TextureLevel(id, level)) = d.surfaces.get(&surface) else {
+        return ret(INVALID_CALL);
+    };
+    let resource = &d.textures[&id];
+    let desc = resource.desc().mip_level(level);
+    if out == 0 || !resource.locks.is_empty()
+        || !matches!(resource.pool, SYSTEM_MEMORY_POOL | MANAGED_POOL)
+    {
+        return ret(INVALID_CALL);
+    }
+    let format = match desc.format {
+        TextureFormat::X8R8G8B8 => Fmt::Xrgb8888,
+        TextureFormat::R5G6B5 => Fmt::Rgb565,
+        TextureFormat::X1R5G5B5 => Fmt::Xrgb1555,
+        _ => return ret(INVALID_CALL),
+    };
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    let resource = d.textures.get_mut(&id).unwrap();
+    if resource.guest.is_none() {
+        let Some(guest) = s.heaps.alloc(&mut s.mem, s.process.sys_heap, resource.guest_bytes, true) else {
+            return ret(E_OUTOFMEMORY);
+        };
+        resource.guest = Some(guest);
+    }
+    let guest = resource.guest_level(level).unwrap();
+    let Ok(staging) = s.alloc_surface(desc.width, desc.height, format, false, 0) else {
+        return ret(E_OUTOFMEMORY);
+    };
+    let layout = layout(desc);
+    let result = (|| {
+        for y in 0..desc.height {
+            let from = guest + y * layout.pitch;
+            let to = s.display.surfaces[&staging].row_addr(y);
+            let row = s.mem.read_vec(from, layout.pitch)?;
+            s.mem.write(to, &row)?;
+        }
+        Ok::<(), ApiError>(())
+    })();
+    if let Err(err) = result {
+        s.free_surface(staging);
+        return Err(err);
+    }
+
+    let handle = crate::dll::gdi32::create_dc(s, crate::dll::gdi32::DcTarget::Surface(staging));
+    s.display.surfaces.get_mut(&staging).unwrap().dcs += 1;
+    let dc = TextureDc { owner: surface, handle, staging };
+    if let Err(err) = s.mem.write_u32(out, handle) {
+        free_texture_dc(s, dc);
+        return Err(err.into());
+    }
+    s.host.d3d9_devices.get_mut(&owner).unwrap().textures.get_mut(&id).unwrap().locks.insert(
+        level, TextureLock { rect: full_rect(desc), flags: 0, dc: Some(dc) },
+    );
+    ret(S_OK)
+}
+
+pub(super) fn surface_release_dc(s: &mut Session) -> ApiResult {
+    let [_, handle] = s.args::<2>()?;
+    let surface = s.this_obj()?;
+    let Some(ComKind::D3D9Surface { device: owner, .. }) = s.com_obj(surface).map(|object| object.kind.clone()) else {
+        return ret(INVALID_CALL);
+    };
+    let d = &s.host.d3d9_devices[&owner];
+    let Some(&Surface::TextureLevel(id, level)) = d.surfaces.get(&surface) else {
+        return ret(INVALID_CALL);
+    };
+    let resource = &d.textures[&id];
+    let Some(dc) = resource.locks.get(&level).and_then(|lock| lock.dc)
+        .filter(|dc| dc.owner == surface && dc.handle == handle)
+    else {
+        return ret(INVALID_CALL);
+    };
+    let desc = resource.desc().mip_level(level);
+    let layout = layout(desc);
+    let guest = resource.guest_level(level).unwrap();
+    for y in 0..desc.height {
+        let from = s.display.surfaces[&dc.staging].row_addr(y);
+        let row = s.mem.read_vec(from, layout.pitch)?;
+        s.mem.write(guest + y * layout.pitch, &row)?;
+    }
+    let lock = s.host.d3d9_devices.get_mut(&owner).unwrap().textures
+        .get_mut(&id).unwrap().locks.get_mut(&level).unwrap();
+    lock.dc = None;
+    free_texture_dc(s, dc);
+    unlock_texture_level(s, owner, id, level)
+}
+
+fn free_texture_dc(s: &mut Session, dc: TextureDc) {
+    crate::dll::gdi32::release_dc_handle(s, dc.handle);
+    s.free_surface(dc.staging);
+}
+
+pub(super) fn close_surface_dc(s: &mut Session, owner: u32, surface: u32) {
+    let Some(d) = s.host.d3d9_devices.get_mut(&owner) else {
+        return;
+    };
+    let Some(&Surface::TextureLevel(id, level)) = d.surfaces.get(&surface) else {
+        return;
+    };
+    let resource = d.textures.get_mut(&id).unwrap();
+    if let Some(dc) = resource.locks.get(&level).and_then(|lock| lock.dc).filter(|dc| dc.owner == surface) {
+        resource.locks.remove(&level);
+        free_texture_dc(s, dc);
+    }
 }
 
 fn upload_level(
@@ -207,7 +328,7 @@ pub(super) fn refresh_sampling_copy(
 pub(super) fn unlock_texture_level(s: &mut Session, owner: u32, id: u32, level: u32) -> ApiResult {
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     let resource = d.textures.get_mut(&id).unwrap();
-    let Some(&TextureLock { flags, rect }) = resource.locks.get(&level) else {
+    let Some(&TextureLock { flags, rect, dc: None }) = resource.locks.get(&level) else {
         return ret(INVALID_CALL);
     };
     if flags & LOCK_READ_ONLY == 0 && rect.left < rect.right && rect.top < rect.bottom {
