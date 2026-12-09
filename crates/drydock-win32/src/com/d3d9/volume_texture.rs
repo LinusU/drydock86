@@ -92,10 +92,9 @@ fn plane(desc: Desc) -> TextureDesc<TextureFormat> {
 }
 
 pub(super) fn supports(format: TextureFormat, features: drydock_gfx::wgpu::Features) -> bool {
-    !matches!(
+    !format.is_depth() && !matches!(
         format,
-        TextureFormat::Intz | TextureFormat::Df16 | TextureFormat::Df24
-            | TextureFormat::Null
+        TextureFormat::Null
             | TextureFormat::P8
             | TextureFormat::Yuy2
             | TextureFormat::Uyvy
