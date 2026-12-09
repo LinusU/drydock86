@@ -2198,6 +2198,7 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("SetHandleCount", 1, set_handle_count),
     export!("SetLastError", 1, set_last_error),
     export!("SetPriorityClass", 2, set_priority_class),
+    export!("SetConsoleTextAttribute", 2, set_console_text_attribute),
     export!("SetStdHandle", 2, set_std_handle),
     export!("SetThreadPriority", 2, set_thread_priority),
     export!("SetUnhandledExceptionFilter", 1, set_unhandled_exception_filter),

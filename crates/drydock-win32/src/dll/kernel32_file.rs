@@ -358,6 +358,16 @@ pub fn get_console_mode(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(1))
 }
 
+pub fn set_console_text_attribute(s: &mut Session) -> ApiResult {
+    let [handle, _attributes] = s.args::<2>()?;
+    let error = match s.objects.by_handle(handle) {
+        Some(KObj::Console { which: 1 | 2 }) => ERROR_NOT_SUPPORTED,
+        _ => ERROR_INVALID_HANDLE,
+    };
+    s.set_last_error(error);
+    Ok(ApiRet::Ret(0))
+}
+
 /// GUI processes started without a console have no standard handles.
 pub fn get_std_handle(s: &mut Session) -> ApiResult {
     let [which] = s.args::<1>()?;

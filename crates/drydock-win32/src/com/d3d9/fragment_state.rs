@@ -8,6 +8,8 @@ use d3d9_wgpu::{
 
 const FETCH4_ENABLE: u32 = u32::from_le_bytes(*b"GET4");
 const FETCH4_DISABLE: u32 = u32::from_le_bytes(*b"GET1");
+const LAST_PIXEL: u32 = 16;
+const DITHER_ENABLE: u32 = 26;
 const SLOPE_SCALE_DEPTH_BIAS: u32 = 175;
 const ANTIALIASED_LINE_ENABLE: u32 = 176;
 const DEPTH_BIAS: u32 = 195;
@@ -24,6 +26,7 @@ pub(super) struct State {
     color_writes: [Option<u32>; MAX_RENDER_TARGETS],
     shade_mode: u32,
     antialiased_line_enable: u32,
+    dither_enable: u32,
 }
 
 struct Stage {
@@ -82,6 +85,7 @@ impl Default for State {
             color_writes: [None; MAX_RENDER_TARGETS],
             shade_mode: 2,
             antialiased_line_enable: 0,
+            dither_enable: 0,
         }
     }
 }
@@ -142,6 +146,18 @@ impl State {
             15 => {
                 self.alpha_enabled = value != 0;
                 Ok(())
+            }
+            LAST_PIXEL => {
+                return Some(if value != 0 {
+                    Ok(())
+                } else {
+                    Err(d3d9_wgpu::Error::Unsupported("disabling the last line pixel"))
+                });
+            }
+            DITHER_ENABLE => {
+                // The device does not advertise raster dithering.
+                self.dither_enable = value;
+                return Some(Ok(()));
             }
             24 => {
                 self.alpha_ref = value;
@@ -316,6 +332,8 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         super::FILL_MODE => super::FILL_SOLID,
         9 => state_data.shade_mode,
         15 => u32::from(state_data.alpha_enabled),
+        LAST_PIXEL => 1,
+        DITHER_ENABLE => state_data.dither_enable,
         19 => state_data.blend.source as u32,
         20 => state_data.blend.destination as u32,
         24 => state_data.alpha_ref,
