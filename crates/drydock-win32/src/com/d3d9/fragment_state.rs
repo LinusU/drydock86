@@ -37,6 +37,7 @@ struct Stage {
     alpha_arg0: StageArgument,
     result: StageArgument,
     constant: u32,
+    bump_map: [u32; 6],
 }
 
 impl Stage {
@@ -54,6 +55,7 @@ impl Stage {
             alpha_arg0: StageArgument::Current,
             result: StageArgument::Current,
             constant: 0xffff_ffff,
+            bump_map: [0; 6],
         }
     }
 }
@@ -303,6 +305,14 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
+fn bump_map_index(state: u32) -> Option<usize> {
+    match state {
+        7..=10 => Some((state - 7) as usize),
+        22..=23 => Some((state - 18) as usize),
+        _ => None,
+    }
+}
+
 pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
     let [_, index, state, value] = s.args::<4>()?;
     if index as usize >= MAX_TEXTURE_STAGES {
@@ -310,6 +320,16 @@ pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
     }
     let d = device(s)?;
     let state_data = &mut d.fragment_state.stages[index as usize];
+    if let Some(slot) = bump_map_index(state) {
+        let mut bump_map = state_data.bump_map;
+        bump_map[slot] = value;
+        let [m00, m01, m10, m11, scale, offset] = bump_map.map(f32::from_bits);
+        let result = d.renderer.set_texture_stage_bump_map(index, [m00, m01, m10, m11], [scale, offset]);
+        if result.is_ok() {
+            state_data.bump_map = bump_map;
+        }
+        return status(result);
+    }
     let mut stage = state_data.combiner;
     let result = match (state, value) {
         (1, _) => StageOp::try_from(value).map(|op| stage.color_op = op),
@@ -422,7 +442,12 @@ pub(super) fn get_texture_stage_state(s: &mut Session) -> ApiResult {
         27 => state_data.alpha_arg0.bits(),
         28 => state_data.result.bits(),
         32 => state_data.constant,
-        _ => return ret(NOT_AVAILABLE),
+        _ => {
+            let Some(slot) = bump_map_index(state) else {
+                return ret(NOT_AVAILABLE);
+            };
+            state_data.bump_map[slot]
+        }
     };
     s.mem.write_u32(out, value)?;
     ret(S_OK)

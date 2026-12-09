@@ -288,9 +288,12 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         }
         (RENDER_TARGET, TEXTURE) => display_format(format).is_some(),
         (0x40000, TEXTURE | SURFACE) => display_format(format).is_some(),
-        (0 | DYNAMIC_TEXTURE | 0x10000 | 0x20000, TEXTURE) => {
+        (0 | DYNAMIC_TEXTURE | 0x20000, TEXTURE) => {
             TextureFormat::try_from(format).is_ok_and(|format| format != TextureFormat::A32B32G32R32F)
         }
+        (0x08000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::is_bump_map),
+        (0x10000, TEXTURE) => TextureFormat::try_from(format)
+            .is_ok_and(|format| format != TextureFormat::A32B32G32R32F && !format.is_bump_map()),
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
         _ => false,
     };
