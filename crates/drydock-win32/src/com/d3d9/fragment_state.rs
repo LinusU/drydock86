@@ -11,7 +11,8 @@ const DEPTH_BIAS: u32 = 195;
 
 pub(super) struct State {
     alpha_enabled: bool,
-    alpha: AlphaTest,
+    alpha_ref: u32,
+    alpha_compare: CompareFunc,
     blend_enabled: bool,
     blend: BlendState,
     stencil: Stencil,
@@ -55,7 +56,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             alpha_enabled: false,
-            alpha: AlphaTest::default(),
+            alpha_ref: 0,
+            alpha_compare: AlphaTest::default().compare,
             blend_enabled: false,
             blend: BlendState::default(),
             stencil: Stencil::default(),
@@ -101,10 +103,10 @@ impl State {
                 Ok(())
             }
             24 => {
-                self.alpha.reference = value as u8;
+                self.alpha_ref = value;
                 Ok(())
             }
-            25 => CompareFunc::try_from(value).map(|compare| self.alpha.compare = compare),
+            25 => CompareFunc::try_from(value).map(|compare| self.alpha_compare = compare),
             27 => {
                 self.blend_enabled = value != 0;
                 Ok(())
@@ -139,7 +141,10 @@ impl State {
             _ => return None,
         };
         if result.is_ok() {
-            renderer.set_alpha_test(self.alpha_enabled.then_some(self.alpha));
+            renderer.set_alpha_test(self.alpha_enabled.then_some(AlphaTest {
+                reference: self.alpha_ref as u8,
+                compare: self.alpha_compare,
+            }));
             renderer.set_blend_state(self.blend_enabled.then_some(self.blend));
         }
         Some(result)
@@ -260,8 +265,8 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         15 => u32::from(state_data.alpha_enabled),
         19 => state_data.blend.source as u32,
         20 => state_data.blend.destination as u32,
-        24 => u32::from(state_data.alpha.reference),
-        25 => state_data.alpha.compare as u32,
+        24 => state_data.alpha_ref,
+        25 => state_data.alpha_compare as u32,
         27 => u32::from(state_data.blend_enabled),
         60 => state_data.texture_factor.unwrap_or(0xffff_ffff),
         168 => state_data.color_writes.unwrap_or(0x0f),
