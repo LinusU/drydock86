@@ -2,6 +2,7 @@
 pub(super) mod declaration;
 pub(super) mod shader;
 mod fragment_state;
+pub(super) mod query;
 mod surface_readback;
 mod texture_transfer;
 mod vertex_state;
@@ -63,6 +64,7 @@ pub struct Device {
     shaders: BTreeMap<u32, shader::Program>,
     shader_bindings: [Option<shader::Binding>; 2],
     fragment_state: fragment_state::State,
+    event_queries: BTreeMap<u32, query::EventQuery>,
 }
 
 #[derive(Clone, Copy)]
@@ -643,6 +645,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             shaders: BTreeMap::new(),
             shader_bindings: [None, None],
             fragment_state: fragment_state::State::default(),
+            event_queries: BTreeMap::new(),
         },
     );
     write_presentation(s, params, presentation.color)?;
@@ -2690,7 +2693,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("DrawRectPatch", 4, unsupported),
         export!("DrawTriPatch", 4, unsupported),
         export!("DeletePatch", 2, unsupported),
-        export!("CreateQuery", 3, unsupported),
+        export!("CreateQuery", 3, query::create),
     ],
 };
 
