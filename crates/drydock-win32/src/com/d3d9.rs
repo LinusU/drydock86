@@ -296,11 +296,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
             format.supports_linear_sampling(features)
         }),
         (0x08000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::is_bump_map),
-        (0x10000, TEXTURE) => TextureFormat::try_from(format)
-            .is_ok_and(|format| {
-                !matches!(format, TextureFormat::R32F | TextureFormat::G16R16 | TextureFormat::A32B32G32R32F)
-                    && !format.is_bump_map()
-            }),
+        (0x10000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::supports_srgb_sampling),
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
         _ => false,
     };
