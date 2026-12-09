@@ -93,7 +93,7 @@ pub struct Device {
     shaders: BTreeMap<u32, shader::Program>,
     shader_bindings: [Option<shader::Binding>; 2],
     fragment_state: fragment_state::State,
-    event_queries: BTreeMap<u32, query::EventQuery>,
+    queries: BTreeMap<u32, query::Query>,
     state_blocks: BTreeMap<u32, state_block::StateBlock>,
 }
 
@@ -820,7 +820,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             shaders: BTreeMap::new(),
             shader_bindings: [None, None],
             fragment_state: fragment_state::State::default(),
-            event_queries: BTreeMap::new(),
+            queries: BTreeMap::new(),
             state_blocks: BTreeMap::new(),
         },
     );
