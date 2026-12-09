@@ -33,6 +33,8 @@ struct Stage {
     max_mip_level: u32,
     srgb_texture: u32,
     address_w: AddressMode,
+    cube_address: [Option<u32>; 3],
+    border_color: u32,
     color_arg0: StageArgument,
     alpha_arg0: StageArgument,
     result: StageArgument,
@@ -51,6 +53,8 @@ impl Stage {
             max_mip_level: 0,
             srgb_texture: 0,
             address_w: AddressMode::default(),
+            cube_address: [None; 3],
+            border_color: 0,
             color_arg0: StageArgument::Current,
             alpha_arg0: StageArgument::Current,
             result: StageArgument::Current,
@@ -494,6 +498,7 @@ pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
     if index as usize >= MAX_TEXTURE_SAMPLERS {
         return ret(NOT_AVAILABLE);
     }
+    let cube_bound = d.texture_bindings[index as usize].is_some_and(|id| d.textures[&id].cube_dirty.is_some());
     let state_data = &mut d.fragment_state.stages[index as usize];
     if state == 11 {
         // Preserve the DWORD for GetSamplerState. Use its low bit for sampling.
@@ -502,6 +507,15 @@ pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
             state_data.srgb_texture = value;
         }
         return status(result);
+    }
+    if state == 4 {
+        state_data.border_color = value;
+        return ret(S_OK);
+    }
+    if cube_bound && matches!(state, 1..=3) && matches!(value, 4 | 5) {
+        // Cube faces always clamp. Preserve the requested state for GetSamplerState.
+        state_data.cube_address[(state - 1) as usize] = Some(value);
+        return ret(S_OK);
     }
     let mut sampler = state_data.sampler;
     let result = match (state, value) {
@@ -525,6 +539,9 @@ pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
         d.renderer.set_mip_sampling(index, mip_filter, state_data.max_mip_level)?;
         d.renderer.set_sampler_state(index, sampler)?;
         d.renderer.set_sampler_address_w(index, state_data.address_w)?;
+        if matches!(state, 1..=3) {
+            state_data.cube_address[(state - 1) as usize] = None;
+        }
         state_data.sampler = sampler;
         Ok(())
     }))
@@ -540,9 +557,10 @@ pub(super) fn get_sampler_state(s: &mut Session) -> ApiResult {
     }
     let state_data = &device(s)?.fragment_state.stages[index as usize];
     let value = match state {
-        1 => address_bits(state_data.sampler.address_u),
-        2 => address_bits(state_data.sampler.address_v),
-        3 => address_bits(state_data.address_w),
+        1 => state_data.cube_address[0].unwrap_or_else(|| address_bits(state_data.sampler.address_u)),
+        2 => state_data.cube_address[1].unwrap_or_else(|| address_bits(state_data.sampler.address_v)),
+        3 => state_data.cube_address[2].unwrap_or_else(|| address_bits(state_data.address_w)),
+        4 => state_data.border_color,
         5 => filter_bits(state_data.sampler.mag_filter),
         6 => filter_bits(state_data.sampler.min_filter),
         7 => state_data.mip_filter,

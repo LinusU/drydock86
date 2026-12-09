@@ -133,6 +133,8 @@ pub enum ComKind {
         device: u32,
         #[serde(default)]
         volume: bool,
+        #[serde(default)]
+        cube: bool,
     },
     D3D9Volume {
         texture: u32,
@@ -447,7 +449,7 @@ fn supported(kind: &ComKind) -> Vec<&'static IfaceDef> {
         ComKind::D3D9Device { .. } => vec![&d3d9::IDIRECT3DDEVICE9],
         ComKind::D3D9SwapChain { .. } => vec![&d3d9::IDIRECT3DSWAPCHAIN9],
         ComKind::D3D9Query { .. } => vec![&d3d9::query::IDIRECT3DQUERY9],
-        ComKind::D3D9Texture { volume, .. } => vec![d3d9::texture_iface(*volume)],
+        ComKind::D3D9Texture { volume, cube, .. } => vec![d3d9::texture_iface(*volume, *cube)],
         ComKind::D3D9Volume { .. } => vec![&d3d9::volume_texture::IDIRECT3DVOLUME9],
         ComKind::D3D9Surface { .. } => vec![&d3d9::IDIRECT3DSURFACE9],
         ComKind::D3D9Buffer { index, .. } => vec![d3d9::buffer_interface(*index)],

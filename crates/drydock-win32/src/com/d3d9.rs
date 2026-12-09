@@ -7,6 +7,7 @@ mod surface_readback;
 mod texture_transfer;
 mod vertex_state;
 pub(super) mod volume_texture;
+pub(super) mod cube_texture;
 mod residency;
 
 use std::{collections::BTreeMap, ops::Range};
@@ -115,6 +116,8 @@ struct TextureResource {
     lod: u32,
     dirty: Vec<Rect>,
     volume: Option<volume_texture::Volume>,
+    cube_dirty: Option<[Vec<Rect>; 6]>,
+    cube_priority: u32,
 }
 
 enum TextureStorage {
@@ -132,7 +135,42 @@ impl TextureResource {
     }
 
     fn level_count(&self) -> u32 {
+        self.subresource_count() / self.faces()
+    }
+
+    fn faces(&self) -> u32 {
+        if self.cube_dirty.is_some() { 6 } else { 1 }
+    }
+
+    fn subresource_count(&self) -> u32 {
         self.level_offsets.len() as u32
+    }
+
+    fn subresource_desc(&self, subresource: u32) -> TextureDesc<TextureFormat> {
+        self.desc().mip_level(subresource % self.level_count())
+    }
+
+    fn texture_level(&self, texture: &Texture, subresource: u32) -> d3d9_wgpu::Result<Texture> {
+        let levels = self.level_count();
+        if self.cube_dirty.is_some() {
+            texture.cube_face(subresource / levels)?.level(subresource % levels)
+        } else {
+            texture.level(subresource)
+        }
+    }
+
+    fn dirty_face(&self, face: u32) -> &[Rect] {
+        self.cube_dirty.as_ref().map_or(&self.dirty, |faces| &faces[face as usize])
+    }
+
+    fn dirty_face_mut(&mut self, face: u32) -> &mut Vec<Rect> {
+        self.cube_dirty.as_mut().map_or(&mut self.dirty, |faces| &mut faces[face as usize])
+    }
+
+    fn clear_dirty(&mut self) {
+        for face in 0..self.faces() {
+            self.dirty_face_mut(face).clear();
+        }
     }
 
     fn guest_level(&self, level: u32) -> Option<u32> {
@@ -160,7 +198,7 @@ impl Surface {
     fn same_surface(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Color(a), Self::Color(b)) => {
-                a.as_wgpu_texture() == b.as_wgpu_texture() && a.mip_level() == b.mip_level()
+                a.same_surface(b)
             }
             (Self::Depth(a), Self::Depth(b)) => a.same_surface(b),
             (Self::TextureLevel(a, la), Self::TextureLevel(b, lb)) => a == b && la == lb,
@@ -328,7 +366,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
     }
     let autogen = usage & AUTOGEN_MIPMAP != 0;
     let base_usage = usage & !AUTOGEN_MIPMAP;
-    if autogen && (resource != TEXTURE || !matches!(base_usage, 0 | RENDER_TARGET | DYNAMIC_TEXTURE)) {
+    if autogen && (!matches!(resource, TEXTURE | cube_texture::CUBE_TEXTURE) || !matches!(base_usage, 0 | RENDER_TARGET | DYNAMIC_TEXTURE)) {
         return ret(NOT_AVAILABLE);
     }
     let features = s.renderer().map(|renderer| renderer.gpu.device.features()).unwrap_or_default();
@@ -357,7 +395,14 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         }),
         (0x20000, TEXTURE) => TextureFormat::try_from(format)
             .is_ok_and(|format| format.supports_linear_sampling(features)),
-        (0 | DYNAMIC_TEXTURE | 0x20000 | 0x10000, volume_texture::VOLUME_TEXTURE) =>
+        (RENDER_TARGET, cube_texture::CUBE_TEXTURE) if format != ColorFormat::Null as u32 =>
+            ColorFormat::try_from(format).is_ok_and(|format| {
+                let Ok(renderer) = s.renderer() else { return false; };
+                let gpu = &renderer.gpu;
+                Direct3D9::new_on_adapter(gpu.device.clone(), gpu.queue.clone(), gpu.adapter.clone())
+                    .supports_render_target(format)
+            }),
+        (0 | DYNAMIC_TEXTURE | 0x20000 | 0x10000, volume_texture::VOLUME_TEXTURE | cube_texture::CUBE_TEXTURE) =>
             TextureFormat::try_from(format).is_ok_and(|format| volume_texture::supports(format, features)
                 && match base_usage {
                     0x20000 => format.supports_linear_sampling(features),
@@ -438,6 +483,8 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
         let xyz_stride = u64::from(Fvf::XYZ.vertex_size().unwrap());
         caps[22] = texture_size; // MaxTextureWidth
         caps[23] = texture_size; // MaxTextureHeight
+        caps[15] |= 0x10800; // Cube textures and cube mipmaps.
+        caps[17] = caps[16]; // CubeTextureFilterCaps
         caps[24] = limits.max_texture_dimension_3d; // MaxVolumeExtent
         if caps[24] > 0 {
             caps[15] |= 0xa000; // Volume textures and volume mipmaps.
@@ -948,7 +995,7 @@ fn create_texture(s: &mut Session) -> ApiResult {
         }
     }
     let owner = s.this_obj()?;
-    let id = s.com_new(ComKind::D3D9Texture { device: owner, volume: false });
+    let id = s.com_new(ComKind::D3D9Texture { device: owner, volume: false, cube: false });
     s.com_addref(owner);
     device(s)?.textures.insert(
         id,
@@ -967,6 +1014,8 @@ fn create_texture(s: &mut Session) -> ApiResult {
             lod: 0,
             dirty,
             volume: None,
+            cube_dirty: None,
+            cube_priority: 0,
         },
     );
     if let Err(err) = s.out_iface(out, id, &IDIRECT3DTEXTURE9) {
@@ -1337,8 +1386,7 @@ fn get_texture(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     if let Some(id) = device(s)?.texture_bindings[index as usize] {
-        let iface = texture_iface(s.com_obj(id).is_some_and(|obj|
-            matches!(obj.kind, ComKind::D3D9Texture { volume: true, .. })));
+        let iface = texture_iface_for(s, id);
         out_resource(s, out, id, iface)
     } else {
         s.mem.write_u32(out, 0)?;
@@ -1377,15 +1425,18 @@ fn surface_desc(s: &mut Session, out: u32, format: u32, usage: u32, pool: u32, w
 fn get_level_desc(s: &mut Session) -> ApiResult {
     let [_, level, out] = s.args::<3>()?;
     let (owner, id) = this_texture(s)?;
+    if level >= s.host.d3d9_devices[&owner].textures[&id].level_count() {
+        return ret(INVALID_CALL);
+    }
     write_texture_desc(s, owner, id, level, out)
 }
 
 fn write_texture_desc(s: &mut Session, owner: u32, id: u32, level: u32, out: u32) -> ApiResult {
     let t = &s.host.d3d9_devices[&owner].textures[&id];
-    if level >= t.level_count() {
+    if level >= t.subresource_count() {
         return ret(INVALID_CALL);
     }
-    let desc = t.desc().mip_level(level);
+    let desc = t.subresource_desc(level);
     surface_desc(s, out, desc.format as u32, t.usage, t.pool, desc.width, desc.height, 1)
 }
 
@@ -1441,7 +1492,8 @@ pub fn resource_query_interface(
     out: u32,
 ) -> Result<Option<u32>, ApiError> {
     let resource = match kind {
-        ComKind::D3D9Texture { volume, .. } if *iid == RESOURCE_IID || *iid == BASE_TEXTURE_IID => texture_iface(*volume),
+        ComKind::D3D9Texture { volume, cube, .. } if *iid == RESOURCE_IID || *iid == BASE_TEXTURE_IID =>
+            texture_iface(*volume, *cube),
         ComKind::D3D9Surface { .. } if *iid == RESOURCE_IID => &IDIRECT3DSURFACE9,
         ComKind::D3D9Buffer { index, .. } if *iid == RESOURCE_IID => buffer_interface(*index),
         _ => return Ok(None),
@@ -1462,9 +1514,12 @@ fn surface_get_container(s: &mut Session) -> ApiResult {
     if let Some(ComKind::D3D9Surface {
         texture: Some(texture), ..
     }) = s.com_obj(id).map(|obj| &obj.kind)
-        && [IID_IUNKNOWN, IDIRECT3DTEXTURE9.iid, RESOURCE_IID, BASE_TEXTURE_IID].contains(&iid)
     {
-        return out_resource(s, out, *texture, &IDIRECT3DTEXTURE9);
+        let texture = *texture;
+        let iface = texture_iface_for(s, texture);
+        if [IID_IUNKNOWN, iface.iid, RESOURCE_IID, BASE_TEXTURE_IID].contains(&iid) {
+            return out_resource(s, out, texture, iface);
+        }
     }
     ret(E_NOINTERFACE)
 }
@@ -2632,7 +2687,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         unhandled!("GetGammaRamp", 3),
         export!("CreateTexture", 9, create_texture),
         export!("CreateVolumeTexture", 10, volume_texture::create),
-        export!("CreateCubeTexture", 8, unsupported),
+        export!("CreateCubeTexture", 8, cube_texture::create),
         export!("CreateVertexBuffer", 7, create_vertex_buffer),
         export!("CreateIndexBuffer", 7, create_index_buffer),
         export!("CreateRenderTarget", 9, create_render_target),
@@ -2729,8 +2784,21 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
     ],
 };
 
-pub(super) fn texture_iface(volume: bool) -> &'static IfaceDef {
-    if volume { &volume_texture::IDIRECT3DVOLUMETEXTURE9 } else { &IDIRECT3DTEXTURE9 }
+fn texture_iface_for(s: &Session, id: u32) -> &'static IfaceDef {
+    match s.com_obj(id).map(|obj| &obj.kind) {
+        Some(ComKind::D3D9Texture { volume, cube, .. }) => texture_iface(*volume, *cube),
+        _ => unreachable!("texture has a COM object"),
+    }
+}
+
+pub(super) fn texture_iface(volume: bool, cube: bool) -> &'static IfaceDef {
+    if cube {
+        &cube_texture::IDIRECT3DCUBETEXTURE9
+    } else if volume {
+        &volume_texture::IDIRECT3DVOLUMETEXTURE9
+    } else {
+        &IDIRECT3DTEXTURE9
+    }
 }
 
 pub static IDIRECT3DTEXTURE9: IfaceDef = IfaceDef {

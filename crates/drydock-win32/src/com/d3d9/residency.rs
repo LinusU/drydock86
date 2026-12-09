@@ -63,7 +63,9 @@ pub(super) fn ensure_texture(
     let TextureStorage::Managed { desc, resident: None } = resource.storage else {
         return ret(S_OK);
     };
-    let texture = if resource.usage & AUTOGEN_MIPMAP != 0
+    let texture = if resource.cube_dirty.is_some() {
+        cube_texture::allocate(renderer, desc, resource.level_count(), resource.usage)
+    } else if resource.usage & AUTOGEN_MIPMAP != 0
         && let Ok(format) = ColorFormat::try_from(desc.format as u32)
     {
         renderer.create_autogen_texture(TextureDesc {
@@ -85,8 +87,8 @@ pub(super) fn ensure_texture(
         Filter::Linear
     });
     if resource.guest.is_some() {
-        for mip in 0..resource.level_count() {
-            let level = match texture.level(mip) {
+        for mip in 0..resource.subresource_count() {
+            let level = match resource.texture_level(&texture, mip) {
                 Ok(level) => level,
                 Err(err) => return status(Err(err)),
             };
@@ -101,7 +103,7 @@ pub(super) fn ensure_texture(
         desc,
         resident: Some(texture),
     };
-    resource.dirty.clear();
+    resource.clear_dirty();
     ret(S_OK)
 }
 

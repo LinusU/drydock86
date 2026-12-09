@@ -200,6 +200,7 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
     let id = s.com_new(ComKind::D3D9Texture {
         device: owner,
         volume: true,
+        cube: false,
     });
     s.com_addref(owner);
     device(s)?.textures.insert(
@@ -218,6 +219,8 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
             autogen_filter: 2,
             lod: 0,
             dirty: Vec::new(),
+            cube_dirty: None,
+            cube_priority: 0,
             volume: Some(Volume {
                 depth,
                 priority: 0,

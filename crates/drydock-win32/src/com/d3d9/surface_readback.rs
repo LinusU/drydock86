@@ -332,13 +332,13 @@ fn readback_destination(d: &Device, destination: u32) -> Option<ReadbackDestinat
         }
         Some(Surface::TextureLevel(texture, level)) => {
             let resource = &d.textures[texture];
-            let TextureStorage::SystemMemory(desc) = resource.storage else {
+            let TextureStorage::SystemMemory(_) = resource.storage else {
                 return None;
             };
             if resource.pool != SYSTEM_MEMORY_POOL || resource.locks.contains_key(level) {
                 return None;
             }
-            (desc.mip_level(*level), resource.guest_level(*level)?, Some((*texture, *level)))
+            (resource.subresource_desc(*level), resource.guest_level(*level)?, Some((*texture, *level)))
         }
         _ => return None,
     };

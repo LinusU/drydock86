@@ -114,15 +114,15 @@ pub(super) fn lock_texture_level(s: &mut Session, owner: u32, id: u32, level: u3
     // A full managed texture lock accepts DISCARD as an ordinary writable lock.
     let can_discard = dynamic || resource.pool == MANAGED_POOL;
     if out == 0
-        || level >= resource.level_count()
+        || level >= resource.subresource_count()
         || !(dynamic || matches!(resource.pool, MANAGED_POOL | SYSTEM_MEMORY_POOL | SCRATCH_POOL))
         || resource.locks.contains_key(&level)
         || flags & !(LOCK_READ_ONLY | NO_SYS_LOCK | NO_DIRTY_UPDATE | LOCK_DISCARD) != 0
-        || (flags & LOCK_DISCARD != 0 && (!can_discard || level != 0 || rect != 0 || flags & LOCK_READ_ONLY != 0))
+        || (flags & LOCK_DISCARD != 0 && (!can_discard || !level.is_multiple_of(resource.level_count()) || rect != 0 || flags & LOCK_READ_ONLY != 0))
     {
         return ret(INVALID_CALL);
     }
-    let desc = resource.desc().mip_level(level);
+    let desc = resource.subresource_desc(level);
     let layout = layout(desc);
     let rect = if resource.pool == SYSTEM_MEMORY_POOL && rect != 0 && desc.format.block_extent() == [1, 1] {
         // System-memory locks tolerate out-of-bounds requests. Keep the
@@ -171,7 +171,7 @@ pub(super) fn surface_get_dc(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     };
     let resource = &d.textures[&id];
-    let desc = resource.desc().mip_level(level);
+    let desc = resource.subresource_desc(level);
     if out == 0 || !resource.locks.is_empty()
         || !matches!(resource.pool, SYSTEM_MEMORY_POOL | MANAGED_POOL)
     {
@@ -239,7 +239,7 @@ pub(super) fn surface_release_dc(s: &mut Session) -> ApiResult {
     else {
         return ret(INVALID_CALL);
     };
-    let desc = resource.desc().mip_level(level);
+    let desc = resource.subresource_desc(level);
     let layout = layout(desc);
     let guest = resource.guest_level(level).unwrap();
     for y in 0..desc.height {
@@ -281,7 +281,7 @@ pub(super) fn upload_level(
     texture: &Texture,
     rect: Rect,
 ) -> ApiResult {
-    let layout = layout(resource.desc().mip_level(source_level));
+    let layout = layout(resource.subresource_desc(source_level));
     let offset = layout.offset(rect.left, rect.top);
     let data = mem.slice(resource.guest_level(source_level).unwrap() + offset, layout.size().unwrap() - offset)?;
     status(renderer.write_texture_region(texture, rect, layout.pitch, data))
@@ -296,12 +296,16 @@ pub(super) fn create_sampling_copy(
         return ret(INVALID_CALL);
     }
     let desc = resource.desc();
-    let texture = match renderer.create_mip_texture(desc, resource.level_count()) {
+    let texture = match if resource.cube_dirty.is_some() {
+        cube_texture::allocate(renderer, desc, resource.level_count(), 0)
+    } else {
+        renderer.create_mip_texture(desc, resource.level_count())
+    } {
         Ok(texture) => texture,
         Err(err) => return status(Err(err)),
     };
-    for mip in 0..resource.level_count() {
-        let level = texture.level(mip).unwrap();
+    for mip in 0..resource.subresource_count() {
+        let level = resource.texture_level(&texture, mip).unwrap();
         match upload_level(mem, renderer, resource, mip, &level, full_rect(level.desc()))? {
             ApiRet::Ret(S_OK) => (),
             failure => return Ok(failure),
@@ -319,7 +323,7 @@ pub(super) fn refresh_sampling_copy(
     rect: Rect,
 ) -> ApiResult {
     if let Some(texture) = &resource.sampling_copy {
-        let level = texture.level(mip).unwrap();
+        let level = resource.texture_level(texture, mip).unwrap();
         return upload_level(mem, renderer, resource, mip, &level, rect);
     }
     ret(S_OK)
@@ -331,6 +335,8 @@ pub(super) fn unlock_texture_level(s: &mut Session, owner: u32, id: u32, level: 
     let Some(&TextureLock { flags, rect, dc: None }) = resource.locks.get(&level) else {
         return ret(INVALID_CALL);
     };
+    let face = level / resource.level_count();
+    let mip = level % resource.level_count();
     if flags & LOCK_READ_ONLY == 0 && rect.left < rect.right && rect.top < rect.bottom {
         if let Some(texture) = resource.gpu()
             .filter(|_| resource.pool != MANAGED_POOL || flags & NO_DIRTY_UPDATE == 0)
@@ -338,7 +344,7 @@ pub(super) fn unlock_texture_level(s: &mut Session, owner: u32, id: u32, level: 
             let desc = resource.desc();
             // The whole chain is contiguous in guest memory. Some D3D9
             // applications update it through a single full level-zero lock.
-            let count = if level == 0 && resource.pool == MANAGED_POOL && rect == full_rect(desc) {
+            let count = if mip == 0 && resource.pool == MANAGED_POOL && rect == full_rect(desc) {
                 resource.level_count()
             } else {
                 1
@@ -347,8 +353,8 @@ pub(super) fn unlock_texture_level(s: &mut Session, owner: u32, id: u32, level: 
                 if mip != level && resource.locks.contains_key(&mip) {
                     continue;
                 }
-                let destination = texture.level(mip).unwrap();
-                let rect = if mip == level { rect } else { full_rect(desc.mip_level(mip)) };
+                let destination = resource.texture_level(texture, mip).unwrap();
+                let rect = if mip == level { rect } else { full_rect(resource.subresource_desc(mip)) };
                 match upload_level(&s.mem, &d.renderer, resource, mip, &destination, rect)? {
                     ApiRet::Ret(S_OK) => (),
                     failure => return Ok(failure),
@@ -359,8 +365,8 @@ pub(super) fn unlock_texture_level(s: &mut Session, owner: u32, id: u32, level: 
                 ApiRet::Ret(S_OK) => (),
                 failure => return Ok(failure),
             }
-            if level == 0 && flags & NO_DIRTY_UPDATE == 0 {
-                mark_dirty(resource, rect);
+            if mip == 0 && flags & NO_DIRTY_UPDATE == 0 {
+                mark_face_dirty(resource, face, rect);
             }
         }
     }
@@ -373,18 +379,22 @@ fn flush_managed_dirty(
     renderer: &d3d9_wgpu::Device,
     resource: &mut TextureResource,
 ) -> ApiResult {
-    if resource.pool != MANAGED_POOL || !resource.locks.is_empty() || resource.dirty.is_empty() {
+    if resource.pool != MANAGED_POOL || !resource.locks.is_empty()
+        || (0..resource.faces()).all(|face| resource.dirty_face(face).is_empty())
+    {
         return ret(S_OK);
     }
     if let Some(texture) = resource.gpu()
         && resource.guest.is_some()
     {
-        for mip in 0..resource.level_count() {
-            let level = texture.level(mip).unwrap();
-            for &rect in &resource.dirty {
+        for subresource in 0..resource.subresource_count() {
+            let level = resource.texture_level(texture, subresource).unwrap();
+            let face = subresource / resource.level_count();
+            let mip = subresource % resource.level_count();
+            for &rect in resource.dirty_face(face) {
                 let rect = scale_dirty(rect, mip, level.desc());
                 if rect.left < rect.right && rect.top < rect.bottom {
-                    match upload_level(mem, renderer, resource, mip, &level, rect)? {
+                    match upload_level(mem, renderer, resource, subresource, &level, rect)? {
                         ApiRet::Ret(S_OK) => (),
                         failure => return Ok(failure),
                     }
@@ -392,22 +402,31 @@ fn flush_managed_dirty(
             }
         }
     }
-    resource.dirty.clear();
+    resource.clear_dirty();
     ret(S_OK)
 }
 
 pub(super) fn mark_dirty(resource: &mut TextureResource, rect: Rect) {
+    mark_face_dirty(resource, 0, rect);
+}
+
+fn mark_face_dirty(resource: &mut TextureResource, face: u32, rect: Rect) {
     let full = full_rect(resource.desc());
+    let dirty = resource.dirty_face_mut(face);
     if rect == full {
-        resource.dirty.clear();
-        resource.dirty.push(full);
-    } else if !resource.dirty.contains(&full) && !resource.dirty.contains(&rect) {
-        resource.dirty.push(rect);
+        dirty.clear();
+        dirty.push(full);
+    } else if !dirty.contains(&full) && !dirty.contains(&rect) {
+        dirty.push(rect);
     }
 }
 
 pub(super) fn add_dirty_rect(s: &mut Session) -> ApiResult {
     let [_, ptr] = s.args::<2>()?;
+    add_dirty_face_rect(s, 0, ptr)
+}
+
+pub(super) fn add_dirty_face_rect(s: &mut Session, face: u32, ptr: u32) -> ApiResult {
     let (owner, id) = this_texture(s)?;
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     let resource = d.textures.get_mut(&id).unwrap();
@@ -416,7 +435,7 @@ pub(super) fn add_dirty_rect(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     };
     if matches!(resource.pool, SYSTEM_MEMORY_POOL | MANAGED_POOL) {
-        mark_dirty(resource, scale_dirty(rect, 0, desc));
+        mark_face_dirty(resource, face, scale_dirty(rect, 0, desc));
         flush_managed_dirty(&s.mem, &d.renderer, resource)
     } else {
         // A default-pool texture has no dirty-region tracking.
@@ -435,6 +454,7 @@ fn transfer_pair(device: &Device, source: u32, destination: u32) -> Option<(&Tex
     let to = device.textures.get(&destination)?;
     if from.pool != SYSTEM_MEMORY_POOL
         || to.pool != DEFAULT_POOL
+        || from.faces() != to.faces()
         || !from.locks.is_empty()
         || !to.locks.is_empty()
         || !update_formats_compatible(from.desc().format, to.desc().format)
@@ -478,7 +498,7 @@ fn transfer_level(
     rect: Rect,
 ) -> ApiResult {
     use TextureFormat::*;
-    let src = from.desc().mip_level(mip);
+    let src = from.subresource_desc(mip);
     let dst = to.desc();
     if src.format == dst.format || dst.format == X8R8G8B8 {
         return upload_level(mem, renderer, from, mip, to, rect);
@@ -526,19 +546,24 @@ pub(super) fn update_texture(s: &mut Session) -> ApiResult {
             return ret(INVALID_CALL);
         }
     }
-    for mip in 0..levels {
-        let destination = to.level(mip).unwrap();
-        let source_level = first + mip;
-        let src = from.desc().mip_level(source_level);
-        let dst = destination.desc();
-        for &rect in &from.dirty {
-            let mut rect = scale_dirty(rect, source_level, src);
-            rect.right = rect.right.min(dst.width as i32);
-            rect.bottom = rect.bottom.min(dst.height as i32);
-            if rect.left < rect.right && rect.top < rect.bottom {
-                match transfer_level(&s.mem, &device.renderer, from, source_level, &destination, rect)? {
-                    ApiRet::Ret(S_OK) => (),
-                    failure => return Ok(failure),
+    let destination_resource = &device.textures[&destination];
+    for face in 0..from.faces() {
+        for mip in 0..levels {
+            let dest_index = face * destination_levels + mip;
+            let destination = destination_resource.texture_level(to, dest_index).unwrap();
+            let source_level = first + mip;
+            let source_index = face * from.level_count() + source_level;
+            let src = from.subresource_desc(source_index);
+            let dst = destination.desc();
+            for &rect in from.dirty_face(face) {
+                let mut rect = scale_dirty(rect, source_level, src);
+                rect.right = rect.right.min(dst.width as i32);
+                rect.bottom = rect.bottom.min(dst.height as i32);
+                if rect.left < rect.right && rect.top < rect.bottom {
+                    match transfer_level(&s.mem, &device.renderer, from, source_index, &destination, rect)? {
+                        ApiRet::Ret(S_OK) => (),
+                        failure => return Ok(failure),
+                    }
                 }
             }
         }
@@ -550,8 +575,7 @@ pub(super) fn update_texture(s: &mut Session) -> ApiResult {
         .textures
         .get_mut(&source)
         .unwrap()
-        .dirty
-        .clear();
+        .clear_dirty();
     ret(S_OK)
 }
 
@@ -561,7 +585,7 @@ fn cpu_surface(device: &Device, id: u32, pool: u32) -> Option<(TextureDesc<Textu
         Surface::TextureLevel(id, level) if pool == SYSTEM_MEMORY_POOL => {
             let resource = device.textures.get(id)?;
             (resource.pool == pool && !resource.locks.contains_key(level))
-                .then(|| (resource.desc().mip_level(*level), resource.guest_level(*level).unwrap()))
+                .then(|| (resource.subresource_desc(*level), resource.guest_level(*level).unwrap()))
         }
         _ => None,
     }
@@ -634,7 +658,7 @@ pub(super) fn update_surface(s: &mut Session) -> ApiResult {
             if resource.pool != DEFAULT_POOL || resource.locks.contains_key(level) {
                 return ret(INVALID_CALL);
             }
-            resource.gpu().unwrap().level(*level).unwrap()
+            resource.texture_level(resource.gpu().unwrap(), *level).unwrap()
         }
         _ => return ret(INVALID_CALL),
     };
@@ -775,7 +799,7 @@ pub(super) fn stretch_rect(s: &mut Session) -> ApiResult {
                 if resource.pool != DEFAULT_POOL || resource.locks.contains_key(level) {
                     return ret(INVALID_CALL);
                 }
-                resource.gpu().unwrap().level(*level).unwrap()
+                resource.texture_level(resource.gpu().unwrap(), *level).unwrap()
             }
             _ => return ret(INVALID_CALL),
         };
