@@ -507,7 +507,6 @@ pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
     let result = match (state, value) {
         (1, _) => address(value).map(|mode| sampler.address_u = mode),
         (2, _) => address(value).map(|mode| sampler.address_v = mode),
-        // The W coordinate is unused by 2D textures, but the sampler state is queryable.
         (3, _) => address(value).map(|mode| state_data.address_w = mode),
         (5, _) => filter(value).map(|filter| sampler.mag_filter = filter),
         (6, _) => filter(value).map(|filter| sampler.min_filter = filter),
@@ -525,6 +524,7 @@ pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
         let mip_filter = filter(state_data.mip_filter).ok();
         d.renderer.set_mip_sampling(index, mip_filter, state_data.max_mip_level)?;
         d.renderer.set_sampler_state(index, sampler)?;
+        d.renderer.set_sampler_address_w(index, state_data.address_w)?;
         state_data.sampler = sampler;
         Ok(())
     }))

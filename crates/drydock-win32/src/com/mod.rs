@@ -131,6 +131,12 @@ pub enum ComKind {
     },
     D3D9Texture {
         device: u32,
+        #[serde(default)]
+        volume: bool,
+    },
+    D3D9Volume {
+        texture: u32,
+        mip: u32,
     },
     D3D9Surface {
         device: u32,
@@ -262,7 +268,7 @@ impl Session {
         };
         let owner = match o.kind {
             ComKind::D3D9Buffer { device, .. }
-            | ComKind::D3D9Texture { device }
+            | ComKind::D3D9Texture { device, .. }
             | ComKind::D3D9Surface { device, implicit: true, .. } if o.refs == 0 => Some(device),
             _ => None,
         };
@@ -292,7 +298,7 @@ impl Session {
                 self.com_destroy(id);
             }
             self.com_release(device);
-        } else if let ComKind::D3D9Texture { device } = o.kind {
+        } else if let ComKind::D3D9Texture { device, .. } = o.kind {
             if !d3d9::texture_is_bound(self, device, id) {
                 self.com_destroy(id);
             }
@@ -321,7 +327,8 @@ impl Session {
             ComKind::D3D9Device { parent } => d3d9::destroy_device(self, id, parent),
             ComKind::D3D9SwapChain { device } => d3d9::destroy_swap_chain(self, id, device),
             ComKind::D3D9Query { device } => d3d9::query::destroy(self, id, device),
-            ComKind::D3D9Texture { device } => d3d9::destroy_texture(self, id, device),
+            ComKind::D3D9Texture { device, .. } => d3d9::destroy_texture(self, id, device),
+            ComKind::D3D9Volume { texture, .. } => { self.com_release(texture); }
             ComKind::D3D9Surface { device, texture, implicit } => d3d9::destroy_surface(self, id, device, texture, implicit),
             ComKind::D3D9Buffer { device, .. } => d3d9::destroy_buffer(self, id, device),
             ComKind::D3D9Shader { device, .. } => d3d9::shader::destroy(self, id, device),
@@ -440,7 +447,8 @@ fn supported(kind: &ComKind) -> Vec<&'static IfaceDef> {
         ComKind::D3D9Device { .. } => vec![&d3d9::IDIRECT3DDEVICE9],
         ComKind::D3D9SwapChain { .. } => vec![&d3d9::IDIRECT3DSWAPCHAIN9],
         ComKind::D3D9Query { .. } => vec![&d3d9::query::IDIRECT3DQUERY9],
-        ComKind::D3D9Texture { .. } => vec![&d3d9::IDIRECT3DTEXTURE9],
+        ComKind::D3D9Texture { volume, .. } => vec![d3d9::texture_iface(*volume)],
+        ComKind::D3D9Volume { .. } => vec![&d3d9::volume_texture::IDIRECT3DVOLUME9],
         ComKind::D3D9Surface { .. } => vec![&d3d9::IDIRECT3DSURFACE9],
         ComKind::D3D9Buffer { index, .. } => vec![d3d9::buffer_interface(*index)],
         ComKind::D3D9Declaration { .. } => vec![&d3d9::declaration::IDIRECT3DVERTEXDECLARATION9],

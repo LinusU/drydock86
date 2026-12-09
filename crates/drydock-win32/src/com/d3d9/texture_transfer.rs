@@ -424,7 +424,7 @@ pub(super) fn add_dirty_rect(s: &mut Session) -> ApiResult {
     }
 }
 
-fn update_formats_compatible(source: TextureFormat, destination: TextureFormat) -> bool {
+pub(super) fn update_formats_compatible(source: TextureFormat, destination: TextureFormat) -> bool {
     use TextureFormat::*;
     source == destination || matches!((source, destination),
         (A8R8G8B8 | X8R8G8B8, A8R8G8B8 | X8R8G8B8 | R5G6B5 | R32F))
@@ -459,6 +459,16 @@ pub(super) fn rgb565(red: u8, green: u8, blue: u8) -> u16 {
     (u16::from(red >> 3) << 11) | (u16::from(green >> 2) << 5) | u16::from(blue >> 3)
 }
 
+pub(super) fn convert_update_row(format: TextureFormat, row: &[u8], output: &mut Vec<u8>) {
+    for &[blue, green, red, _] in row.as_chunks::<4>().0 {
+        match format {
+            TextureFormat::R5G6B5 => output.extend_from_slice(&rgb565(red, green, blue).to_le_bytes()),
+            TextureFormat::R32F => output.extend_from_slice(&(f32::from(red) / 255.0).to_le_bytes()),
+            _ => output.extend_from_slice(&[blue, green, red, 255]),
+        }
+    }
+}
+
 fn transfer_level(
     mem: &AddressSpace,
     renderer: &d3d9_wgpu::Device,
@@ -482,13 +492,7 @@ fn transfer_level(
     let base = from.guest_level(mip).unwrap();
     for y in rect.top..rect.bottom {
         let row = mem.slice(base + layout.offset(rect.left, y), width * 4)?;
-        for &[blue, green, red, _] in row.as_chunks::<4>().0 {
-            match dst.format {
-                R5G6B5 => converted.extend_from_slice(&rgb565(red, green, blue).to_le_bytes()),
-                R32F => converted.extend_from_slice(&(f32::from(red) / 255.0).to_le_bytes()),
-                _ => converted.extend_from_slice(&[blue, green, red, 255]),
-            }
-        }
+        convert_update_row(dst.format, row, &mut converted);
     }
     status(renderer.write_texture_region(to, rect, pitch, &converted))
 }
@@ -500,6 +504,9 @@ pub(super) fn update_texture(s: &mut Session) -> ApiResult {
     };
     let owner = s.this_obj()?;
     let device = &s.host.d3d9_devices[&owner];
+    if [source, destination].into_iter().any(|id| device.textures.get(&id).is_some_and(|resource| resource.volume.is_some())) {
+        return volume_texture::update(s, owner, source, destination);
+    }
     let Some((from, to)) = transfer_pair(device, source, destination) else {
         return ret(INVALID_CALL);
     };

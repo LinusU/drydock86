@@ -6,6 +6,7 @@ pub(super) mod query;
 mod surface_readback;
 mod texture_transfer;
 mod vertex_state;
+pub(super) mod volume_texture;
 mod residency;
 
 use std::{collections::BTreeMap, ops::Range};
@@ -113,6 +114,7 @@ struct TextureResource {
     autogen_filter: u32,
     lod: u32,
     dirty: Vec<Rect>,
+    volume: Option<volume_texture::Volume>,
 }
 
 enum TextureStorage {
@@ -355,6 +357,13 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         }),
         (0x20000, TEXTURE) => TextureFormat::try_from(format)
             .is_ok_and(|format| format.supports_linear_sampling(features)),
+        (0 | DYNAMIC_TEXTURE | 0x20000 | 0x10000, volume_texture::VOLUME_TEXTURE) =>
+            TextureFormat::try_from(format).is_ok_and(|format| volume_texture::supports(format, features)
+                && match base_usage {
+                    0x20000 => format.supports_linear_sampling(features),
+                    0x10000 => format.supports_srgb_sampling(),
+                    _ => true,
+                }),
         (0x08000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::is_bump_map),
         (0x10000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::supports_srgb_sampling),
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
@@ -429,6 +438,12 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
         let xyz_stride = u64::from(Fvf::XYZ.vertex_size().unwrap());
         caps[22] = texture_size; // MaxTextureWidth
         caps[23] = texture_size; // MaxTextureHeight
+        caps[24] = limits.max_texture_dimension_3d; // MaxVolumeExtent
+        if caps[24] > 0 {
+            caps[15] |= 0xa000; // Volume textures and volume mipmaps.
+            caps[18] = caps[16]; // VolumeTextureFilterCaps
+            caps[20] = caps[19]; // VolumeTextureAddressCaps
+        }
         caps[26] = texture_size; // MaxTextureAspectRatio
         // Conservative bounds based on the capacity of an unindexed XYZ triangle list.
         caps[45] = (buffer_size / (3 * xyz_stride)) as u32; // MaxPrimitiveCount
@@ -822,15 +837,6 @@ pub fn destroy_surface(s: &mut Session, id: u32, device: u32, texture: Option<u3
     }
 }
 
-fn create_volume_texture(s: &mut Session) -> ApiResult {
-    let [_, _, _, _, _, _, _, _, out, _] = s.args::<10>()?;
-    if out != 0 {
-        s.mem.write_u32(out, 0)?;
-    }
-    // This adapter has no volume-texture capability.
-    ret(INVALID_CALL)
-}
-
 fn create_texture(s: &mut Session) -> ApiResult {
     let [_, width, height, levels, usage, format, pool, out, shared] = s.args::<9>()?;
     if out == 0 {
@@ -942,7 +948,7 @@ fn create_texture(s: &mut Session) -> ApiResult {
         }
     }
     let owner = s.this_obj()?;
-    let id = s.com_new(ComKind::D3D9Texture { device: owner });
+    let id = s.com_new(ComKind::D3D9Texture { device: owner, volume: false });
     s.com_addref(owner);
     device(s)?.textures.insert(
         id,
@@ -960,6 +966,7 @@ fn create_texture(s: &mut Session) -> ApiResult {
             autogen_filter: 2,
             lod: 0,
             dirty,
+            volume: None,
         },
     );
     if let Err(err) = s.out_iface(out, id, &IDIRECT3DTEXTURE9) {
@@ -1019,7 +1026,7 @@ fn out_surface(s: &mut Session, out: u32, owner: u32, surface: Surface) -> ApiRe
 
 fn this_texture(s: &Session) -> Result<(u32, u32), ApiError> {
     let id = s.this_obj()?;
-    let Some(ComKind::D3D9Texture { device }) = s.com_obj(id).map(|obj| &obj.kind) else {
+    let Some(ComKind::D3D9Texture { device, .. }) = s.com_obj(id).map(|obj| &obj.kind) else {
         return Err(ApiError::Fatal("missing D3D9 texture".into()));
     };
     Ok((*device, id))
@@ -1330,7 +1337,9 @@ fn get_texture(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     if let Some(id) = device(s)?.texture_bindings[index as usize] {
-        out_resource(s, out, id, &IDIRECT3DTEXTURE9)
+        let iface = texture_iface(s.com_obj(id).is_some_and(|obj|
+            matches!(obj.kind, ComKind::D3D9Texture { volume: true, .. })));
+        out_resource(s, out, id, iface)
     } else {
         s.mem.write_u32(out, 0)?;
         ret(S_OK)
@@ -1341,7 +1350,7 @@ fn resource_get_device(s: &mut Session) -> ApiResult {
     let [_, out] = s.args::<2>()?;
     let id = s.this_obj()?;
     let Some(
-        ComKind::D3D9Texture { device } | ComKind::D3D9Surface { device, .. } | ComKind::D3D9Buffer { device, .. },
+        ComKind::D3D9Texture { device, .. } | ComKind::D3D9Surface { device, .. } | ComKind::D3D9Buffer { device, .. },
     ) = s.com_obj(id).map(|obj| &obj.kind)
     else {
         return ret(INVALID_CALL);
@@ -1432,7 +1441,7 @@ pub fn resource_query_interface(
     out: u32,
 ) -> Result<Option<u32>, ApiError> {
     let resource = match kind {
-        ComKind::D3D9Texture { .. } if *iid == RESOURCE_IID || *iid == BASE_TEXTURE_IID => &IDIRECT3DTEXTURE9,
+        ComKind::D3D9Texture { volume, .. } if *iid == RESOURCE_IID || *iid == BASE_TEXTURE_IID => texture_iface(*volume),
         ComKind::D3D9Surface { .. } if *iid == RESOURCE_IID => &IDIRECT3DSURFACE9,
         ComKind::D3D9Buffer { index, .. } if *iid == RESOURCE_IID => buffer_interface(*index),
         _ => return Ok(None),
@@ -2622,7 +2631,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         unhandled!("SetGammaRamp", 4),
         unhandled!("GetGammaRamp", 3),
         export!("CreateTexture", 9, create_texture),
-        export!("CreateVolumeTexture", 10, create_volume_texture),
+        export!("CreateVolumeTexture", 10, volume_texture::create),
         export!("CreateCubeTexture", 8, unsupported),
         export!("CreateVertexBuffer", 7, create_vertex_buffer),
         export!("CreateIndexBuffer", 7, create_index_buffer),
@@ -2719,6 +2728,10 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("CreateQuery", 3, query::create),
     ],
 };
+
+pub(super) fn texture_iface(volume: bool) -> &'static IfaceDef {
+    if volume { &volume_texture::IDIRECT3DVOLUMETEXTURE9 } else { &IDIRECT3DTEXTURE9 }
+}
 
 pub static IDIRECT3DTEXTURE9: IfaceDef = IfaceDef {
     name: "IDirect3DTexture9",

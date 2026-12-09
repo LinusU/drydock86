@@ -54,6 +54,9 @@ pub(super) fn ensure_texture(
     renderer: &d3d9_wgpu::Device,
     resource: &mut TextureResource,
 ) -> ApiResult {
+    if resource.volume.is_some() {
+        return volume_texture::ensure(mem, renderer, resource);
+    }
     if resource.pool == SYSTEM_MEMORY_POOL && resource.sampling_copy.is_none() {
         return texture_transfer::create_sampling_copy(mem, renderer, resource);
     }
