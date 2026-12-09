@@ -72,4 +72,5 @@ fn init_common_controls_ex(_s: &mut Session) -> ApiResult {
 pub static COMCTL32_EXPORTS: &[ExportDef] = &[
     export!("InitCommonControls" @ 17, 0, init_common_controls),
     export!("InitCommonControlsEx", 1, init_common_controls_ex),
+    export!("_TrackMouseEvent", 1, super::user32_track_mouse::track_mouse_event),
 ];

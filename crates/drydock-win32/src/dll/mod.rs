@@ -9,6 +9,7 @@ pub mod gdi32_bitmap;
 pub mod gdi32_fontenum;
 pub mod gdi32_fontres;
 pub mod gdi32_region;
+pub mod imagehlp;
 pub mod kernel32;
 pub mod kernel32_file;
 pub mod kernel32_mapping;
@@ -26,6 +27,7 @@ pub mod user32;
 pub mod user32_clip;
 pub mod user32_misc;
 pub mod user32_monitor;
+mod user32_track_mouse;
 pub mod version;
 pub mod waveout;
 pub mod winmm;
@@ -117,6 +119,7 @@ pub static BUILTINS: &[BuiltinDll] = &[
     dll!("DMUSIC.DLL", crate::com::dmusic::DMUSIC_EXPORTS),
     dll!("VERSION.DLL", version::VERSION_EXPORTS),
     dll!("AVIFIL32.DLL", &[]),
+    dll!("IMAGEHLP.DLL", imagehlp::IMAGEHLP_EXPORTS),
     dll!("MSACM32.DLL", msacm32::MSACM32_EXPORTS),
     dll!("AMSTREAM.DLL", &[]),
     dll!("OPENGL32.DLL", &[]),

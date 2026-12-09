@@ -284,6 +284,8 @@ pub struct UserState {
     /// Answer message boxes with their default button (a scripted "press Enter").
     pub auto_dismiss_dialogs: bool,
     pub mouse_hover: u32,
+    #[serde(default)]
+    pub(super) mouse_tracking: BTreeMap<u32, super::user32_track_mouse::MouseTracking>,
     pub dialogs_mgr: Vec<crate::dll::dialog::DlgState>,
     pub controls: BTreeMap<u32, crate::dll::dialog::CtlState>,
     /// Top-level windows whose frame must be repainted.
@@ -340,6 +342,7 @@ impl Default for UserState {
             next_dialog: 1,
             auto_dismiss_dialogs: false,
             mouse_hover: 0,
+            mouse_tracking: BTreeMap::new(),
             dialogs_mgr: Vec::new(),
             controls: BTreeMap::new(),
             nc_dirty: Vec::new(),
@@ -2859,7 +2862,7 @@ fn window_from_point(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(window_at(s, x, y)))
 }
 
-fn window_at(s: &Session, x: i32, y: i32) -> u32 {
+pub(super) fn window_at(s: &Session, x: i32, y: i32) -> u32 {
     // Topmost-ish: last created visible window containing the point; prefer children.
     let mut best = 0;
     for w in s.user.windows.values() {
@@ -2871,6 +2874,27 @@ fn window_at(s: &Session, x: i32, y: i32) -> u32 {
 }
 
 // ---------------------------------------------------------------- resources
+
+fn load_image_a(s: &mut Session) -> ApiResult {
+    load_image(s, false)
+}
+
+fn load_image_w(s: &mut Session) -> ApiResult {
+    load_image(s, true)
+}
+
+fn load_image(s: &mut Session, wide: bool) -> ApiResult {
+    let [hinst, name, kind, width, height, flags] = s.args::<6>()?;
+    match kind {
+        0 => super::gdi32_bitmap::load_image_bitmap(s, hinst, name, width, height, flags, wide),
+        1 | 2 if flags & 0x10 == 0 && width == 0 && height == 0 => load_icon_cursor_encoded(s, wide),
+        _ => {
+            s.missing("LoadImage", format!("image type {kind}, size {width}x{height}, flags {flags:#x}"));
+            s.set_last_error(50); // ERROR_NOT_SUPPORTED
+            Ok(ApiRet::Ret(0))
+        }
+    }
+}
 
 fn load_icon_cursor(s: &mut Session) -> ApiResult {
     load_icon_cursor_encoded(s, false)
@@ -3433,7 +3457,7 @@ pub fn has_input(s: &Session, tid: u32, _mask: u32) -> bool {
 }
 
 pub fn next_event(s: &Session) -> Option<u64> {
-    s.user.input.next_due()
+    s.user.input.next_due().into_iter().chain(super::user32_track_mouse::next_event(s)).min()
 }
 
 /// Deliver scheduled input that is due.
@@ -3445,7 +3469,9 @@ pub fn service(s: &mut Session) {
         }
         let e = s.user.input.pending.pop_front().unwrap();
         deliver_input(s, e.at_ns, e.ev);
+        super::user32_track_mouse::service(s, e.at_ns);
     }
+    super::user32_track_mouse::service(s, now);
 }
 
 fn deliver_input(s: &mut Session, at: u64, ev: InputEvent) {
@@ -3560,23 +3586,7 @@ fn mouse_msg(s: &mut Session, msg: u32, x: i32, y: i32, time: u32) {
     };
     let tid = w.tid;
     let (cx, cy) = (x - w.client.left, y - w.client.top);
-    let b = s.user.input.buttons;
-    let mut keys = 0u32;
-    if b & 1 != 0 {
-        keys |= 1;
-    }
-    if b & 2 != 0 {
-        keys |= 2;
-    }
-    if b & 4 != 0 {
-        keys |= 0x10;
-    }
-    if s.user.input.keys[0x10] {
-        keys |= 4;
-    }
-    if s.user.input.keys[0x11] {
-        keys |= 8;
-    }
+    let keys = mouse_keys(s);
     let q = s.queue(tid);
     // Coalesce consecutive mouse moves, as Windows does.
     if msg == WM_MOUSEMOVE
@@ -3598,6 +3608,11 @@ fn mouse_msg(s: &mut Session, msg: u32, x: i32, y: i32, time: u32) {
         time,
         pt: (x, y),
     });
+}
+
+pub(super) fn mouse_keys(s: &Session) -> u32 {
+    let b = u32::from(s.user.input.buttons);
+    (b & 3) | ((b & 4) << 2) | (u32::from(s.user.input.keys[0x10]) << 2) | (u32::from(s.user.input.keys[0x11]) << 3)
 }
 
 pub static USER32_EXPORTS: &[ExportDef] = &[
@@ -3674,6 +3689,8 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("LoadCursorW", 2, load_icon_cursor_w),
     export!("LoadIconA", 2, load_icon_cursor),
     export!("LoadIconW", 2, load_icon_cursor_w),
+    export!("LoadImageA", 6, load_image_a),
+    export!("LoadImageW", 6, load_image_w),
     export!("LoadStringA", 4, load_string_a),
     export!("LoadStringW", 4, load_string_w),
     export!("MapVirtualKeyA", 2, map_virtual_key_a),
@@ -3718,6 +3735,7 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("ShowCursor", 1, show_cursor),
     export!("ShowWindow", 2, show_window),
     export!("SystemParametersInfoA", 4, system_parameters_info_a),
+    export!("TrackMouseEvent", 1, super::user32_track_mouse::track_mouse_event),
     export!("TranslateMessage", 1, translate_message),
     export!("UnionRect", 3, union_rect),
     export!("UnregisterClassA", 2, unregister_class_a),

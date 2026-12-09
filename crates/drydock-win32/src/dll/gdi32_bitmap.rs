@@ -1,7 +1,7 @@
 //! gdi32: bitmaps (device-dependent bitmaps and DIB sections), memory DCs, block
 //! transfers with raster operations, DC state stacks and logical palettes.
 
-use super::gdi32::{Dc, DcTarget, GdiObj, STOCK_BASE, brush_color, create_dc, dc_target, raw_color};
+use super::gdi32::{DEFAULT_BITMAP, Dc, DcTarget, GdiObj, STOCK_BASE, brush_color, create_dc, dc_target, raw_color};
 use crate::api::*;
 use crate::com::ddraw::{BltOpts, blit};
 use crate::dll::user32::Rect;
@@ -53,13 +53,31 @@ fn valid_masks(bits: u32, masks: [u32; 3]) -> bool {
 }
 
 fn parse_bitmap_info(s: &Session, p: u32, usage: u32, hdc: u32) -> Result<Option<DibInfo>, ApiError> {
-    let size = s.mem.read_u32(p)?;
+    let palette = (usage == 1).then(|| {
+        s.gdi
+            .dc(hdc)
+            .and_then(|dc| s.gdi.palettes.get(&dc.palette))
+            .map_or(&[] as &[u32], Vec::as_slice)
+    });
+    parse_dib(palette, |offset, len| {
+        let Some(address) = p.checked_add(offset) else {
+            return Ok(None);
+        };
+        Ok(Some(s.mem.slice(address, len)?))
+    })
+}
+
+fn parse_dib<'a>(
+    palette: Option<&[u32]>,
+    read: impl Fn(u32, u32) -> Result<Option<&'a [u8]>, ApiError>,
+) -> Result<Option<DibInfo>, ApiError> {
+    let Some(b) = read(0, 40)? else { return Ok(None) };
+    let g32 = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let size = g32(0);
     if size < 40 {
         // BITMAPCOREHEADER DIBs are not produced by the applications seen so far.
         return Ok(None);
     }
-    let b = s.mem.read_vec(p, 40)?;
-    let g32 = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let w = g32(4) as i32;
     let h = g32(8) as i32;
     let bpp = u16::from_le_bytes([b[14], b[15]]);
@@ -68,7 +86,7 @@ fn parse_bitmap_info(s: &Session, p: u32, usage: u32, hdc: u32) -> Result<Option
     if w <= 0 || h == 0 || compression > 3 || compression == 1 || compression == 2 {
         return Ok(None);
     }
-    let mut header = b.clone();
+    let mut header = b.to_vec();
     let mut fmt = match bpp {
         1 | 4 | 8 => Fmt::P8,
         16 => Fmt::Xrgb1555,
@@ -79,7 +97,9 @@ fn parse_bitmap_info(s: &Session, p: u32, usage: u32, hdc: u32) -> Result<Option
     let mut colors = Vec::new();
     let mut packed_len = size;
     if compression == 3 {
-        let masks = s.mem.read_vec(p + size, 12)?;
+        let Some(masks) = read(packed_len, 12)? else {
+            return Ok(None);
+        };
         let m = |i: usize| u32::from_le_bytes(masks[i * 4..i * 4 + 4].try_into().unwrap());
         fmt = match (bpp, m(0), m(1), m(2)) {
             (16, 0xf800, 0x07e0, 0x001f) => Fmt::Rgb565,
@@ -94,27 +114,30 @@ fn parse_bitmap_info(s: &Session, p: u32, usage: u32, hdc: u32) -> Result<Option
             },
             _ => return Ok(None),
         };
-        header.extend(masks);
-        packed_len += 12;
+        header.extend_from_slice(masks);
+        let Some(end) = packed_len.checked_add(12) else {
+            return Ok(None);
+        };
+        packed_len = end;
     }
     if bpp <= 8 {
         let n = if used != 0 { used.min(256) } else { 1 << bpp };
-        if usage == 1 {
-            // DIB_PAL_COLORS: indices into the DC's logical palette.
-            let pal = s.gdi.dc(hdc).map(|d| d.palette).unwrap_or(0);
-            let entries = s.gdi.palettes.get(&pal).cloned().unwrap_or_default();
-            for i in 0..n {
-                let k = s.mem.read_u16(p + size + 2 * i)? as usize;
-                colors.push(entries.get(k).copied().unwrap_or(0));
+        let entry_size = if palette.is_some() { 2 } else { 4 };
+        let Some(entries) = read(packed_len, n * entry_size)? else {
+            return Ok(None);
+        };
+        colors.extend(entries.chunks_exact(entry_size as usize).map(|entry| {
+            if let Some(palette) = palette {
+                let i = u16::from_le_bytes(entry.try_into().unwrap()) as usize;
+                palette.get(i).copied().unwrap_or(0)
+            } else {
+                u32::from_le_bytes(entry.try_into().unwrap()) & 0x00ff_ffff
             }
-            packed_len += 2 * n;
-        } else {
-            for i in 0..n {
-                let q = s.mem.read_u32(p + size + 4 * i)?;
-                colors.push(q & 0x00ff_ffff);
-            }
-            packed_len += 4 * n;
-        }
+        }));
+        let Some(end) = packed_len.checked_add(n * entry_size) else {
+            return Ok(None);
+        };
+        packed_len = end;
     }
     Ok(Some(DibInfo {
         w: w as u32,
@@ -130,7 +153,7 @@ fn parse_bitmap_info(s: &Session, p: u32, usage: u32, hdc: u32) -> Result<Option
 
 impl Session {
     /// Give a palettized surface its own colour table.
-    fn set_surface_colors(&mut self, id: u32, colors: &[u32]) {
+    pub(super) fn set_surface_colors(&mut self, id: u32, colors: &[u32]) {
         if colors.is_empty() {
             return;
         }
@@ -171,6 +194,14 @@ fn describe_bitmap_info(s: &Session, p: u32) -> Result<String, ApiError> {
 
 /// A surface holding a copy of DIB pixels at `bits` (1- and 4-bit pixels expanded).
 fn surface_from_dib(s: &mut Session, d: &DibInfo, bits: u32) -> Result<Option<u32>, ApiError> {
+    copy_dib(s, d, |s, offset, pitch| Ok(s.mem.read_vec(bits + offset, pitch)?))
+}
+
+fn copy_dib(
+    s: &mut Session,
+    d: &DibInfo,
+    mut read_row: impl FnMut(&Session, u32, u32) -> Result<Vec<u8>, ApiError>,
+) -> Result<Option<u32>, ApiError> {
     let id = match s.alloc_surface(d.w, d.h, d.fmt, false, 0) {
         Ok(id) => id,
         Err(_) => return Ok(None),
@@ -180,7 +211,7 @@ fn surface_from_dib(s: &mut Session, d: &DibInfo, bits: u32) -> Result<Option<u3
     let sf = s.display.surfaces[&id].clone();
     for y in 0..d.h {
         let src_row = if d.top_down { y } else { d.h - 1 - y };
-        let row = s.mem.read_vec(bits + src_row * src_pitch, src_pitch)?;
+        let row = read_row(s, src_row * src_pitch, src_pitch)?;
         let out: Vec<u8> = match d.bpp {
             1 => (0..d.w).map(|x| (row[(x / 8) as usize] >> (7 - x % 8)) & 1).collect(),
             4 => (0..d.w)
@@ -213,7 +244,17 @@ fn create_dib_section(s: &mut Session) -> ApiResult {
         s.missing("CreateDIBSection", "DIB sections in file mappings".into());
         return Ok(ApiRet::Ret(0));
     }
-    // The application writes the pixels itself, so they keep the DIB's packing.
+    let Some((bitmap, bits)) = alloc_dib_section(s, d) else {
+        return Ok(ApiRet::Ret(0));
+    };
+    if ppbits != 0 {
+        s.mem.write_u32(ppbits, bits)?;
+    }
+    Ok(ApiRet::Ret(bitmap))
+}
+
+fn alloc_dib_section(s: &mut Session, d: DibInfo) -> Option<(u32, u32)> {
+    // DIB sections keep the original pixel packing.
     let fmt = match d.bpp {
         1 => Fmt::P1,
         4 => Fmt::P4,
@@ -221,19 +262,16 @@ fn create_dib_section(s: &mut Session) -> ApiResult {
     };
     let Ok(id) = s.alloc_surface(d.w, d.h, fmt, false, 0) else {
         s.set_last_error(8);
-        return Ok(ApiRet::Ret(0));
+        return None;
     };
     s.set_surface_colors(id, &d.colors);
     if let Some(sf) = s.display.surfaces.get_mut(&id) {
         sf.bottom_up = !d.top_down;
     }
     let mem = s.display.surfaces[&id].mem;
-    if ppbits != 0 {
-        s.mem.write_u32(ppbits, mem)?;
-    }
     let h = new_bitmap(s, id);
     s.gdi.dibs.insert(h, d.header);
-    Ok(ApiRet::Ret(h))
+    Some((h, mem))
 }
 
 /// CreateDIBitmap: a bitmap in the DIB's own pixel format (blits convert between
@@ -278,7 +316,7 @@ fn create_compatible_bitmap(s: &mut Session) -> ApiResult {
         s.gdi.dc(hdc),
         Some(Dc {
             target: DcTarget::Memory,
-            bitmap: 0,
+            bitmap: 0 | DEFAULT_BITMAP,
             ..
         })
     );
@@ -365,13 +403,7 @@ pub fn load_bitmap_w(s: &mut Session) -> ApiResult {
 
 fn load_bitmap(s: &mut Session, wide: bool) -> ApiResult {
     let [hinst, name] = s.args::<2>()?;
-    if hinst == 0 {
-        s.missing("LoadBitmap", format!("system bitmap {name:#x}"));
-        return Ok(ApiRet::Ret(0));
-    }
-    let id = crate::dll::kernel32::res_id_encoded(s, name, wide)?;
-    let Some((ptr, _)) = crate::dll::kernel32::find_resource(s, hinst, drydock_core::pe::ResId::Id(2), id) else {
-        s.set_last_error(1814);
+    let Some((ptr, _)) = bitmap_resource(s, hinst, name, wide)? else {
         return Ok(ApiRet::Ret(0));
     };
     let Some(d) = parse_bitmap_info(s, ptr, 0, 0)? else {
@@ -382,6 +414,121 @@ fn load_bitmap(s: &mut Session, wide: bool) -> ApiResult {
         Some(sf) => Ok(ApiRet::Ret(new_bitmap(s, sf))),
         None => Ok(ApiRet::Ret(0)),
     }
+}
+
+fn bitmap_resource(s: &mut Session, hinst: u32, name: u32, wide: bool) -> Result<Option<(u32, u32)>, ApiError> {
+    if hinst == 0 {
+        s.missing("LoadBitmap", format!("system bitmap {name:#x}"));
+        return Ok(None);
+    }
+    let id = crate::dll::kernel32::res_id_encoded(s, name, wide)?;
+    let resource = crate::dll::kernel32::find_resource(s, hinst, drydock_core::pe::ResId::Id(2), id);
+    if resource.is_none() {
+        s.set_last_error(1814);
+    }
+    Ok(resource)
+}
+
+pub(super) fn load_image_bitmap(
+    s: &mut Session,
+    hinst: u32,
+    name: u32,
+    width: u32,
+    height: u32,
+    flags: u32,
+    wide: bool,
+) -> ApiResult {
+    const LR_LOADFROMFILE: u32 = 0x10;
+    const LR_CREATEDIBSECTION: u32 = 0x2000;
+    let (bytes, bmp_file) = if flags & LR_LOADFROMFILE != 0 {
+        let path = if wide { s.read_wstr(name)? } else { s.read_str(name)? };
+        let file = s.guest_path(&path).and_then(|path| {
+            s.vfs
+                .open(&path, true, false, crate::vfs::Disposition::OpenExisting, 0)
+                .ok()
+        });
+        let Some((mut f, _)) = file else {
+            s.set_last_error(2); // ERROR_FILE_NOT_FOUND
+            return Ok(ApiRet::Ret(0));
+        };
+        let len = s.vfs.file_size(&f);
+        if len > 128 << 20 {
+            s.set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+            return Ok(ApiRet::Ret(0));
+        }
+        let mut bytes = vec![0; len as usize];
+        if s.vfs.read(&mut f, &mut bytes).ok() != Some(bytes.len()) {
+            s.set_last_error(30); // ERROR_READ_FAULT
+            return Ok(ApiRet::Ret(0));
+        }
+        (bytes, true)
+    } else {
+        let Some((ptr, len)) = bitmap_resource(s, hinst, name, wide)? else {
+            return Ok(ApiRet::Ret(0));
+        };
+        (s.mem.read_vec(ptr, len)?, false)
+    };
+    let Some((info, pixels)) = packed_bitmap(&bytes, bmp_file)? else {
+        s.set_last_error(13); // ERROR_INVALID_DATA
+        return Ok(ApiRet::Ret(0));
+    };
+    if (width != 0 && width != info.w) || (height != 0 && height != info.h) {
+        s.missing("LoadImage", "bitmap scaling is unsupported".into());
+        s.set_last_error(50); // ERROR_NOT_SUPPORTED
+        return Ok(ApiRet::Ret(0));
+    }
+    if flags & LR_CREATEDIBSECTION != 0 {
+        let Some((bitmap, mem)) = alloc_dib_section(s, info) else {
+            return Ok(ApiRet::Ret(0));
+        };
+        s.mem.write(mem, pixels)?;
+        return Ok(ApiRet::Ret(bitmap));
+    }
+    match copy_dib(s, &info, |_, offset, pitch| {
+        let offset = offset as usize;
+        Ok(pixels[offset..offset + pitch as usize].to_vec())
+    })? {
+        Some(surface) => Ok(ApiRet::Ret(new_bitmap(s, surface))),
+        None => Ok(ApiRet::Ret(0)),
+    }
+}
+
+fn packed_bitmap(bytes: &[u8], bmp_file: bool) -> Result<Option<(DibInfo, &[u8])>, ApiError> {
+    let dib = if bmp_file {
+        if bytes.len() < 14 || !bytes.starts_with(b"BM") {
+            return Ok(None);
+        }
+        &bytes[14..]
+    } else {
+        bytes
+    };
+    let Some(info) = parse_dib(None, |offset, len| {
+        let start = offset as usize;
+        Ok(dib.get(start..start + len as usize))
+    })?
+    else {
+        return Ok(None);
+    };
+    let pixel_offset = if bmp_file {
+        let absolute = u32::from_le_bytes(bytes[10..14].try_into().unwrap());
+        let Some(offset) = absolute.checked_sub(14).filter(|&offset| offset >= info.packed_len) else {
+            return Ok(None);
+        };
+        offset
+    } else {
+        info.packed_len
+    };
+    let Some(pixel_len) = info
+        .w
+        .checked_mul(u32::from(info.bpp))
+        .and_then(|bits| (bits.div_ceil(32) * 4).checked_mul(info.h))
+    else {
+        return Ok(None);
+    };
+    let offset = pixel_offset as usize;
+    Ok(dib
+        .get(offset..offset + pixel_len as usize)
+        .map(|pixels| (info, pixels)))
 }
 
 // ---------------------------------------------------------------- DCs
@@ -1044,6 +1191,30 @@ pub static GDI32_BITMAP_EXPORTS: &[ExportDef] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitmap_file_uses_its_pixel_offset_and_row_order() {
+        let mut bmp = vec![0; 56];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&56u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&2i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        // Bottom blue pixel, then top red pixel. Each row is DWORD aligned.
+        bmp.extend([255, 0, 0, 0, 0, 0, 255, 0]);
+        let (info, pixels) = packed_bitmap(&bmp, true).unwrap().unwrap();
+        assert_eq!((info.w, info.h, info.bpp), (1, 2, 24));
+        assert_eq!(pixels, &bmp[56..]);
+        assert!(packed_bitmap(&bmp[..63], true).unwrap().is_none());
+        let mut s = crate::testutil::session_with(&drydock_fixtures::exit_with(0));
+        let (_, mem) = alloc_dib_section(&mut s, info).unwrap();
+        s.mem.write(mem, pixels).unwrap();
+        let surface = s.display.surfaces.values().next().unwrap();
+        assert_eq!(s.mem.read_vec(surface.row_addr(0), 3).unwrap(), [0, 0, 255]);
+        assert_eq!(s.mem.read_vec(surface.row_addr(1), 3).unwrap(), [255, 0, 0]);
+    }
 
     #[test]
     fn clipping_maps_source() {

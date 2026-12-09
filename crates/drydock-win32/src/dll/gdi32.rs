@@ -189,6 +189,7 @@ impl Default for GdiState {
 }
 
 pub(crate) const STOCK_BASE: u32 = 0x0180_0000;
+pub(super) const DEFAULT_BITMAP: u32 = STOCK_BASE + 21;
 const SYS_BRUSH_BASE: u32 = 0x0181_0000;
 
 /// The shared brush of system colour `i` (GetSysColorBrush). Deleting it has no effect.
@@ -256,7 +257,25 @@ fn new_dc(target: DcTarget) -> Dc {
 }
 
 pub fn create_dc(s: &mut Session, target: DcTarget) -> u32 {
-    s.gdi.add(GdiObj::Dc(new_dc(target)))
+    let mut dc = new_dc(target);
+    if target == DcTarget::Memory {
+        dc.bitmap = default_bitmap(s);
+        if dc.bitmap == 0 {
+            return 0;
+        }
+    }
+    s.gdi.add(GdiObj::Dc(dc))
+}
+
+fn default_bitmap(s: &mut Session) -> u32 {
+    if !s.gdi.objs.contains_key(&DEFAULT_BITMAP) {
+        let Ok(surface) = s.alloc_surface(1, 1, crate::surface::Fmt::P1, false, 0) else {
+            return 0;
+        };
+        s.set_surface_colors(surface, &[0, 0xffffff]);
+        s.gdi.objs.insert(DEFAULT_BITMAP, GdiObj::Bitmap { surface });
+    }
+    DEFAULT_BITMAP
 }
 
 pub fn window_dc(s: &mut Session, hwnd: u32, whole: bool) -> u32 {
@@ -509,6 +528,9 @@ fn rectangle(s: &mut Session) -> ApiResult {
 fn get_stock_object(s: &mut Session) -> ApiResult {
     let [i] = s.args::<1>()?;
     let h = STOCK_BASE + i;
+    if h == DEFAULT_BITMAP {
+        return Ok(ApiRet::Ret(default_bitmap(s)));
+    }
     Ok(ApiRet::Ret(if s.gdi.objs.contains_key(&h) { h } else { 0 }))
 }
 
@@ -580,6 +602,14 @@ fn select_object(s: &mut Session) -> ApiResult {
         Some(GdiObj::Bitmap { .. }) => 3,
         _ => return Ok(ApiRet::Ret(0)),
     };
+    if kind == 3
+        && s.gdi
+            .dc(hdc)
+            .is_some_and(|dc| dc.target == DcTarget::Memory && dc.bitmap == 0)
+    {
+        let initial = default_bitmap(s);
+        s.gdi.dc_mut(hdc).unwrap().bitmap = initial;
+    }
     let Some(dc) = s.gdi.dc_mut(hdc) else {
         return Ok(ApiRet::Ret(0));
     };

@@ -174,6 +174,8 @@ pub struct ProcessState {
     #[serde(default)]
     pub wsa_error: u32,
     #[serde(default)]
+    pub(crate) symbol_options: u32,
+    #[serde(default)]
     pub crypt: crate::dll::advapi32_crypt::CryptState,
     /// Pages locked with VirtualLock.
     #[serde(default)]
