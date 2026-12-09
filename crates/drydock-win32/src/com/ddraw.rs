@@ -79,6 +79,7 @@ const DDSD_REFRESHRATE: u32 = 0x40000;
 const DDSD_LINEARSIZE: u32 = 0x80000;
 
 pub const DDSCL_FULLSCREEN: u32 = 0x1;
+const DDSCL_NOWINDOWCHANGES: u32 = 0x4;
 pub const DDSCL_NORMAL: u32 = 0x8;
 pub const DDSCL_EXCLUSIVE: u32 = 0x10;
 pub const DDSCL_FPUPRESERVE: u32 = 0x1000;
@@ -310,6 +311,10 @@ fn dd_set_cooperative_level(s: &mut Session) -> ApiResult {
     s.com.ddraw.coop_hwnd = hwnd;
     s.com.ddraw.coop_flags = flags;
     s.com.ddraw.exclusive = if excl { Some(id) } else { None };
+    if excl && flags & DDSCL_NOWINDOWCHANGES == 0 && s.window(hwnd).is_some_and(|w| !w.visible) {
+        let steps = crate::dll::user32::show_steps(s, hwnd, 5)?; // SW_SHOW
+        return crate::dll::user32::run_seq(s, steps.into(), DD_OK);
+    }
     Ok(ApiRet::Ret(DD_OK))
 }
 

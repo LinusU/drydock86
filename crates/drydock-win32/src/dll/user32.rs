@@ -1248,7 +1248,7 @@ fn create_window_ex(s: &mut Session, wide: bool) -> ApiResult {
     run_seq(s, steps, hwnd)
 }
 
-fn show_steps(s: &mut Session, hwnd: u32, cmd: u32) -> Result<Vec<Step>, ApiError> {
+pub(crate) fn show_steps(s: &mut Session, hwnd: u32, cmd: u32) -> Result<Vec<Step>, ApiError> {
     let Some(w) = s.user.windows.get(&hwnd).cloned() else {
         return Ok(vec![]);
     };
