@@ -13,6 +13,7 @@ use drydock_core::Reg;
 use drydock_core::cpu::{Fault, FaultKind, Regs};
 use drydock_core::mem::MemError;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
 pub const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 pub const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
@@ -53,6 +54,11 @@ pub enum SehCont {
     },
     /// kernel32!UnhandledExceptionFilter forwarded to the top-level filter.
     UefForward,
+    Vectored {
+        rec: u32,
+        ctx: u32,
+        pending: VecDeque<u32>,
+    },
 }
 
 pub fn write_context(s: &mut Session, at: u32, r: &Regs) -> Result<(), MemError> {
@@ -230,8 +236,51 @@ pub fn dispatch_exception(
     }
     s.mem.write(rec, &r)?;
     s.cpu.set_reg(Reg::ESP, rec - 0x20);
-    let teb = s.sched.cur().teb;
-    let head = s.mem.read_u32(teb)?;
+    let pending = s.process.vectored_handlers.iter().map(|&(id, _)| id).collect();
+    next_vectored_handler(s, rec, ctx, pending)
+}
+
+pub fn add_vectored_exception_handler(s: &mut Session) -> ApiResult {
+    let [first, callback] = s.args::<2>()?;
+    if callback == 0 {
+        return Ok(ApiRet::Ret(0));
+    }
+    let Some(id) = s.process.next_vectored_handler.checked_add(1) else {
+        return Ok(ApiRet::Ret(0));
+    };
+    s.process.next_vectored_handler = id;
+    if first != 0 {
+        s.process.vectored_handlers.insert(0, (id, callback));
+    } else {
+        s.process.vectored_handlers.push((id, callback));
+    }
+    Ok(ApiRet::Ret(id))
+}
+
+pub fn remove_vectored_exception_handler(s: &mut Session) -> ApiResult {
+    let [handle] = s.args::<1>()?;
+    let Some(index) = s.process.vectored_handlers.iter().position(|&(id, _)| id == handle) else {
+        return Ok(ApiRet::Ret(0));
+    };
+    s.process.vectored_handlers.remove(index);
+    Ok(ApiRet::Ret(1))
+}
+
+fn next_vectored_handler(s: &mut Session, rec: u32, ctx: u32, mut pending: VecDeque<u32>) -> ApiResult {
+    // Look up each registration immediately before invoking it. Earlier callbacks
+    // can remove a registration or add one for the next exception.
+    while let Some(handle) = pending.pop_front() {
+        if let Some(&(_, callback)) = s.process.vectored_handlers.iter().find(|&&(id, _)| id == handle) {
+            let mut pointers = rec.to_le_bytes().to_vec();
+            pointers.extend(ctx.to_le_bytes());
+            return Ok(ApiRet::call(
+                callback,
+                vec![CallArg::Buf(pointers)],
+                Cont::Seh(SehCont::Vectored { rec, ctx, pending }),
+            ));
+        }
+    }
+    let head = s.mem.read_u32(s.sched.cur().teb)?;
     next_handler(s, rec, ctx, head)
 }
 
@@ -289,19 +338,20 @@ fn continue_with_context(s: &mut Session, ctx: u32) -> ApiResult {
     Ok(ApiRet::Raw)
 }
 
+fn continue_after_handler(s: &mut Session, rec: u32, ctx: u32) -> ApiResult {
+    if s.mem.read_u32(rec + 4)? & EXCEPTION_NONCONTINUABLE != 0 {
+        let code = s.mem.read_u32(rec)?;
+        return Err(ApiError::Fatal(format!(
+            "handler continued non-continuable exception {code:#x}"
+        )));
+    }
+    continue_with_context(s, ctx)
+}
+
 pub fn resume(s: &mut Session, c: SehCont, v: Resume) -> ApiResult {
     match c {
         SehCont::Dispatch { rec, ctx, frame } => match v.eax() {
-            0 => {
-                let flags = s.mem.read_u32(rec + 4)?;
-                if flags & EXCEPTION_NONCONTINUABLE != 0 {
-                    let code = s.mem.read_u32(rec)?;
-                    return Err(ApiError::Fatal(format!(
-                        "handler continued non-continuable exception {code:#x}"
-                    )));
-                }
-                continue_with_context(s, ctx)
-            }
+            0 => continue_after_handler(s, rec, ctx),
             _ => {
                 let next = s.mem.read_u32(frame)?;
                 next_handler(s, rec, ctx, next)
@@ -324,6 +374,10 @@ pub fn resume(s: &mut Session, c: SehCont, v: Resume) -> ApiResult {
             unwind_step(s, target, rec, ctx, next, retval)
         }
         SehCont::UefForward => Ok(ApiRet::Ret(v.eax())),
+        SehCont::Vectored { rec, ctx, pending } => match v.eax() as i32 {
+            -1 => continue_after_handler(s, rec, ctx),
+            _ => next_vectored_handler(s, rec, ctx, pending),
+        },
     }
 }
 

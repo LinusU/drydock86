@@ -21,7 +21,10 @@ i686-w64-mingw32-gcc -Os -fno-stack-protector -nostdlib -Wl,--entry,_entry \
 i686-w64-mingw32-gcc -Os -fno-stack-protector -nostdlib -Wl,--entry,_entry \
   "$fixtures/flush_instruction_cache_smoke.c" -lkernel32 -o "$out/flush.exe"
 
-for fixture in d3d9 d3d9_vs dinput8 dinput8_wide rpc flush; do
+i686-w64-mingw32-gcc -Os -fno-stack-protector -nostdlib -Wl,--entry,_entry \
+  "$fixtures/vectored_exception_smoke.c" -lkernel32 -o "$out/vectored_exception.exe"
+
+for fixture in d3d9 d3d9_vs dinput8 dinput8_wide rpc flush vectored_exception; do
   drydock run --mode headless --root "$out" --exe "$fixture.exe" \
     --seconds 3 --audio none --artifacts "$out/$fixture"
 done

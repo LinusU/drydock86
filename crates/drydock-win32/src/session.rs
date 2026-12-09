@@ -160,6 +160,10 @@ pub struct ProcessState {
     pub tls_used: u64,
     pub sys_heap: u32,
     pub unhandled_filter: u32,
+    #[serde(default)]
+    pub(crate) vectored_handlers: Vec<(u32, u32)>,
+    #[serde(default)]
+    pub(crate) next_vectored_handler: u32,
     pub error_mode: u32,
     pub priority_class: u32,
     pub ctrl_handlers: Vec<u32>,

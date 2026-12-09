@@ -1975,6 +1975,8 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("PulseEvent", 1, pulse_event),
     export!("QueryPerformanceCounter", 1, query_performance_counter),
     export!("QueryPerformanceFrequency", 1, query_performance_frequency),
+    export!("AddVectoredExceptionHandler", 2, crate::seh::add_vectored_exception_handler),
+    export!("RemoveVectoredExceptionHandler", 1, crate::seh::remove_vectored_exception_handler),
     export!("RaiseException", 4, crate::seh::raise_exception),
     export!("ReadFile", 5, read_file),
     export!("ReleaseMutex", 1, release_mutex),
