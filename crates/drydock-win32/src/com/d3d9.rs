@@ -1877,6 +1877,24 @@ fn get_stream_source(s: &mut Session) -> ApiResult {
     }
 }
 
+fn set_stream_source_frequency(s: &mut Session) -> ApiResult {
+    let [_, stream, setting] = s.args::<3>()?;
+    status(device(s)?.renderer.set_stream_source_frequency(stream, setting))
+}
+
+fn get_stream_source_frequency(s: &mut Session) -> ApiResult {
+    let [_, stream, out] = s.args::<3>()?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    let frequency = match device(s)?.renderer.stream_source_frequency(stream) {
+        Ok(frequency) => frequency,
+        Err(error) => return status(Err(error)),
+    };
+    s.mem.write_u32(out, frequency)?;
+    ret(S_OK)
+}
+
 fn set_indices(s: &mut Session) -> ApiResult {
     let [_, ptr] = s.args::<2>()?;
     let owner = s.this_obj()?;
@@ -1939,16 +1957,20 @@ fn upload_mapped_range(
     upload_buffer_range(mem, renderer, buffer, start as u32..end as u32)
 }
 
-fn upload_mapped_streams(mem: &AddressSpace, d: &Device, vertices: Range<u32>) -> ApiResult {
+fn upload_mapped_streams(
+    mem: &AddressSpace, d: &Device, vertices: Range<u32>, indexed: bool,
+) -> ApiResult {
     for (stream, binding) in d.streams.iter().enumerate() {
-        let Some(binding) = binding.filter(|_| d.renderer.uses_vertex_stream(stream as u32)) else {
+        let Some(binding) = binding else {
             continue;
         };
         let Some(buffer) = d.buffers.get(&binding.id) else {
             continue;
         };
-        let byte = |vertex| u64::from(binding.offset) + u64::from(binding.stride) * u64::from(vertex);
-        match upload_mapped_range(mem, &d.renderer, buffer, byte(vertices.start)..byte(vertices.end))? {
+        let Some(range) = d.renderer.vertex_stream_byte_range(stream as u32, vertices.clone(), indexed) else {
+            continue;
+        };
+        match upload_mapped_range(mem, &d.renderer, buffer, range)? {
             ApiRet::Ret(S_OK) => (),
             failure => return Ok(failure),
         }
@@ -1971,7 +1993,7 @@ fn draw_primitive(s: &mut Session) -> ApiResult {
         let Some(end) = kind.vertex_count(count).ok().and_then(|length| start.checked_add(length)) else {
             return ret(INVALID_CALL);
         };
-        match upload_mapped_streams(&s.mem, d, start..end)? {
+        match upload_mapped_streams(&s.mem, d, start..end, false)? {
             ApiRet::Ret(S_OK) => (),
             failure => return Ok(failure),
         }
@@ -2010,7 +2032,7 @@ fn draw_indexed_primitive(s: &mut Session) -> ApiResult {
                 failure => return Ok(failure),
             }
         }
-        match upload_mapped_streams(&s.mem, d, first_vertex..end_vertex)? {
+        match upload_mapped_streams(&s.mem, d, first_vertex..end_vertex, true)? {
             ApiRet::Ret(S_OK) => (),
             failure => return Ok(failure),
         }
@@ -2790,8 +2812,8 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetVertexShaderConstantB", 4, shader::get_vertex_booleans),
         export!("SetStreamSource", 5, set_stream_source),
         export!("GetStreamSource", 5, get_stream_source),
-        export!("SetStreamSourceFreq", 3, unsupported),
-        export!("GetStreamSourceFreq", 3, unsupported),
+        export!("SetStreamSourceFreq", 3, set_stream_source_frequency),
+        export!("GetStreamSourceFreq", 3, get_stream_source_frequency),
         export!("SetIndices", 2, set_indices),
         export!("GetIndices", 2, get_indices),
         export!("CreatePixelShader", 3, shader::create_pixel),
