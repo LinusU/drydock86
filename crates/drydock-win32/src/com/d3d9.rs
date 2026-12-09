@@ -18,7 +18,7 @@ use drydock_core::mem::AddressSpace;
 
 use d3d9_wgpu::{
     Color, ColorFormat, CompareFunc, CullMode, DepthFormat, DepthSurface, DepthSurfaceDesc, Direct3D9, Fvf,
-    IndexBuffer, IndexFormat, Matrix, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, TextureDesc, TextureFormat,
+    IndexBuffer, IndexFormat, Matrix, PlanarYuvFormat, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, TextureDesc, TextureFormat,
     Transform, VertexBuffer, Viewport, MAX_TEXTURE_STAGES,
 };
 
@@ -140,6 +140,7 @@ enum Surface {
     Depth(DepthSurface),
     TextureLevel(u32, u32),
     Plain(surface_readback::PlainSurface),
+    PlanarYuv(surface_readback::PlanarSurface),
 }
 
 impl Surface {
@@ -282,7 +283,9 @@ fn check_device_format(s: &mut Session) -> ApiResult {
     }
     let supported = match (base_usage, resource) {
         (RENDER_TARGET, SURFACE) => ColorFormat::try_from(format).is_ok(),
-        (0, SURFACE) => surface_readback::plain_format(format).is_some(),
+        (0, SURFACE) => {
+            surface_readback::plain_format(format).is_some() || PlanarYuvFormat::try_from(format).is_ok()
+        }
         (RENDER_TARGET, TEXTURE) => display_format(format).is_some(),
         (0x40000, TEXTURE | SURFACE) => display_format(format).is_some(),
         (0 | DYNAMIC_TEXTURE | 0x10000 | 0x20000, TEXTURE) => {
@@ -305,6 +308,9 @@ fn check_device_format_conversion(s: &mut Session) -> ApiResult {
     // A same-format request involves no conversion or capability check.
     if source == destination {
         return ret(S_OK);
+    }
+    if PlanarYuvFormat::try_from(source).is_ok() {
+        return ret(if display_format(destination).is_some() { S_OK } else { NOT_AVAILABLE });
     }
     let (Ok(source), Ok(destination)) = (TextureFormat::try_from(source), TextureFormat::try_from(destination)) else {
         return ret(NOT_AVAILABLE);
@@ -614,6 +620,7 @@ fn has_default_pool_references(s: &Session, d: &Device) -> bool {
                 Surface::Color(_) | Surface::Depth(_) => 0,
                 Surface::TextureLevel(texture, _) => d.textures[texture].pool,
                 Surface::Plain(surface) => surface.pool,
+                Surface::PlanarYuv(surface) => surface.pool,
             };
             pool == 0 && referenced(id)
         })
@@ -696,8 +703,13 @@ fn reap_unbound_texture(s: &mut Session, owner: u32, id: Option<u32>) {
 pub fn destroy_surface(s: &mut Session, id: u32, device: u32, texture: Option<u32>, implicit: bool) {
     texture_transfer::close_surface_dc(s, device, id);
     if let Some(d) = s.host.d3d9_devices.get_mut(&device) {
-        if let Some(Surface::Plain(surface)) = d.surfaces.remove(&id) {
-            s.heaps.free(s.process.sys_heap, surface.guest);
+        let guest = match d.surfaces.remove(&id) {
+            Some(Surface::Plain(surface)) => Some(surface.guest),
+            Some(Surface::PlanarYuv(surface)) => Some(surface.guest),
+            _ => None,
+        };
+        if let Some(guest) = guest {
+            s.heaps.free(s.process.sys_heap, guest);
         }
         if let Some(lock) = d.color_locks.remove(&id) {
             s.heaps.free(s.process.sys_heap, lock.guest);
@@ -857,7 +869,7 @@ fn out_surface(s: &mut Session, out: u32, owner: u32, surface: Surface) -> ApiRe
                     .is_some_and(|rt| rt.as_wgpu_texture() == color.as_wgpu_texture())
             })
             .map(|(&id, _)| id),
-        Surface::Depth(_) | Surface::Plain(_) => None,
+        Surface::Depth(_) | Surface::Plain(_) | Surface::PlanarYuv(_) => None,
         Surface::TextureLevel(texture, _) => Some(*texture),
     };
     let implicit = match &surface {
@@ -1155,6 +1167,10 @@ fn get_surface_desc(s: &mut Session) -> ApiResult {
             (desc.format as u32, DEPTH_STENCIL, desc.width, desc.height)
         }
         Surface::TextureLevel(texture, level) => return write_texture_desc(s, owner, *texture, *level, out),
+        Surface::PlanarYuv(surface) => {
+            let desc = surface.desc;
+            return surface_desc(s, out, desc.format as u32, 0, surface.pool, desc.width, desc.height);
+        }
         Surface::Plain(surface) => {
             let desc = surface.desc;
             return surface_desc(

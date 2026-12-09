@@ -67,7 +67,7 @@ pub(super) fn mip_layout(desc: TextureDesc<TextureFormat>, count: u32) -> Option
     Some((offsets, size))
 }
 
-pub(super) fn full_rect(desc: TextureDesc<TextureFormat>) -> Rect {
+pub(super) fn full_rect<F>(desc: TextureDesc<F>) -> Rect {
     Rect {
         left: 0,
         top: 0,
@@ -76,10 +76,10 @@ pub(super) fn full_rect(desc: TextureDesc<TextureFormat>) -> Rect {
     }
 }
 
-pub(super) fn read_rect(
+pub(super) fn read_rect<F>(
     mem: &AddressSpace,
     ptr: u32,
-    desc: TextureDesc<TextureFormat>,
+    desc: TextureDesc<F>,
 ) -> Result<Option<Rect>, ApiError> {
     if ptr == 0 {
         return Ok(Some(full_rect(desc)));
@@ -99,7 +99,7 @@ fn read_rect_fields(mem: &AddressSpace, ptr: u32) -> Result<Rect, ApiError> {
     })
 }
 
-fn in_bounds(rect: Rect, desc: TextureDesc<TextureFormat>) -> bool {
+fn in_bounds<F>(rect: Rect, desc: TextureDesc<F>) -> bool {
     rect.left >= 0
         && rect.top >= 0
         && rect.left < rect.right
@@ -716,7 +716,33 @@ pub(super) fn stretch_rect(s: &mut Session) -> ApiResult {
     let Some(dst) = read_rect(&s.mem, dest_rect, target.as_texture().desc())? else {
         return ret(INVALID_CALL);
     };
-    let (texture, src) = if let Some((desc, guest)) = plain {
+    let (texture, src) = if let Some(Surface::PlanarYuv(surface)) = device.surfaces.get(&source) {
+        if surface.pool != DEFAULT_POOL || surface.locked
+            || !matches!(target.desc().format, ColorFormat::A8R8G8B8 | ColorFormat::X8R8G8B8)
+        {
+            return ret(INVALID_CALL);
+        }
+        let Some(src) = read_rect(&s.mem, source_rect, surface.desc)? else {
+            return ret(INVALID_CALL);
+        };
+        let TextureDesc { format, width, height } = surface.desc;
+        let data = s.mem.slice(surface.guest, surface.size)?;
+        let result = (|| {
+            let pixels = d3d9_wgpu::decode_planar_yuv_bgra(format, width, height, width, data)?;
+            let texture = device.renderer.create_texture(TextureDesc {
+                width,
+                height,
+                format: TextureFormat::X8R8G8B8,
+            })?;
+            device.renderer.write_texture(&texture, width * 4, &pixels)?;
+            Ok(texture)
+        })();
+        let texture = match result {
+            Ok(texture) => texture,
+            Err(err) => return status(Err(err)),
+        };
+        (texture, src)
+    } else if let Some((desc, guest)) = plain {
         let Some(src) = read_rect(&s.mem, source_rect, desc)? else {
             return ret(INVALID_CALL);
         };

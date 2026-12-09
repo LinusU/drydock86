@@ -15,6 +15,14 @@ impl PlainSurface {
     }
 }
 
+pub(super) struct PlanarSurface {
+    pub(super) desc: TextureDesc<PlanarYuvFormat>,
+    pub(super) guest: u32,
+    pub(super) pool: u32,
+    pub(super) size: u32,
+    pub(super) locked: bool,
+}
+
 pub(super) struct ColorLock {
     pub(super) guest: u32,
     rect: Rect,
@@ -48,6 +56,25 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
     if width.max(height) > device(s)?.renderer.capabilities().max_texture_dimension_2d {
         return ret(NOT_AVAILABLE);
     }
+    if let Ok(format) = PlanarYuvFormat::try_from(format) {
+        if !(width | height).is_multiple_of(2) {
+            return ret(INVALID_CALL);
+        }
+        let Some(size) = width.checked_mul(height).and_then(|luma| luma.checked_add(luma / 2)) else {
+            return ret(E_OUTOFMEMORY);
+        };
+        let Some(guest) = s.heaps.alloc(&mut s.mem, s.process.sys_heap, size, true) else {
+            return ret(E_OUTOFMEMORY);
+        };
+        let surface = PlanarSurface {
+            desc: TextureDesc { width, height, format },
+            guest,
+            pool,
+            size,
+            locked: false,
+        };
+        return out_surface(s, out, s.this_obj()?, Surface::PlanarYuv(surface));
+    }
     let Some(format) = plain_format(format) else {
         return ret(NOT_AVAILABLE);
     };
@@ -74,20 +101,31 @@ pub(super) fn lock(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, fl
     if matches!(s.host.d3d9_devices[&owner].surfaces.get(&id), Some(Surface::Color(_))) {
         return lock_color(s, owner, id, out, rect, flags);
     }
-    let Some(Surface::Plain(surface)) = s.host.d3d9_devices.get_mut(&owner).unwrap().surfaces.get_mut(&id) else {
-        return ret(INVALID_CALL);
-    };
-    if out == 0 || surface.locked || flags & !(LOCK_READ_ONLY | texture_transfer::NO_SYS_LOCK) != 0 {
+    if out == 0 || flags & !(LOCK_READ_ONLY | texture_transfer::NO_SYS_LOCK) != 0 {
         return ret(INVALID_CALL);
     }
-    let Some(rect) = texture_transfer::read_rect(&s.mem, rect, surface.desc)? else {
-        return ret(INVALID_CALL);
+    let surfaces = &mut s.host.d3d9_devices.get_mut(&owner).unwrap().surfaces;
+    let (pitch, guest, locked) = match surfaces.get_mut(&id) {
+        Some(Surface::Plain(surface)) if !surface.locked => {
+            let Some(rect) = texture_transfer::read_rect(&s.mem, rect, surface.desc)? else {
+                return ret(INVALID_CALL);
+            };
+            let layout = texture_transfer::layout(surface.desc);
+            (layout.pitch, surface.guest + layout.offset(rect.left, rect.top), &mut surface.locked)
+        }
+        Some(Surface::PlanarYuv(surface)) if !surface.locked => {
+            if texture_transfer::read_rect(&s.mem, rect, surface.desc)?
+                != Some(texture_transfer::full_rect(surface.desc))
+            {
+                return ret(INVALID_CALL);
+            }
+            (surface.desc.width, surface.guest, &mut surface.locked)
+        }
+        _ => return ret(INVALID_CALL),
     };
-    let layout = texture_transfer::layout(surface.desc);
-    let guest = surface.guest + layout.offset(rect.left, rect.top);
-    s.mem.write_u32(out, layout.pitch)?;
+    s.mem.write_u32(out, pitch)?;
     s.mem.write_u32(out + 4, guest)?;
-    surface.locked = true;
+    *locked = true;
     ret(S_OK)
 }
 
@@ -95,13 +133,16 @@ pub(super) fn unlock(s: &mut Session, owner: u32, id: u32) -> ApiResult {
     if matches!(s.host.d3d9_devices[&owner].surfaces.get(&id), Some(Surface::Color(_))) {
         return unlock_color(s, owner, id);
     }
-    let Some(Surface::Plain(surface)) = s.host.d3d9_devices.get_mut(&owner).unwrap().surfaces.get_mut(&id) else {
-        return ret(INVALID_CALL);
+    let surfaces = &mut s.host.d3d9_devices.get_mut(&owner).unwrap().surfaces;
+    let locked = match surfaces.get_mut(&id) {
+        Some(Surface::Plain(surface)) => &mut surface.locked,
+        Some(Surface::PlanarYuv(surface)) => &mut surface.locked,
+        _ => return ret(INVALID_CALL),
     };
-    if !surface.locked {
+    if !*locked {
         return ret(INVALID_CALL);
     }
-    surface.locked = false;
+    *locked = false;
     ret(S_OK)
 }
 
