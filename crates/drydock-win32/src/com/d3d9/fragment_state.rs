@@ -3,7 +3,7 @@
 use super::*;
 use d3d9_wgpu::{
     AddressMode, AlphaTest, BlendFactor, BlendOperation, BlendState, Filter, FogMode, FogState, SamplerState, StageArgument, StageOp,
-    StencilFace, StencilOp, StencilState, TextureCoordinateSource, TextureStageState, TextureTransform, MAX_TEXTURE_SAMPLERS, MAX_TEXTURE_STAGES,
+    StencilFace, StencilOp, StencilState, TextureCoordinateSource, TextureStageState, TextureTransform, MAX_SHADER_SAMPLERS, MAX_TEXTURE_SAMPLERS, MAX_TEXTURE_STAGES,
 };
 
 const SLOPE_SCALE_DEPTH_BIAS: u32 = 175;
@@ -17,7 +17,7 @@ pub(super) struct State {
     blend_enabled: bool,
     blend: BlendState,
     stencil: Stencil,
-    stages: [Stage; MAX_TEXTURE_SAMPLERS],
+    stages: [Stage; MAX_SHADER_SAMPLERS],
     texture_factor: Option<u32>,
     color_writes: Option<u32>,
     shade_mode: u32,
@@ -32,6 +32,7 @@ struct Stage {
     mip_filter: u32,
     max_mip_level: u32,
     srgb_texture: u32,
+    lod_bias: u32,
     address_w: AddressMode,
     cube_address: [Option<u32>; 3],
     border_color: u32,
@@ -52,6 +53,7 @@ impl Stage {
             mip_filter: 0,
             max_mip_level: 0,
             srgb_texture: 0,
+            lod_bias: 0,
             address_w: AddressMode::default(),
             cube_address: [None; 3],
             border_color: 0,
@@ -496,11 +498,18 @@ fn filter_bits(value: Filter) -> u32 {
 pub(super) fn set_sampler_state(s: &mut Session) -> ApiResult {
     let [_, index, state, value] = s.args::<4>()?;
     let d = device(s)?;
-    if index as usize >= MAX_TEXTURE_SAMPLERS {
+    let Some(index) = super::sampler_index(index) else {
         return ret(NOT_AVAILABLE);
-    }
+    };
     let cube_bound = d.texture_bindings[index as usize].is_some_and(|id| d.textures[&id].cube_dirty.is_some());
     let state_data = &mut d.fragment_state.stages[index as usize];
+    if state == 8 && index as usize >= MAX_TEXTURE_SAMPLERS {
+        let result = d.renderer.set_sampler_lod_bias(index, f32::from_bits(value));
+        if result.is_ok() {
+            state_data.lod_bias = value;
+        }
+        return status(result);
+    }
     if state == 11 {
         // Preserve the DWORD for GetSamplerState. Use its low bit for sampling.
         let result = d.renderer.set_srgb_sampling(index, value & 1 != 0);
@@ -553,9 +562,9 @@ pub(super) fn get_sampler_state(s: &mut Session) -> ApiResult {
     if out == 0 {
         return ret(INVALID_CALL);
     }
-    if index as usize >= MAX_TEXTURE_SAMPLERS {
+    let Some(index) = super::sampler_index(index) else {
         return ret(NOT_AVAILABLE);
-    }
+    };
     let state_data = &device(s)?.fragment_state.stages[index as usize];
     let value = match state {
         1 => state_data.cube_address[0].unwrap_or_else(|| address_bits(state_data.sampler.address_u)),
@@ -565,6 +574,7 @@ pub(super) fn get_sampler_state(s: &mut Session) -> ApiResult {
         5 => filter_bits(state_data.sampler.mag_filter),
         6 => filter_bits(state_data.sampler.min_filter),
         7 => state_data.mip_filter,
+        8 if index as usize >= MAX_TEXTURE_SAMPLERS => state_data.lod_bias,
         9 => state_data.max_mip_level,
         11 => state_data.srgb_texture,
         _ => return ret(NOT_AVAILABLE),

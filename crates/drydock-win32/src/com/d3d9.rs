@@ -22,7 +22,8 @@ use drydock_core::mem::AddressSpace;
 use d3d9_wgpu::{
     Color, ColorFormat, CompareFunc, CullMode, DepthFormat, DepthSurface, DepthSurfaceDesc, Direct3D9, Fvf,
     IndexBuffer, IndexFormat, Matrix, PlanarYuvFormat, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, TextureDesc, TextureFormat,
-    Transform, VertexBuffer, Viewport, MAX_TEXTURE_SAMPLERS, MAX_TEXTURE_STAGES,
+    Transform, VertexBuffer, Viewport, MAX_SHADER_SAMPLERS, MAX_TEXTURE_SAMPLERS, MAX_TEXTURE_STAGES,
+    MAX_VERTEX_TEXTURE_SAMPLERS,
 };
 
 use super::{
@@ -45,6 +46,8 @@ const SCISSOR_ENABLE: u32 = 174;
 const ADAPTIVE_TESS_X: u32 = 180;
 const ADAPTIVE_TESS_Z: u32 = 182;
 const ADAPTIVE_TESS_W: u32 = 183;
+const QUERY_VERTEX_TEXTURE: u32 = 0x0010_0000;
+const VERTEX_TEXTURE_SAMPLER0: u32 = 257;
 const NVDB_FORMAT: u32 = u32::from_le_bytes(*b"NVDB");
 const DEFAULT_NVDB_STATES: [u32; 3] = [0, 1.0f32.to_bits(), 0];
 const SRGB_WRITE: u32 = 194;
@@ -65,7 +68,7 @@ pub struct Device {
     point_size: u32,
     nvdb_states: [u32; 3],
     textures: BTreeMap<u32, TextureResource>,
-    texture_bindings: [Option<u32>; MAX_TEXTURE_SAMPLERS],
+    texture_bindings: [Option<u32>; MAX_SHADER_SAMPLERS],
     managed_bindings_evicted: bool,
     surfaces: BTreeMap<u32, Surface>,
     target_locks: BTreeMap<u32, surface_readback::TargetLock>,
@@ -395,7 +398,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         }
         (0x40000, TEXTURE | SURFACE) => ColorFormat::try_from(format)
             .is_ok_and(ColorFormat::supports_srgb_write),
-        (0 | DYNAMIC_TEXTURE, TEXTURE) => TextureFormat::try_from(format).is_ok_and(|format| {
+        (0 | DYNAMIC_TEXTURE | QUERY_VERTEX_TEXTURE, TEXTURE) => TextureFormat::try_from(format).is_ok_and(|format| {
             !matches!(format, TextureFormat::Intz | TextureFormat::P8 | TextureFormat::Null)
                 && (format != TextureFormat::A16B16G16R16
                     || features.contains(drydock_gfx::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM))
@@ -504,6 +507,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
         caps[46] = (buffer_size / xyz_stride).saturating_sub(1) as u32; // MaxVertexIndex
         caps[47] = limits.max_vertex_buffers.min(MAX_VERTEX_STREAMS as u32); // MaxStreams
         caps[48] = limits.max_vertex_buffer_array_stride; // MaxStreamStride
+        caps[71] = 0x0303_0300; // VertexTextureFilterCaps
     }
     caps[36] = d3d9_wgpu::StageOp::supported_caps(); // TextureOpCaps
     caps[37] = MAX_TEXTURE_STAGES as u32; // MaxTextureBlendStages
@@ -715,7 +719,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             reset_required: false,
             auto_depth,
             textures: BTreeMap::new(),
-            texture_bindings: [None; MAX_TEXTURE_SAMPLERS],
+            texture_bindings: [None; MAX_SHADER_SAMPLERS],
             managed_bindings_evicted: false,
             surfaces: BTreeMap::new(),
             target_locks: BTreeMap::new(),
@@ -1360,12 +1364,20 @@ fn set_depth_surface(s: &mut Session) -> ApiResult {
     status(d.renderer.set_depth_surface(surface))
 }
 
+fn sampler_index(sampler: u32) -> Option<u32> {
+    if sampler < MAX_TEXTURE_SAMPLERS as u32 {
+        return Some(sampler);
+    }
+    let stage = sampler.checked_sub(VERTEX_TEXTURE_SAMPLER0)?;
+    (stage < MAX_VERTEX_TEXTURE_SAMPLERS as u32).then_some(MAX_TEXTURE_SAMPLERS as u32 + stage)
+}
+
 fn set_texture(s: &mut Session) -> ApiResult {
     let [_, index, ptr] = s.args::<3>()?;
     let owner = s.this_obj()?;
-    if index as usize >= MAX_TEXTURE_SAMPLERS {
-        return status(device(s)?.renderer.set_texture(index, None));
-    }
+    let Some(index) = sampler_index(index) else {
+        return ret(NOT_AVAILABLE);
+    };
     let id = s.obj_of(ptr);
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     let texture = if let Some(id) = id {
@@ -1395,9 +1407,12 @@ fn set_texture(s: &mut Session) -> ApiResult {
 
 fn get_texture(s: &mut Session) -> ApiResult {
     let [_, index, out] = s.args::<3>()?;
-    if out == 0 || index as usize >= MAX_TEXTURE_SAMPLERS {
+    if out == 0 {
         return ret(INVALID_CALL);
     }
+    let Some(index) = sampler_index(index) else {
+        return ret(INVALID_CALL);
+    };
     if let Some(id) = device(s)?.texture_bindings[index as usize] {
         let iface = texture_iface_for(s, id);
         out_resource(s, out, id, iface)
