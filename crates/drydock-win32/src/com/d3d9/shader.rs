@@ -36,8 +36,9 @@ pub(in crate::com) fn shader_interface(pixel: bool) -> &'static IfaceDef {
     if pixel { &IDIRECT3DPIXELSHADER9 } else { &IDIRECT3DVERTEXSHADER9 }
 }
 
+#[derive(Clone)]
 pub(super) struct Binding {
-    id: u32,
+    pub(super) id: u32,
     bytecode: Vec<u32>,
     shader: Program,
 }

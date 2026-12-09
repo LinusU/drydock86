@@ -5,8 +5,9 @@ use d3d9_wgpu::{VertexDeclaration, VertexElement, VertexElementFormat};
 
 const END: [u8; 8] = [255, 0, 0, 0, 17, 0, 0, 0];
 
+#[derive(Clone)]
 pub(super) struct Binding {
-    id: u32,
+    pub(super) id: u32,
     elements: Vec<[u8; 8]>,
     fvf: Fvf,
 }

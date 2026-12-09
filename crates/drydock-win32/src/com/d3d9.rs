@@ -2,6 +2,7 @@
 pub(super) mod declaration;
 pub(super) mod shader;
 mod fragment_state;
+pub(super) mod state_block;
 pub(super) mod query;
 mod surface_readback;
 mod texture_transfer;
@@ -44,6 +45,8 @@ const RESZ_TRIGGER: u32 = 0x7fa0_5000;
 const MULTISAMPLE_MASK: u32 = 162;
 const SCISSOR_ENABLE: u32 = 174;
 const ADAPTIVE_TESS_X: u32 = 180;
+const ADAPTIVE_TESS_Y: u32 = 181;
+const ATOC_FORMAT: u32 = u32::from_le_bytes(*b"ATOC");
 const ADAPTIVE_TESS_Z: u32 = 182;
 const ADAPTIVE_TESS_W: u32 = 183;
 const QUERY_VERTEX_TEXTURE: u32 = 0x0010_0000;
@@ -68,6 +71,7 @@ pub struct Device {
     clipping: u32,
     point_size: u32,
     nvdb_states: [u32; 3],
+    adaptive_tess_y: u32,
     textures: BTreeMap<u32, TextureResource>,
     texture_bindings: [Option<u32>; MAX_SHADER_SAMPLERS],
     managed_bindings_evicted: bool,
@@ -81,6 +85,7 @@ pub struct Device {
     shader_bindings: [Option<shader::Binding>; 2],
     fragment_state: fragment_state::State,
     event_queries: BTreeMap<u32, query::EventQuery>,
+    state_blocks: BTreeMap<u32, state_block::StateBlock>,
 }
 
 #[derive(Clone, Copy)]
@@ -395,6 +400,11 @@ fn check_device_format(s: &mut Session) -> ApiResult {
             } else {
                 factory.supports_render_target_blending(format)
             }
+        }),
+        (0, SURFACE) if format == ATOC_FORMAT => s.renderer().is_ok_and(|renderer| {
+            let gpu = &renderer.gpu;
+            let factory = Direct3D9::new_on_adapter(gpu.device.clone(), gpu.queue.clone(), gpu.adapter.clone());
+            [2, 4, 8, 16].into_iter().any(|count| factory.supports_color_sample_count(ColorFormat::A8R8G8B8, count))
         }),
         (0, SURFACE) if format == NVDB_FORMAT => s.renderer().is_ok(),
         (0, SURFACE) => {
@@ -763,6 +773,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             clipping: 1,
             point_size: 1.0f32.to_bits(),
             nvdb_states: DEFAULT_NVDB_STATES,
+            adaptive_tess_y: 0,
             front: None,
             saved_display_mode: None,
             swap_chain: None,
@@ -785,6 +796,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             shader_bindings: [None, None],
             fragment_state: fragment_state::State::default(),
             event_queries: BTreeMap::new(),
+            state_blocks: BTreeMap::new(),
         },
     );
     update_fullscreen_mode(s, id, presentation.fullscreen_mode);
@@ -832,6 +844,7 @@ fn reset(s: &mut Session) -> ApiResult {
     d.clipping = 1;
     d.point_size = 1.0f32.to_bits();
     d.nvdb_states = DEFAULT_NVDB_STATES;
+    d.adaptive_tess_y = 0;
     d.declaration = None;
     d.shader_bindings = [None, None];
     d.fragment_state = fragment_state::State::default();
@@ -2437,6 +2450,15 @@ fn get_clip_plane(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
+impl Device {
+    fn update_depth_bounds(&mut self) {
+        let [mode, min, max] = self.nvdb_states;
+        self.renderer.set_depth_bounds(
+            (mode == NVDB_FORMAT).then(|| [f32::from_bits(min), f32::from_bits(max)]),
+        );
+    }
+}
+
 fn nvdb_state_index(state: u32) -> Option<usize> {
     match state {
         ADAPTIVE_TESS_X => Some(0),
@@ -2457,10 +2479,12 @@ fn set_render_state(s: &mut Session) -> ApiResult {
     }
     if let Some(slot) = nvdb_state_index(state) {
         d.nvdb_states[slot] = value;
-        let [mode, min, max] = d.nvdb_states;
-        d.renderer.set_depth_bounds(
-            (mode == NVDB_FORMAT).then(|| [f32::from_bits(min), f32::from_bits(max)]),
-        );
+        d.update_depth_bounds();
+        return ret(S_OK);
+    }
+    if state == ADAPTIVE_TESS_Y {
+        d.adaptive_tess_y = value;
+        d.renderer.set_alpha_to_coverage(value == ATOC_FORMAT);
         return ret(S_OK);
     }
     if state == POINT_SIZE {
@@ -2877,7 +2901,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetClipPlane", 3, get_clip_plane),
         export!("SetRenderState", 3, set_render_state),
         export!("GetRenderState", 3, fragment_state::get_render_state),
-        export!("CreateStateBlock", 3, unsupported),
+        export!("CreateStateBlock", 3, state_block::create),
         export!("BeginStateBlock", 1, unsupported),
         export!("EndStateBlock", 2, unsupported),
         export!("SetClipStatus", 2, unsupported),

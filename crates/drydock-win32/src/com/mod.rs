@@ -159,6 +159,9 @@ pub enum ComKind {
         elements: Vec<[u8; 8]>,
         fvf: u32,
     },
+    D3D9StateBlock {
+        device: u32,
+    },
     D3D9Query {
         device: u32,
     },
@@ -328,6 +331,7 @@ impl Session {
         match o.kind {
             ComKind::D3D9Device { parent } => d3d9::destroy_device(self, id, parent),
             ComKind::D3D9SwapChain { device } => d3d9::destroy_swap_chain(self, id, device),
+            ComKind::D3D9StateBlock { device } => d3d9::state_block::destroy(self, id, device),
             ComKind::D3D9Query { device } => d3d9::query::destroy(self, id, device),
             ComKind::D3D9Texture { device, .. } => d3d9::destroy_texture(self, id, device),
             ComKind::D3D9Volume { texture, .. } => { self.com_release(texture); }
@@ -448,6 +452,7 @@ fn supported(kind: &ComKind) -> Vec<&'static IfaceDef> {
         ComKind::D3D9 => vec![&d3d9::IDIRECT3D9],
         ComKind::D3D9Device { .. } => vec![&d3d9::IDIRECT3DDEVICE9],
         ComKind::D3D9SwapChain { .. } => vec![&d3d9::IDIRECT3DSWAPCHAIN9],
+        ComKind::D3D9StateBlock { .. } => vec![&d3d9::state_block::IDIRECT3DSTATEBLOCK9],
         ComKind::D3D9Query { .. } => vec![&d3d9::query::IDIRECT3DQUERY9],
         ComKind::D3D9Texture { volume, cube, .. } => vec![d3d9::texture_iface(*volume, *cube)],
         ComKind::D3D9Volume { .. } => vec![&d3d9::volume_texture::IDIRECT3DVOLUME9],

@@ -84,7 +84,31 @@ impl Default for State {
     }
 }
 
+pub(super) struct VertexState {
+    shade_mode: u32,
+    texture_coordinates: [(u32, u32); MAX_TEXTURE_STAGES],
+}
+
 impl State {
+    pub(super) fn vertex_state(&self) -> VertexState {
+        VertexState {
+            shade_mode: self.shade_mode,
+            texture_coordinates: std::array::from_fn(|index| {
+                let stage = &self.stages[index];
+                (stage.texcoord_index, stage.transform_flags)
+            }),
+        }
+    }
+
+    pub(super) fn apply_vertex_state(&mut self, state: &VertexState) {
+        self.shade_mode = state.shade_mode;
+        for (stage, (index, flags)) in self.stages.iter_mut().zip(state.texture_coordinates) {
+            stage.texcoord_index = index;
+            stage.transform_flags = flags;
+        }
+    }
+
+
     pub(super) fn set_render_state(
         &mut self,
         renderer: &mut d3d9_wgpu::Device,
@@ -295,6 +319,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         27 => u32::from(state_data.blend_enabled),
         60 => state_data.texture_factor.unwrap_or(0xffff_ffff),
         168 | 190..=192 => state_data.color_writes[color_write_slot(state).unwrap()].unwrap_or(0x0f),
+        ADAPTIVE_TESS_Y => d.adaptive_tess_y,
         CLIPPING => d.clipping,
         super::CLIP_PLANE_ENABLE => d.renderer.clip_plane_mask(),
         super::MULTISAMPLE_MASK => d.renderer.sample_mask(),
