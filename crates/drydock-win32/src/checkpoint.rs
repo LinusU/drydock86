@@ -93,22 +93,22 @@ fn handler_for(module: &str, name: &str) -> Option<(Conv, Option<Handler>)> {
 fn rebind(records: &[ThunkRecord], specials: [u32; 3]) -> Result<Thunks, String> {
     let mut t = Thunks::default();
     for r in records {
-        let handler = if r.bound {
-            match handler_for(&r.module, &r.name) {
-                Some((_, Some(h))) => Some(h),
-                _ => {
-                    return Err(format!(
-                        "checkpoint refers to {}!{}, which this build does not implement",
-                        r.module, r.name
-                    ));
-                }
+        let (conv, handler) = match handler_for(&r.module, &r.name) {
+            Some((conv, Some(handler))) => {
+                // A previously unresolved export can now use its real ABI.
+                (if r.bound { r.conv } else { conv }, Some(handler))
             }
-        } else {
-            None
+            _ if r.bound => {
+                return Err(format!(
+                    "checkpoint refers to {}!{}, which this build does not implement",
+                    r.module, r.name
+                ));
+            }
+            _ => (r.conv, None),
         };
         t.insert(
             r.addr,
-            ThunkInfo::new(r.module.clone(), r.name.clone(), r.ordinal, r.conv, handler),
+            ThunkInfo::new(r.module.clone(), r.name.clone(), r.ordinal, conv, handler),
         );
     }
     [t.callback_ret, t.thread_exit, t.thread_start] = specials;
@@ -315,6 +315,26 @@ mod tests {
     use crate::session::{RunLimit, RunStop};
     use drydock_fixtures::PeBuilder;
     use iced_x86::code_asm::*;
+
+    #[test]
+    fn restore_upgrades_an_unresolved_export_to_its_abi() {
+        let addr = 0x10000;
+        let thunks = rebind(
+            &[ThunkRecord {
+                addr,
+                module: "kernel32.dll".into(),
+                name: "Sleep".into(),
+                ordinal: 0,
+                conv: Conv::Stdcall(0),
+                bound: false,
+            }],
+            [0; 3],
+        )
+        .unwrap();
+        let thunk = thunks.get(addr).unwrap();
+        assert!(thunk.handler.is_some());
+        assert!(matches!(thunk.conv, Conv::Stdcall(1)));
+    }
 
     /// Increments a counter, sleeping 1 ms between steps, and exits with the counter.
     fn counter_pe() -> Vec<u8> {
