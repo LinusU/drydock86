@@ -380,6 +380,9 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[38] = MAX_TEXTURE_STAGES as u32; // MaxSimultaneousTextures
     caps[39] = 0x3a; // Material sources, directional and positional lights, local viewer.
     caps[40] = d3d9_wgpu::MAX_ACTIVE_LIGHTS as u32;
+    caps[44] = 1.0f32.to_bits(); // MaxPointSize
+    caps[49] = 0xfffe_0101; // VertexShaderVersion
+    caps[50] = d3d9_wgpu::VERTEX_SHADER_CONSTANTS as u32; // MaxVertexShaderConst
     caps[51] = 0xffff_0200; // PixelShaderVersion
     caps[52] = 8.0f32.to_bits(); // PixelShader1xMaxValue
     caps[53] = 0x10; // D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES
