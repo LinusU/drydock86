@@ -94,6 +94,7 @@ struct TextureResource {
     storage: TextureStorage,
     sampling_copy: Option<Texture>,
     target: Option<RenderTarget>,
+    depth_target: Option<DepthSurface>,
     pool: u32,
     guest: Option<u32>,
     locks: BTreeMap<u32, texture_transfer::TextureLock>,
@@ -288,9 +289,8 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         }
         (RENDER_TARGET, TEXTURE) => display_format(format).is_some(),
         (0x40000, TEXTURE | SURFACE) => display_format(format).is_some(),
-        (0 | DYNAMIC_TEXTURE, TEXTURE) => {
-            TextureFormat::try_from(format).is_ok_and(|format| format != TextureFormat::A32B32G32R32F)
-        }
+        (0 | DYNAMIC_TEXTURE, TEXTURE) => TextureFormat::try_from(format)
+            .is_ok_and(|format| !matches!(format, TextureFormat::A32B32G32R32F | TextureFormat::Intz)),
         (0x20000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(|format| {
             let features = s.renderer().map(|renderer| renderer.gpu.device.features()).unwrap_or_default();
             format.supports_linear_sampling(features)
@@ -298,6 +298,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         (0x08000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::is_bump_map),
         (0x10000, TEXTURE) => TextureFormat::try_from(format).is_ok_and(TextureFormat::supports_srgb_sampling),
         (DEPTH_STENCIL, SURFACE) => DepthFormat::try_from(format).is_ok(),
+        (DEPTH_STENCIL, TEXTURE) => format == DepthFormat::Intz as u32,
         _ => false,
     };
     if !supported || display_format(display).is_none() {
@@ -750,12 +751,17 @@ fn create_texture(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     if shared != 0
-        || !matches!((base_usage, pool), (RENDER_TARGET | DYNAMIC_TEXTURE, 0) | (0, 0..=SCRATCH_POOL))
+        || !matches!((base_usage, pool), (RENDER_TARGET | DYNAMIC_TEXTURE | DEPTH_STENCIL, 0) | (0, 0..=SCRATCH_POOL))
     {
         return ret(NOT_AVAILABLE);
     }
-    if format == TextureFormat::A32B32G32R32F as u32 {
+    if format == TextureFormat::A32B32G32R32F as u32
+        || (format == TextureFormat::Intz as u32) != (base_usage == DEPTH_STENCIL)
+    {
         return ret(NOT_AVAILABLE);
+    }
+    if base_usage == DEPTH_STENCIL && (levels != 1 || autogen) {
+        return ret(INVALID_CALL);
     }
     let renderer = &device(s)?.renderer;
     if width == 0 || height == 0 {
@@ -766,7 +772,19 @@ fn create_texture(s: &mut Session) -> ApiResult {
     if levels > full {
         return ret(INVALID_CALL);
     }
-    let (storage, target) = if autogen && let Ok(format) = ColorFormat::try_from(format) {
+    let mut depth_target = None;
+    let (storage, target) = if base_usage == DEPTH_STENCIL {
+        let surface = match renderer.create_depth_surface(DepthSurfaceDesc { width, height, format: DepthFormat::Intz }) {
+            Ok(surface) => surface,
+            Err(err) => return status(Err(err)),
+        };
+        let texture = match renderer.depth_texture(&surface) {
+            Ok(texture) => texture,
+            Err(err) => return status(Err(err)),
+        };
+        depth_target = Some(surface);
+        (TextureStorage::Gpu(texture), None)
+    } else if autogen && let Ok(format) = ColorFormat::try_from(format) {
         let desc = TextureDesc { width, height, format };
         let texture = match renderer.create_autogen_texture(desc) {
             Ok(texture) => texture,
@@ -839,6 +857,7 @@ fn create_texture(s: &mut Session) -> ApiResult {
             storage,
             sampling_copy: None,
             target,
+            depth_target,
             pool,
             guest,
             locks: BTreeMap::new(),
@@ -878,7 +897,10 @@ fn out_surface(s: &mut Session, out: u32, owner: u32, surface: Surface) -> ApiRe
                     .is_some_and(|rt| rt.as_wgpu_texture() == color.as_wgpu_texture())
             })
             .map(|(&id, _)| id),
-        Surface::Depth(_) | Surface::Plain(_) | Surface::PlanarYuv(_) => None,
+        Surface::Depth(depth) => d.textures.iter()
+            .find(|(_, texture)| texture.depth_target.as_ref().is_some_and(|target| target.same_surface(depth)))
+            .map(|(&id, _)| id),
+        Surface::Plain(_) | Surface::PlanarYuv(_) => None,
         Surface::TextureLevel(texture, _) => Some(*texture),
     };
     let implicit = match &surface {
@@ -916,7 +938,9 @@ fn get_surface_level(s: &mut Session) -> ApiResult {
     if out == 0 || level >= texture.level_count() {
         return ret(INVALID_CALL);
     }
-    let surface = if let Some(target) = &texture.target {
+    let surface = if let Some(depth) = &texture.depth_target {
+        Surface::Depth(depth.clone())
+    } else if let Some(target) = &texture.target {
         if level == 0 {
             Surface::Color(target.clone())
         } else {
@@ -1783,12 +1807,14 @@ fn available_texture_memory(s: &mut Session) -> ApiResult {
     };
     let depth_bytes = |surface: &DepthSurface| {
         let desc = surface.desc();
-        let bytes = if desc.format.has_stencil() { 4 } else { 2 };
+        let bytes = if matches!(desc.format, DepthFormat::D16 | DepthFormat::D16Lockable) { 2 } else { 4 };
         u64::from(desc.width) * u64::from(desc.height) * bytes
     };
     let back = d.renderer.back_buffer();
     let depth = d.renderer.depth_surface();
-    let mut used = color_bytes(&back) + depth.as_ref().map_or(0, depth_bytes);
+    let mut used = color_bytes(&back) + depth.as_ref().filter(|surface| {
+        !d.textures.values().any(|t| t.depth_target.as_ref().is_some_and(|target| target.same_surface(surface)))
+    }).map_or(0, depth_bytes);
     used += d.buffers.values().filter(|b| residency::buffer_is_resident(b)).map(|b| u64::from(b.size)).sum::<u64>();
     used += d
         .textures
@@ -1811,7 +1837,10 @@ fn available_texture_memory(s: &mut Session) -> ApiResult {
             {
                 color_bytes(rt)
             }
-            Surface::Depth(surface) if depth.as_ref().is_none_or(|bound| !bound.same_surface(surface)) => {
+            Surface::Depth(surface)
+                if depth.as_ref().is_none_or(|bound| !bound.same_surface(surface))
+                    && !d.textures.values().any(|t| t.depth_target.as_ref().is_some_and(|target| target.same_surface(surface))) =>
+            {
                 depth_bytes(surface)
             }
             _ => 0,
