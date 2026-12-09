@@ -327,6 +327,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
     }
     let features = s.renderer().map(|renderer| renderer.gpu.device.features()).unwrap_or_default();
     let supported = match (base_usage, resource) {
+        (RENDER_TARGET, TEXTURE) if format == ColorFormat::Null as u32 => false,
         (RENDER_TARGET | 0x80000, TEXTURE | SURFACE) => ColorFormat::try_from(format).is_ok_and(|format| {
             let Ok(renderer) = s.renderer() else { return false; };
             let gpu = &renderer.gpu;
@@ -343,7 +344,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
         (0x40000, TEXTURE | SURFACE) => ColorFormat::try_from(format)
             .is_ok_and(ColorFormat::supports_srgb_write),
         (0 | DYNAMIC_TEXTURE, TEXTURE) => TextureFormat::try_from(format).is_ok_and(|format| {
-            !matches!(format, TextureFormat::Intz | TextureFormat::P8)
+            !matches!(format, TextureFormat::Intz | TextureFormat::P8 | TextureFormat::Null)
                 && (format != TextureFormat::A16B16G16R16
                     || features.contains(drydock_gfx::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM))
         }),
@@ -839,7 +840,7 @@ fn create_texture(s: &mut Session) -> ApiResult {
     {
         return ret(NOT_AVAILABLE);
     }
-    if format == TextureFormat::P8 as u32
+    if format == TextureFormat::P8 as u32 || format == TextureFormat::Null as u32
         || (format == TextureFormat::Intz as u32) != (base_usage == DEPTH_STENCIL)
     {
         return ret(NOT_AVAILABLE);
