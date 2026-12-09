@@ -337,6 +337,8 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
     caps[36] = 0x4f; // Disable, SelectArg1/2, Modulate and Add.
     caps[37] = MAX_TEXTURE_STAGES as u32; // MaxTextureBlendStages
     caps[38] = MAX_TEXTURE_STAGES as u32; // MaxSimultaneousTextures
+    caps[39] = 0x3a; // Material sources, directional and positional lights, local viewer.
+    caps[40] = d3d9_wgpu::MAX_ACTIVE_LIGHTS as u32;
     caps[53] = 0x10; // D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES
     caps[58] = 1; // NumberOfAdaptersInGroup
     caps[59] = 0x23; // UBYTE4, UBYTE4N and USHORT4N vertex declaration formats.
@@ -2164,10 +2166,10 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("GetViewport", 2, get_viewport),
         export!("SetMaterial", 2, vertex_state::set_material),
         export!("GetMaterial", 2, vertex_state::get_material),
-        export!("SetLight", 3, unsupported),
-        export!("GetLight", 3, unsupported),
-        export!("LightEnable", 3, unsupported),
-        export!("GetLightEnable", 3, unsupported),
+        export!("SetLight", 3, vertex_state::set_light),
+        export!("GetLight", 3, vertex_state::get_light),
+        export!("LightEnable", 3, vertex_state::light_enable),
+        export!("GetLightEnable", 3, vertex_state::get_light_enable),
         export!("SetClipPlane", 3, unsupported),
         export!("GetClipPlane", 3, unsupported),
         export!("SetRenderState", 3, set_render_state),
