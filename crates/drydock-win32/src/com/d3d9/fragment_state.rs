@@ -33,8 +33,8 @@ struct Stage {
     max_mip_level: u32,
     srgb_texture: u32,
     address_w: AddressMode,
-    color_arg0: Option<StageArgument>,
-    alpha_arg0: Option<StageArgument>,
+    color_arg0: StageArgument,
+    alpha_arg0: StageArgument,
 }
 
 impl Stage {
@@ -48,8 +48,8 @@ impl Stage {
             max_mip_level: 0,
             srgb_texture: 0,
             address_w: AddressMode::default(),
-            color_arg0: None,
-            alpha_arg0: None,
+            color_arg0: StageArgument::Current,
+            alpha_arg0: StageArgument::Current,
         }
     }
 }
@@ -299,27 +299,6 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
-fn stage_op(value: u32) -> d3d9_wgpu::Result<StageOp> {
-    match value {
-        1 => Ok(StageOp::Disable),
-        2 => Ok(StageOp::SelectArg1),
-        3 => Ok(StageOp::SelectArg2),
-        4 => Ok(StageOp::Modulate),
-        7 => Ok(StageOp::Add),
-        _ => Err(d3d9_wgpu::Error::Unsupported("texture stage operation")),
-    }
-}
-
-fn stage_op_bits(value: StageOp) -> u32 {
-    match value {
-        StageOp::Disable => 1,
-        StageOp::SelectArg1 => 2,
-        StageOp::SelectArg2 => 3,
-        StageOp::Modulate => 4,
-        StageOp::Add => 7,
-    }
-}
-
 pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
     let [_, index, state, value] = s.args::<4>()?;
     if index as usize >= MAX_TEXTURE_STAGES {
@@ -330,14 +309,29 @@ pub(super) fn set_texture_stage_state(s: &mut Session) -> ApiResult {
     let state_data = &mut d.fragment_state.stages[index as usize];
     let mut stage = state_data.combiner;
     let result = match (state, value) {
-        (1, _) => stage_op(value).map(|op| stage.color_op = op),
+        (1, _) => StageOp::try_from(value).map(|op| stage.color_op = op),
         (2, _) => StageArgument::try_from(value).map(|arg| stage.color_arg1 = arg),
         (3, _) => StageArgument::try_from(value).map(|arg| stage.color_arg2 = arg),
-        (4, _) => stage_op(value).map(|op| stage.alpha_op = op),
+        (4, _) => StageOp::try_from(value).map(|op| stage.alpha_op = op),
         (5, _) => StageArgument::try_from(value).map(|arg| stage.alpha_arg1 = arg),
         (6, _) => StageArgument::try_from(value).map(|arg| stage.alpha_arg2 = arg),
-        (26, _) => StageArgument::try_from(value).map(|arg| state_data.color_arg0 = Some(arg)),
-        (27, _) => StageArgument::try_from(value).map(|arg| state_data.alpha_arg0 = Some(arg)),
+        (26 | 27, _) => {
+            let arg = match StageArgument::try_from(value) {
+                Ok(arg) => arg,
+                Err(err) => return status(Err(err)),
+            };
+            let (color, alpha) = if state == 26 {
+                (arg, state_data.alpha_arg0)
+            } else {
+                (state_data.color_arg0, arg)
+            };
+            let result = d.renderer.set_texture_stage_arg0(index, color, alpha);
+            if result.is_ok() {
+                state_data.color_arg0 = color;
+                state_data.alpha_arg0 = alpha;
+            }
+            return status(result);
+        }
         (11, _) => {
             let coordinate_index = value & 0xffff;
             if coordinate_index >= 8 {
@@ -396,16 +390,16 @@ pub(super) fn get_texture_stage_state(s: &mut Session) -> ApiResult {
     let state_data = &device(s)?.fragment_state.stages[index as usize];
     let stage = state_data.combiner;
     let value = match state {
-        1 => stage_op_bits(stage.color_op),
+        1 => stage.color_op as u32,
         2 => stage.color_arg1.bits(),
         3 => stage.color_arg2.bits(),
-        4 => stage_op_bits(stage.alpha_op),
+        4 => stage.alpha_op as u32,
         5 => stage.alpha_arg1.bits(),
         6 => stage.alpha_arg2.bits(),
         11 => state_data.texcoord_index,
         24 => state_data.transform_flags,
-        26 => state_data.color_arg0.unwrap_or(StageArgument::Current).bits(),
-        27 => state_data.alpha_arg0.unwrap_or(StageArgument::Current).bits(),
+        26 => state_data.color_arg0.bits(),
+        27 => state_data.alpha_arg0.bits(),
         28 => 1,
         _ => return ret(NOT_AVAILABLE),
     };

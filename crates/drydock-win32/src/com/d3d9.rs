@@ -368,7 +368,7 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
         caps[47] = limits.max_vertex_buffers.min(MAX_VERTEX_STREAMS as u32); // MaxStreams
         caps[48] = limits.max_vertex_buffer_array_stride; // MaxStreamStride
     }
-    caps[36] = 0x4f; // Disable, SelectArg1/2, Modulate and Add.
+    caps[36] = d3d9_wgpu::StageOp::supported_caps(); // TextureOpCaps
     caps[37] = MAX_TEXTURE_STAGES as u32; // MaxTextureBlendStages
     caps[38] = MAX_TEXTURE_STAGES as u32; // MaxSimultaneousTextures
     caps[39] = 0x3a; // Material sources, directional and positional lights, local viewer.
