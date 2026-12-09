@@ -1,4 +1,4 @@
-//! Small system DLLs: ntdll forwards, shell32, imm32.
+//! Small system DLLs, including ntdll forwards and shell32.
 
 use crate::api::*;
 use crate::export;
@@ -20,31 +20,6 @@ fn shell_execute_a(s: &mut Session) -> ApiResult {
 }
 
 pub static SHELL32_EXPORTS: &[ExportDef] = &[export!("ShellExecuteA", 6, shell_execute_a)];
-
-// IMM32: the emulated system has no input method editor installed; every window has no
-// input context (ImmGetContext returns NULL, as on Windows without an IME).
-fn imm_get_context(_s: &mut Session) -> ApiResult {
-    Ok(ApiRet::Ret(0))
-}
-fn imm_get_default_ime_wnd(_s: &mut Session) -> ApiResult {
-    Ok(ApiRet::Ret(0))
-}
-fn imm_associate_context(_s: &mut Session) -> ApiResult {
-    Ok(ApiRet::Ret(0))
-}
-fn imm_false(_s: &mut Session) -> ApiResult {
-    Ok(ApiRet::Ret(0))
-}
-
-pub static IMM32_EXPORTS: &[ExportDef] = &[
-    export!("ImmAssociateContext", 2, imm_associate_context),
-    export!("ImmDestroyContext", 1, imm_false),
-    export!("ImmGetContext", 1, imm_get_context),
-    export!("ImmGetDefaultIMEWnd", 1, imm_get_default_ime_wnd),
-    export!("ImmNotifyIME", 4, imm_false),
-    export!("ImmReleaseContext", 2, imm_false),
-    export!("ImmSetCompositionWindow", 2, imm_false),
-];
 
 // comdlg32: the emulated machine has no printers installed.
 fn print_dlg_a(s: &mut Session) -> ApiResult {

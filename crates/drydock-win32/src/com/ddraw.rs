@@ -1765,9 +1765,9 @@ pub fn mip_chain(s: &Session, obj: u32) -> Vec<u32> {
 pub(crate) fn blit(s: &mut Session, dst: u32, dr: Rect, src: u32, sr: Rect, o: BltOpts) -> Result<(), ApiError> {
     s.surface_cpu_access(src, false);
     s.surface_cpu_access(dst, true);
-    let sp = s.display.surfaces[&src].clone();
+    let mut sp = s.display.surfaces[&src].clone();
     let dp = s.display.surfaces[&dst].clone();
-    if sp.fmt.is_compressed() || dp.fmt.is_compressed() {
+    if dp.fmt.is_compressed() {
         if sp.fmt == dp.fmt
             && sr.w() == dr.w()
             && sr.h() == dr.h()
@@ -1816,7 +1816,19 @@ pub(crate) fn blit(s: &mut Session, dst: u32, dr: Rect, src: u32, sr: Rect, o: B
         }
         return Ok(());
     }
-    let src_data = s.mem.read_vec(sp.mem, sp.pitch * sp.h)?;
+    let src_data = if sp.fmt.is_compressed() {
+        let packed = s.mem.slice(sp.mem, sp.size)?;
+        let mut pixels = crate::surface_dxt::decode(sp.fmt, sp.w, sp.h, packed);
+        // The decoder produces RGBA bytes, whereas ARGB8888 stores BGRA in memory.
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        sp.fmt = Fmt::Argb8888;
+        sp.pitch = sp.w * 4;
+        pixels
+    } else {
+        s.mem.read_vec(sp.mem, sp.pitch * sp.h)?
+    };
     let convert = sp.fmt != dp.fmt;
     let spal = s.palette_of(src);
     // Converting into an indexed format picks the nearest entry of its palette.
@@ -2569,6 +2581,31 @@ pub static DDRAW_EXPORTS: &[ExportDef] = &[
 mod tests {
     use super::*;
     use crate::surface::Fmt;
+
+    #[test]
+    fn blit_decompresses_dxt3_to_argb4444() {
+        let mut s = crate::testutil::session_with(&drydock_fixtures::exit_with(0));
+        let source = s.alloc_surface(4, 4, Fmt::Dxt3, false, 0).unwrap();
+        let target = s.alloc_surface(4, 4, Fmt::Argb4444, false, 0).unwrap();
+        let block = [0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0, 0xf8, 0, 0, 0, 0, 0, 0];
+        s.mem.write(s.display.surfaces[&source].mem, &block).unwrap();
+        blit(
+            &mut s,
+            target,
+            Rect::new(1, 1, 3, 3),
+            source,
+            Rect::new(0, 0, 4, 4),
+            BltOpts::default(),
+        )
+        .unwrap();
+        let surface = &s.display.surfaces[&target];
+        for y in 0..4 {
+            for x in 0..4 {
+                let expected = if (1..3).contains(&x) && (1..3).contains(&y) { 0x7f00 } else { 0 };
+                assert_eq!(s.mem.read_u16(surface.row_addr(y) + x * 2).unwrap(), expected);
+            }
+        }
+    }
 
     /// Converting blits give each pixel the colour decoding and re-encoding it gives.
     #[test]

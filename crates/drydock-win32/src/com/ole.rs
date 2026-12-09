@@ -198,6 +198,7 @@ pub static OLE32_EXPORTS: &[ExportDef] = &[
     export!("CLSIDFromString", 2, clsid_from_string),
     export!("CoCreateGuid", 1, co_create_guid),
     export!("CoCreateInstance", 5, co_create_instance),
+    export!("CoFileTimeToDosDateTime", 3, crate::dll::kernel32::file_time_to_dos_date_time),
     export!("CoInitialize", 1, co_initialize),
     export!("CoInitializeEx", 2, co_initialize_ex),
     export!("CoTaskMemAlloc", 1, co_task_mem_alloc),

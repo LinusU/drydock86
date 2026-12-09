@@ -311,6 +311,8 @@ pub struct UserState {
     pub system_menus: BTreeMap<u32, u32>,
     #[serde(default)]
     pub clipboard: crate::dll::user32_clip::Clipboard,
+    #[serde(default)]
+    pub(super) ime: super::imm32::ImeState,
 }
 
 impl Default for UserState {
@@ -354,6 +356,7 @@ impl Default for UserState {
             menus: BTreeMap::new(),
             system_menus: BTreeMap::new(),
             clipboard: Default::default(),
+            ime: Default::default(),
         }
     }
 }
@@ -786,6 +789,7 @@ fn run_act(s: &mut Session, a: Act, steps: &mut VecDeque<Step>, ret: &mut u32) -
     match a {
         Act::Remove(h) => {
             s.user.windows.remove(&h);
+            s.user.ime.remove_window(h);
             s.user.timers.retain(|t| t.hwnd != h);
             if s.user.focus == h {
                 s.user.focus = 0;
@@ -2790,15 +2794,32 @@ fn map_virtual_key_a(s: &mut Session) -> ApiResult {
 
 fn get_key_name_text_a(s: &mut Session) -> ApiResult {
     let [lp, buf, n] = s.args::<3>()?;
+    if n as i32 <= 0 {
+        return Ok(ApiRet::Ret(0));
+    }
+    Ok(ApiRet::Ret(s.write_str_trunc(buf, n, key_name(lp))?))
+}
+
+fn get_key_name_text_w(s: &mut Session) -> ApiResult {
+    let [lp, buf, n] = s.args::<3>()?;
+    if n as i32 <= 0 {
+        return Ok(ApiRet::Ret(0));
+    }
+    let name = key_name(lp);
+    let mut bytes = Vec::new();
+    for unit in name.encode_utf16().take(n as usize - 1) {
+        bytes.extend(unit.to_le_bytes());
+    }
+    let written = bytes.len() as u32 / 2;
+    bytes.extend([0, 0]);
+    s.mem.write(buf, &bytes)?;
+    Ok(ApiRet::Ret(written))
+}
+
+fn key_name(lp: u32) -> &'static str {
     let scan = ((lp >> 16) & 0xff) as u16;
     let ext = lp & (1 << 24) != 0;
-    match input::scan_name(scan, ext) {
-        Some(name) => Ok(ApiRet::Ret(s.write_str_trunc(buf, n, name)?)),
-        None => {
-            s.write_str_trunc(buf, n, "")?;
-            Ok(ApiRet::Ret(0))
-        }
-    }
+    input::scan_name(scan, ext).unwrap_or_default()
 }
 
 fn get_cursor_pos(s: &mut Session) -> ApiResult {
@@ -3655,6 +3676,7 @@ pub static USER32_EXPORTS: &[ExportDef] = &[
     export!("GetFocus", 0, get_focus),
     export!("GetForegroundWindow", 0, get_foreground_window),
     export!("GetKeyNameTextA", 3, get_key_name_text_a),
+    export!("GetKeyNameTextW", 3, get_key_name_text_w),
     export!("GetKeyState", 1, get_key_state),
     export!("GetKeyboardState", 1, get_keyboard_state),
     export!("GetMessageA", 4, get_message_a),

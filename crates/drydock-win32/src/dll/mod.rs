@@ -10,6 +10,7 @@ pub mod gdi32_fontenum;
 pub mod gdi32_fontres;
 pub mod gdi32_region;
 pub mod imagehlp;
+mod imm32;
 pub mod kernel32;
 pub mod kernel32_file;
 pub mod kernel32_mapping;
@@ -93,7 +94,7 @@ pub static BUILTINS: &[BuiltinDll] = &[
         misc::SHELL32_EXPORTS,
         shell32_folders::SHELL32_FOLDER_EXPORTS
     ),
-    dll!("IMM32.DLL", misc::IMM32_EXPORTS),
+    dll!("IMM32.DLL", imm32::IMM32_EXPORTS),
     dll!("COMDLG32.DLL", misc::COMDLG32_EXPORTS),
     BuiltinDll {
         name: "RICHED32.DLL",

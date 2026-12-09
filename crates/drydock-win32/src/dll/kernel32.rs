@@ -1914,7 +1914,7 @@ fn compare_file_time(s: &mut Session) -> ApiResult {
         std::cmp::Ordering::Greater => 1,
     }))
 }
-fn file_time_to_dos_date_time(s: &mut Session) -> ApiResult {
+pub(crate) fn file_time_to_dos_date_time(s: &mut Session) -> ApiResult {
     let [f, d, t] = s.args::<3>()?;
     let st = filetime_to_systemtime(s.mem.read_u64(f)?);
     let date = ((st[0].saturating_sub(1980)) << 9) | (st[1] << 5) | st[3];
