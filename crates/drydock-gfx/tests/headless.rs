@@ -218,6 +218,55 @@ fn texture_modulate_and_alpha_test() {
     assert_eq!(&px[4..8], &[0, 0, 0, 0], "alpha-tested texel must be discarded");
 }
 
+#[test]
+fn unbound_texture_keeps_vertex_alpha_for_blending() {
+    let Some(g) = gpu() else { return };
+    let mut r = Renderer::new(g);
+    r.ensure_texture(1, 2, 1, 1, TexFormat::Color);
+    let background = [60, 110, 150, 255];
+    r.upload(1, 0, 2, 1, &background.repeat(2));
+    let mut u = base_uniforms(2.0, 1.0);
+    u.stages[0].ops = [4, 2, 1, 2]; // Color MODULATE, alpha SELECTARG1(texture).
+    u.stages[0].ops2 = [2, 1, 0, 0];
+    let transparent = [0, 0, 0, 0];
+    let vertices = [
+        tl(-0.5, -0.5, 0.0, transparent),
+        tl(1.5, -0.5, 0.0, transparent),
+        tl(-0.5, 0.5, 0.0, transparent),
+        tl(1.5, 0.5, 0.0, transparent),
+    ];
+    let key = PipeKey {
+        topology: Topology::Triangles,
+        blend: Some(BlendState { src: 5, dst: 6 }),
+        depth: None,
+        cull: 1,
+        color_write: true,
+        flat: false,
+    };
+    let vp = Viewport {
+        x: 0.0,
+        y: 0.0,
+        w: 2.0,
+        h: 1.0,
+        min_z: 0.0,
+        max_z: 1.0,
+    };
+    r.draw(
+        1,
+        None,
+        key,
+        &u,
+        &vertices,
+        &[0, 1, 2, 2, 1, 3],
+        [None, None],
+        [SamplerKey::default(); 2],
+        vp,
+        [0, 0, 2, 1],
+    );
+    let (_, _, pixels) = r.readback(1).unwrap();
+    assert_eq!(pixels, background.repeat(2));
+}
+
 /// D3D cull modes refer to the winding seen on screen (y down): CULL_CCW (3) keeps
 /// triangles whose screen-space vertices run clockwise, CULL_CW (2) the opposite.
 #[test]

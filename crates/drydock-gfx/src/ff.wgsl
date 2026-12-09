@@ -72,7 +72,7 @@ struct VIn {
 };
 
 struct VOut {
-    @builtin(position) clip: vec4<f32>,
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) diffuse: vec4<f32>,
     @location(1) specular: vec4<f32>,
     // Per-stage coordinates (after generation and transform), xy + projective w.
@@ -294,8 +294,9 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     for (var s = 0u; s < 2u; s = s + 1u) {
         let st = u.stages[s];
         let cop = st.ops.x;
-        if (cop <= 1u) { break; }
-        var texel = vec4<f32>(1.0);
+        // A null texture with D3DTA_TEXTURE as COLORARG1 ends the cascade.
+        if (cop <= 1u || (st.ops2.w == 0u && st.ops.y == 2u)) { break; }
+        var texel = vec4<f32>(1.0, 1.0, 1.0, i.diffuse.a);
         if (st.ops2.w != 0u) {
             texel = select(t1, t0, s == 0u);
             if ((bits & F_COLORKEY) != 0u && texel.a == 0.0) {
