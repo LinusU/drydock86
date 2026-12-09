@@ -293,6 +293,11 @@ fn output_debug_string_a(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(0))
 }
 
+fn is_debugger_present(s: &mut Session) -> ApiResult {
+    let being_debugged = s.mem.read_u8(s.process.peb + 2)?;
+    Ok(ApiRet::Ret(u32::from(being_debugged != 0)))
+}
+
 fn debug_break(s: &mut Session) -> ApiResult {
     let caller = s.caller();
     let mut regs = s.cpu.read_regs();
@@ -1861,6 +1866,7 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("GetFileAttributesA", 1, get_file_attributes_a),
     export!("GetFileAttributesW", 1, get_file_attributes_w),
     export!("GetFileSize", 2, get_file_size),
+    export!("GetFileSizeEx", 2, get_file_size_ex),
     export!("GetFileTime", 4, get_file_time),
     export!("GetFileType", 1, get_file_type),
     export!("GetFullPathNameA", 4, get_full_path_name_a),
@@ -1938,6 +1944,7 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("IsBadStringPtrA", 2, is_bad_string_ptr_a),
     export!("IsBadWritePtr", 2, is_bad_write_ptr),
     export!("IsDBCSLeadByte", 1, is_dbcs_lead_byte),
+    export!("IsDebuggerPresent", 0, is_debugger_present),
     export!("IsProcessorFeaturePresent", 1, is_processor_feature_present),
     export!("IsValidCodePage", 1, is_valid_code_page),
     export!("LCMapStringA", 6, lc_map_string_a),
@@ -1985,6 +1992,7 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("SetFileAttributesA", 2, set_file_attributes_a),
     export!("SetFileAttributesW", 2, set_file_attributes_w),
     export!("SetFilePointer", 4, set_file_pointer),
+    export!("SetFilePointerEx", 5, set_file_pointer_ex),
     export!("SetHandleCount", 1, set_handle_count),
     export!("SetLastError", 1, set_last_error),
     export!("SetPriorityClass", 2, set_priority_class),

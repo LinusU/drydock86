@@ -206,37 +206,61 @@ pub fn set_file_pointer(s: &mut Session) -> ApiResult {
     } else {
         lo as i32 as i64
     };
-    let r = with_file(s, h, |s, f| {
-        let base = match method {
-            0 => 0i64,
-            1 => f.pos as i64,
-            2 => s.vfs.file_size(f) as i64,
-            _ => return Err(ERROR_INVALID_PARAMETER),
-        };
-        let np = base + dist;
-        if np < 0 {
-            return Err(131); // ERROR_NEGATIVE_SEEK
-        }
-        f.pos = np as u64;
-        Ok(np as u64)
-    });
+    let r = seek_file(s, h, i128::from(dist), method);
     match r {
-        Some(Ok(np)) => {
+        Ok(np) => {
             if phi != 0 {
                 s.mem.write_u32(phi, (np >> 32) as u32)?;
             }
             s.set_last_error(0);
             Ok(ApiRet::Ret(np as u32))
         }
-        Some(Err(e)) => {
-            s.set_last_error(e);
-            Ok(ApiRet::Ret(0xffff_ffff))
-        }
-        None => {
-            s.set_last_error(ERROR_INVALID_HANDLE);
+        Err(error) => {
+            s.set_last_error(error);
             Ok(ApiRet::Ret(0xffff_ffff))
         }
     }
+}
+
+pub fn set_file_pointer_ex(s: &mut Session) -> ApiResult {
+    let [h, low, high, position, method] = s.args::<5>()?;
+    let distance = (u64::from(high) << 32) | u64::from(low);
+    let distance = if method == 0 {
+        i128::from(distance)
+    } else {
+        i128::from(distance as i64)
+    };
+    match seek_file(s, h, distance, method) {
+        Ok(offset) => {
+            if position != 0 {
+                s.mem.write_u64(position, offset)?;
+            }
+            Ok(ApiRet::Ret(1))
+        }
+        Err(error) => {
+            s.set_last_error(error);
+            Ok(ApiRet::Ret(0))
+        }
+    }
+}
+
+fn seek_file(s: &mut Session, handle: u32, distance: i128, method: u32) -> Result<u64, u32> {
+    with_file(s, handle, |s, file| {
+        let base = match method {
+            0 => 0,
+            1 => file.pos,
+            2 => s.vfs.file_size(file),
+            _ => return Err(ERROR_INVALID_PARAMETER),
+        };
+        let offset = i128::from(base) + distance;
+        if offset < 0 {
+            return Err(131); // ERROR_NEGATIVE_SEEK
+        }
+        let offset = i64::try_from(offset).map_err(|_| ERROR_INVALID_PARAMETER)? as u64;
+        file.pos = offset;
+        Ok(offset)
+    })
+    .unwrap_or(Err(ERROR_INVALID_HANDLE))
 }
 
 pub fn get_file_size(s: &mut Session) -> ApiResult {
@@ -253,6 +277,16 @@ pub fn get_file_size(s: &mut Session) -> ApiResult {
             Ok(ApiRet::Ret(0xffff_ffff))
         }
     }
+}
+
+pub fn get_file_size_ex(s: &mut Session) -> ApiResult {
+    let [h, size] = s.args::<2>()?;
+    let Some(bytes) = with_file(s, h, |s, file| s.vfs.file_size(file)) else {
+        s.set_last_error(ERROR_INVALID_HANDLE);
+        return Ok(ApiRet::Ret(0));
+    };
+    s.mem.write_u64(size, bytes)?;
+    Ok(ApiRet::Ret(1))
 }
 
 pub fn get_file_time(s: &mut Session) -> ApiResult {
