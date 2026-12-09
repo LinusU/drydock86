@@ -142,6 +142,8 @@ pub enum RunStop {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProcessState {
     pub pid: u32,
+    #[serde(default)]
+    pub(crate) pointer_cookie: Option<u32>,
     pub peb: u32,
     pub image_base: u32,
     pub exe_module: u32,

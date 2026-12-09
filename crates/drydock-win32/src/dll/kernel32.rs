@@ -11,6 +11,7 @@ use crate::sync::{WAIT_FAILED, WAIT_TIMEOUT};
 use drydock_core::mem::*;
 use drydock_core::pe::{ImportName, ResId};
 use serde::{Deserialize, Serialize};
+use std::hash::{BuildHasher, RandomState};
 
 pub use super::kernel32_file::*;
 pub use super::kernel32_nls::*;
@@ -143,6 +144,25 @@ fn flush_instruction_cache(s: &mut Session) -> ApiResult {
         s.mem.pending_invalidate.push((base, size));
     }
     Ok(ApiRet::Ret(1))
+}
+
+fn pointer_cookie(s: &mut Session) -> u32 {
+    *s.process.pointer_cookie.get_or_insert_with(|| {
+        // Keep a per-process secret, including across checkpoint restores.
+        RandomState::new().hash_one(s.process.pid) as u32 | 1
+    })
+}
+
+fn encode_pointer(s: &mut Session) -> ApiResult {
+    let [pointer] = s.args::<1>()?;
+    let cookie = pointer_cookie(s);
+    Ok(ApiRet::Ret((pointer ^ cookie).rotate_right(cookie & 31)))
+}
+
+fn decode_pointer(s: &mut Session) -> ApiResult {
+    let [pointer] = s.args::<1>()?;
+    let cookie = pointer_cookie(s);
+    Ok(ApiRet::Ret(pointer.rotate_left(cookie & 31) ^ cookie))
 }
 
 fn get_current_process(_s: &mut Session) -> ApiResult {
@@ -1824,6 +1844,8 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("GetComputerNameA", 2, get_computer_name_a),
     export!("GetCurrentDirectoryW", 2, get_current_directory_w),
     export!("GetCurrentDirectoryA", 2, get_current_directory_a),
+    export!("EncodePointer", 1, encode_pointer),
+    export!("DecodePointer", 1, decode_pointer),
     export!("GetCurrentProcess", 0, get_current_process),
     export!("GetCurrentProcessId", 0, get_current_process_id),
     export!("GetCurrentThread", 0, get_current_thread),
