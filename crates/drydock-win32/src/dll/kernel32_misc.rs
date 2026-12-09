@@ -629,10 +629,15 @@ fn format_picture(pic: &str, st: &[u16; 8], date: bool) -> String {
     out
 }
 
-fn date_time_format(s: &mut Session, date: bool) -> ApiResult {
+fn date_time_format(s: &mut Session, date: bool, wide: bool) -> ApiResult {
     let [_lcid, flags, st, fmt, buf, n] = s.args::<6>()?;
     let st = read_time_arg(s, st)?;
-    let pic = match s.read_str_opt(fmt)? {
+    let picture = if wide {
+        s.read_wstr_opt(fmt)?
+    } else {
+        s.read_str_opt(fmt)?
+    };
+    let pic = match picture {
         Some(p) => p,
         None if date => if flags & 2 != 0 {
             "dddd, MMMM dd, yyyy"
@@ -650,9 +655,19 @@ fn date_time_format(s: &mut Session, date: bool) -> ApiResult {
     };
     let text = format_picture(&pic, &st, date);
     if n == 0 {
-        return Ok(ApiRet::Ret(encode_ansi(&text).len() as u32 + 1));
+        let len = if wide {
+            text.encode_utf16().count()
+        } else {
+            encode_ansi(&text).len()
+        };
+        return Ok(ApiRet::Ret(len as u32 + 1));
     }
-    match s.write_str_buf(buf, n, &text)? {
+    let written = if wide {
+        s.write_wstr_buf(buf, n, &text)?
+    } else {
+        s.write_str_buf(buf, n, &text)?
+    };
+    match written {
         Ok(len) => Ok(ApiRet::Ret(len + 1)),
         Err(_) => {
             s.set_last_error(122);
@@ -662,11 +677,19 @@ fn date_time_format(s: &mut Session, date: bool) -> ApiResult {
 }
 
 fn get_date_format_a(s: &mut Session) -> ApiResult {
-    date_time_format(s, true)
+    date_time_format(s, true, false)
+}
+
+fn get_date_format_w(s: &mut Session) -> ApiResult {
+    date_time_format(s, true, true)
 }
 
 fn get_time_format_a(s: &mut Session) -> ApiResult {
-    date_time_format(s, false)
+    date_time_format(s, false, false)
+}
+
+fn get_time_format_w(s: &mut Session) -> ApiResult {
+    date_time_format(s, false, true)
 }
 
 /// The emulated system has one locale installed: English (United States).
@@ -687,6 +710,7 @@ pub static KERNEL32_MISC_EXPORTS: &[ExportDef] = &[
     export!("FindResourceExA", 4, find_resource_ex_a),
     export!("FormatMessageA", 7, format_message_a),
     export!("GetDateFormatA", 6, get_date_format_a),
+    export!("GetDateFormatW", 6, get_date_format_w),
     export!("GetFileInformationByHandle", 2, get_file_information_by_handle),
     export!("GetPrivateProfileIntA", 4, get_private_profile_int_a),
     export!("GetPrivateProfileStringA", 6, get_private_profile_string_a),
@@ -696,6 +720,7 @@ pub static KERNEL32_MISC_EXPORTS: &[ExportDef] = &[
     export!("GetProfileStringA", 5, get_profile_string_a),
     export!("GetShortPathNameA", 3, get_short_path_name_a),
     export!("GetTimeFormatA", 6, get_time_format_a),
+    export!("GetTimeFormatW", 6, get_time_format_w),
     export!("IsValidLocale", 2, is_valid_locale),
     export!("LockFile", 5, lock_file),
     export!("SetFileTime", 4, set_file_time),
