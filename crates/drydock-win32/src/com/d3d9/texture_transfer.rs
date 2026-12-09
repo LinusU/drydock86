@@ -273,7 +273,7 @@ pub(super) fn close_surface_dc(s: &mut Session, owner: u32, surface: u32) {
     }
 }
 
-fn upload_level(
+pub(super) fn upload_level(
     mem: &AddressSpace,
     renderer: &d3d9_wgpu::Device,
     resource: &TextureResource,

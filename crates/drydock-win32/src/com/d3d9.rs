@@ -5,6 +5,7 @@ mod fragment_state;
 mod surface_readback;
 mod texture_transfer;
 mod vertex_state;
+mod residency;
 
 use std::{collections::BTreeMap, ops::Range};
 
@@ -47,6 +48,8 @@ pub struct Device {
     software_vertex_processing: bool,
     clipping: u32,
     textures: BTreeMap<u32, TextureResource>,
+    texture_bindings: [Option<u32>; MAX_TEXTURE_STAGES],
+    managed_bindings_evicted: bool,
     surfaces: BTreeMap<u32, Surface>,
     color_locks: BTreeMap<u32, surface_readback::ColorLock>,
     buffers: BTreeMap<u32, Buffer>,
@@ -76,8 +79,8 @@ struct Buffer {
 }
 
 enum BufferType {
-    Vertex { buffer: VertexBuffer, fvf: u32 },
-    Index(IndexBuffer),
+    Vertex { buffer: Option<VertexBuffer>, fvf: u32 },
+    Index { buffer: Option<IndexBuffer>, format: IndexFormat },
 }
 
 #[derive(Clone)]
@@ -97,11 +100,13 @@ struct TextureResource {
     level_offsets: Vec<u32>,
     guest_bytes: u32,
     autogen_filter: u32,
+    lod: u32,
     dirty: Vec<Rect>,
 }
 
 enum TextureStorage {
     Gpu(Texture),
+    Managed { desc: TextureDesc<TextureFormat>, resident: Option<Texture> },
     SystemMemory(TextureDesc<TextureFormat>),
 }
 
@@ -109,7 +114,7 @@ impl TextureResource {
     fn desc(&self) -> TextureDesc<TextureFormat> {
         match &self.storage {
             TextureStorage::Gpu(texture) => texture.desc(),
-            TextureStorage::SystemMemory(desc) => *desc,
+            TextureStorage::Managed { desc, .. } | TextureStorage::SystemMemory(desc) => *desc,
         }
     }
 
@@ -124,6 +129,7 @@ impl TextureResource {
     fn gpu(&self) -> Option<&Texture> {
         match &self.storage {
             TextureStorage::Gpu(texture) => Some(texture),
+            TextureStorage::Managed { resident, .. } => resident.as_ref(),
             TextureStorage::SystemMemory(_) => None,
         }
     }
@@ -512,6 +518,8 @@ fn create_device(s: &mut Session) -> ApiResult {
             reset_required: false,
             auto_depth,
             textures: BTreeMap::new(),
+            texture_bindings: [None; MAX_TEXTURE_STAGES],
+            managed_bindings_evicted: false,
             surfaces: BTreeMap::new(),
             color_locks: BTreeMap::new(),
             buffers: BTreeMap::new(),
@@ -551,6 +559,8 @@ fn reset(s: &mut Session) -> ApiResult {
 
     let front = d.front.take();
     let streams = std::mem::take(&mut d.streams);
+    let textures = std::mem::take(&mut d.texture_bindings);
+    d.managed_bindings_evicted = false;
     let indices = d.index_id.take();
     d.presentation_window = presentation.window;
     d.auto_depth = d.renderer.depth_surface();
@@ -567,6 +577,9 @@ fn reset(s: &mut Session) -> ApiResult {
         reap_unbound_buffer(s, owner, Some(stream.id));
     }
     reap_unbound_buffer(s, owner, indices);
+    for id in textures.into_iter().flatten() {
+        reap_unbound_texture(s, owner, Some(id));
+    }
     free_front(s, front);
     write_presentation(s, params, presentation.color)?;
     ret(S_OK)
@@ -605,6 +618,7 @@ pub fn destroy_device(s: &mut Session, id: u32, parent: u32) {
     if let Some(d) = s.host.d3d9_devices.get(&id) {
         let mut retained = implicit_surfaces(s, d);
         retained.extend(d.buffers.keys().copied());
+        retained.extend(d.textures.keys().copied());
         for buffer in retained {
             debug_assert!(s.com_obj(buffer).is_some_and(|object| object.refs == 0));
             s.com_destroy(buffer);
@@ -644,7 +658,19 @@ pub fn destroy_texture(s: &mut Session, id: u32, device: u32) {
     {
         s.heaps.free(s.process.sys_heap, ptr);
     }
-    s.com_release(device);
+}
+
+pub(super) fn texture_is_bound(s: &Session, owner: u32, id: u32) -> bool {
+    s.host.d3d9_devices.get(&owner).is_some_and(|d| d.texture_bindings.contains(&Some(id)))
+}
+
+fn reap_unbound_texture(s: &mut Session, owner: u32, id: Option<u32>) {
+    if let Some(id) = id
+        && s.com_obj(id).is_some_and(|object| object.refs == 0)
+        && !texture_is_bound(s, owner, id)
+    {
+        s.com_destroy(id);
+    }
 }
 
 pub fn destroy_surface(s: &mut Session, id: u32, device: u32, texture: Option<u32>, implicit: bool) {
@@ -727,9 +753,17 @@ fn create_texture(s: &mut Session) -> ApiResult {
             }
         }
     };
-    let desc = match &storage {
-        TextureStorage::Gpu(texture) => texture.desc(),
-        TextureStorage::SystemMemory(desc) => *desc,
+    let (storage, desc) = match storage {
+        TextureStorage::Gpu(texture) if pool == MANAGED_POOL => {
+            let desc = texture.desc();
+            (TextureStorage::Managed { desc, resident: Some(texture) }, desc)
+        }
+        TextureStorage::Gpu(texture) => {
+            let desc = texture.desc();
+            (TextureStorage::Gpu(texture), desc)
+        }
+        TextureStorage::SystemMemory(desc) => (TextureStorage::SystemMemory(desc), desc),
+        TextureStorage::Managed { .. } => unreachable!("only GPU textures become managed at creation"),
     };
     let Some((level_offsets, guest_bytes)) = texture_transfer::mip_layout(desc, levels) else {
         return ret(E_OUTOFMEMORY);
@@ -761,6 +795,7 @@ fn create_texture(s: &mut Session) -> ApiResult {
             level_offsets,
             guest_bytes,
             autogen_filter: 2,
+            lod: 0,
             dirty,
         },
     );
@@ -984,25 +1019,48 @@ fn set_depth_surface(s: &mut Session) -> ApiResult {
 
 fn set_texture(s: &mut Session) -> ApiResult {
     let [_, index, ptr] = s.args::<3>()?;
-    if ptr == 0 {
+    let owner = s.this_obj()?;
+    if index as usize >= MAX_TEXTURE_STAGES {
         return status(device(s)?.renderer.set_texture(index, None));
     }
     let id = s.obj_of(ptr);
-    let owner = s.this_obj()?;
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
-    let Some(resource) = id.and_then(|id| d.textures.get_mut(&id)) else {
-        return ret(INVALID_CALL);
-    };
-    if resource.pool == SYSTEM_MEMORY_POOL && resource.sampling_copy.is_none() && (index as usize) < MAX_TEXTURE_STAGES {
-        match texture_transfer::create_sampling_copy(&s.mem, &d.renderer, resource)? {
+    let texture = if let Some(id) = id {
+        let Some(resource) = d.textures.get_mut(&id) else {
+            return ret(INVALID_CALL);
+        };
+        match residency::ensure_texture(&s.mem, &d.renderer, resource)? {
             ApiRet::Ret(S_OK) => (),
             failure => return Ok(failure),
         }
-    }
-    let Some(texture) = resource.gpu().or(resource.sampling_copy.as_ref()) else {
+        let Some(texture) = resource.gpu().or(resource.sampling_copy.as_ref()) else {
+            return ret(INVALID_CALL);
+        };
+        Some(texture)
+    } else if ptr == 0 {
+        None
+    } else {
         return ret(INVALID_CALL);
     };
-    status(d.renderer.set_texture(index, Some(texture)))
+    let result = d.renderer.set_texture(index, texture);
+    if result.is_ok() {
+        let previous = std::mem::replace(&mut d.texture_bindings[index as usize], id);
+        reap_unbound_texture(s, owner, previous);
+    }
+    status(result)
+}
+
+fn get_texture(s: &mut Session) -> ApiResult {
+    let [_, index, out] = s.args::<3>()?;
+    if out == 0 || index as usize >= MAX_TEXTURE_STAGES {
+        return ret(INVALID_CALL);
+    }
+    if let Some(id) = device(s)?.texture_bindings[index as usize] {
+        out_resource(s, out, id, &IDIRECT3DTEXTURE9)
+    } else {
+        s.mem.write_u32(out, 0)?;
+        ret(S_OK)
+    }
 }
 
 fn resource_get_device(s: &mut Session) -> ApiResult {
@@ -1132,14 +1190,22 @@ fn surface_type(_: &mut Session) -> ApiResult {
 fn set_texture_lod(s: &mut Session) -> ApiResult {
     let level = s.arg(1)?;
     let (owner, id) = this_texture(s)?;
-    let resource = &s.host.d3d9_devices[&owner].textures[&id];
-    ret(if resource.pool == 1 { resource.gpu().map_or(0, |texture| texture.set_lod(level)) } else { 0 })
+    let resource = s.host.d3d9_devices.get_mut(&owner).unwrap().textures.get_mut(&id).unwrap();
+    if resource.pool != MANAGED_POOL {
+        return ret(0);
+    }
+    let previous = resource.lod;
+    resource.lod = level.min(resource.level_count() - 1);
+    if let Some(texture) = resource.gpu() {
+        texture.set_lod(resource.lod);
+    }
+    ret(previous)
 }
 
 fn get_texture_lod(s: &mut Session) -> ApiResult {
     let (owner, id) = this_texture(s)?;
     let resource = &s.host.d3d9_devices[&owner].textures[&id];
-    ret(if resource.pool == 1 { resource.gpu().map_or(0, Texture::lod) } else { 0 })
+    ret(resource.lod)
 }
 
 fn level_count(s: &mut Session) -> ApiResult {
@@ -1201,7 +1267,7 @@ fn create_vertex_buffer(s: &mut Session) -> ApiResult {
         Ok(buffer) => buffer,
         Err(err) => return status(Err(err)),
     };
-    create_buffer(s, out, size, usage, pool, BufferType::Vertex { buffer, fvf })
+    create_buffer(s, out, size, usage, pool, BufferType::Vertex { buffer: Some(buffer), fvf })
 }
 
 fn create_index_buffer(s: &mut Session) -> ApiResult {
@@ -1216,7 +1282,7 @@ fn create_index_buffer(s: &mut Session) -> ApiResult {
         Ok(buffer) => buffer,
         Err(err) => return status(Err(err)),
     };
-    create_buffer(s, out, size, usage, pool, BufferType::Index(buffer))
+    create_buffer(s, out, size, usage, pool, BufferType::Index { buffer: Some(buffer), format })
 }
 
 fn buffer_creation_error(
@@ -1248,7 +1314,7 @@ fn create_buffer(s: &mut Session, out: u32, size: u32, usage: u32, pool: u32, ra
         return ret(E_OUTOFMEMORY);
     };
     let owner = s.this_obj()?;
-    let index = matches!(raw, BufferType::Index(_));
+    let index = matches!(raw, BufferType::Index { .. });
     let id = s.com_new(ComKind::D3D9Buffer { device: owner, index });
     s.com_addref(owner);
     device(s)?.buffers.insert(
@@ -1327,8 +1393,8 @@ fn buffer_lock(s: &mut Session) -> ApiResult {
     {
         return ret(INVALID_CALL);
     }
-    if let BufferType::Index(buffer) = &b.raw {
-        let element = buffer.format().element_size() as u32;
+    if let BufferType::Index { format, .. } = b.raw {
+        let element = format.element_size() as u32;
         if !offset.is_multiple_of(element) || !end.is_multiple_of(element) {
             return ret(INVALID_CALL);
         }
@@ -1351,16 +1417,17 @@ fn upload_buffer_range(
         return ret(S_OK);
     }
     let result = match &buffer.raw {
-        BufferType::Vertex { buffer: raw, .. } => {
+        BufferType::Vertex { buffer: Some(raw), .. } => {
             let start = range.start & !3;
             let end = range.end.next_multiple_of(4);
             renderer.write_vertex_buffer(raw, u64::from(start), mem.slice(buffer.guest + start, end - start)?)
         }
-        BufferType::Index(raw) => renderer.write_index_buffer(
+        BufferType::Index { buffer: Some(raw), .. } => renderer.write_index_buffer(
             raw,
             range.start,
             mem.slice(buffer.guest + range.start, range.end - range.start)?,
         ),
+        _ => return ret(S_OK),
     };
     status(result)
 }
@@ -1397,7 +1464,7 @@ fn buffer_desc(s: &mut Session) -> ApiResult {
     let b = &s.host.d3d9_devices[&owner].buffers[&id];
     let (format, kind) = match &b.raw {
         BufferType::Vertex { .. } => (100, 6), // D3DFMT_VERTEXDATA, D3DRTYPE_VERTEXBUFFER
-        BufferType::Index(buffer) => (buffer.format() as u32, 7),
+        BufferType::Index { format, .. } => (*format as u32, 7),
     };
     for (i, value) in [format, kind, b.usage, b.pool, b.size].into_iter().enumerate() {
         s.mem.write_u32(out + i as u32 * 4, value)?;
@@ -1412,11 +1479,24 @@ fn set_stream_source(s: &mut Session) -> ApiResult {
     let [_, stream, ptr, offset, stride] = s.args::<5>()?;
     let owner = s.this_obj()?;
     let id = s.obj_of(ptr);
-    let d = device(s)?;
-    let buffer = match id.and_then(|id| d.buffers.get(&id)).map(|b| &b.raw) {
-        Some(BufferType::Vertex { buffer, .. }) => Some(buffer),
-        _ if ptr == 0 => None,
-        _ => return ret(INVALID_CALL),
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    let buffer = if let Some(id) = id {
+        let Some(buffer) = d.buffers.get_mut(&id) else {
+            return ret(INVALID_CALL);
+        };
+        if !matches!(buffer.raw, BufferType::Vertex { .. }) {
+            return ret(INVALID_CALL);
+        }
+        match residency::ensure_buffer(&s.mem, &d.renderer, buffer)? {
+            ApiRet::Ret(S_OK) => (),
+            failure => return Ok(failure),
+        }
+        let BufferType::Vertex { buffer, .. } = &buffer.raw else { unreachable!() };
+        buffer.as_ref()
+    } else if ptr == 0 {
+        None
+    } else {
+        return ret(INVALID_CALL);
     };
     let result = d.renderer.set_stream_source(stream, buffer, u64::from(offset), stride);
     if result.is_ok() {
@@ -1449,11 +1529,24 @@ fn set_indices(s: &mut Session) -> ApiResult {
     let [_, ptr] = s.args::<2>()?;
     let owner = s.this_obj()?;
     let id = s.obj_of(ptr);
-    let d = device(s)?;
-    let buffer = match id.and_then(|id| d.buffers.get(&id)).map(|b| &b.raw) {
-        Some(BufferType::Index(buffer)) => Some(buffer),
-        _ if ptr == 0 => None,
-        _ => return ret(INVALID_CALL),
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    let buffer = if let Some(id) = id {
+        let Some(buffer) = d.buffers.get_mut(&id) else {
+            return ret(INVALID_CALL);
+        };
+        if !matches!(buffer.raw, BufferType::Index { .. }) {
+            return ret(INVALID_CALL);
+        }
+        match residency::ensure_buffer(&s.mem, &d.renderer, buffer)? {
+            ApiRet::Ret(S_OK) => (),
+            failure => return Ok(failure),
+        }
+        let BufferType::Index { buffer, .. } = &buffer.raw else { unreachable!() };
+        buffer.as_ref()
+    } else if ptr == 0 {
+        None
+    } else {
+        return ret(INVALID_CALL);
     };
     let result = d.renderer.set_indices(buffer);
     if result.is_ok() {
@@ -1519,6 +1612,10 @@ fn draw_primitive(s: &mut Session) -> ApiResult {
     let owner = s.this_obj()?;
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     if d.in_scene && count != 0 {
+        match residency::prepare_draw(&s.mem, d)? {
+            ApiRet::Ret(S_OK) => (),
+            failure => return Ok(failure),
+        }
         let Some(end) = kind.vertex_count(count).ok().and_then(|length| start.checked_add(length)) else {
             return ret(INVALID_CALL);
         };
@@ -1540,17 +1637,21 @@ fn draw_indexed_primitive(s: &mut Session) -> ApiResult {
     let owner = s.this_obj()?;
     let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     if d.in_scene && count != 0 {
+        match residency::prepare_draw(&s.mem, d)? {
+            ApiRet::Ret(S_OK) => (),
+            failure => return Ok(failure),
+        }
         // A declared range may extend past the actual indexed vertices.
         // Clip the upload hint and let the renderer validate actual indices.
         let first_vertex = min.saturating_add_signed(base);
         let end_vertex = end.saturating_add_signed(base);
         if let Some(buffer) = d.index_id.and_then(|id| d.buffers.get(&id))
-            && let BufferType::Index(raw) = &buffer.raw
+            && let BufferType::Index { format, .. } = buffer.raw
         {
             let Some(end_index) = kind.vertex_count(count).ok().and_then(|length| start.checked_add(length)) else {
                 return ret(INVALID_CALL);
             };
-            let element = raw.format().element_size() as u64;
+            let element = format.element_size() as u64;
             let range = u64::from(start) * element..u64::from(end_index) * element;
             match upload_mapped_range(&s.mem, &d.renderer, buffer, range)? {
                 ApiRet::Ret(S_OK) => (),
@@ -1631,7 +1732,7 @@ fn available_texture_memory(s: &mut Session) -> ApiResult {
     let back = d.renderer.back_buffer();
     let depth = d.renderer.depth_surface();
     let mut used = color_bytes(&back) + depth.as_ref().map_or(0, depth_bytes);
-    used += d.buffers.values().map(|b| u64::from(b.size)).sum::<u64>();
+    used += d.buffers.values().filter(|b| residency::buffer_is_resident(b)).map(|b| u64::from(b.size)).sum::<u64>();
     used += d
         .textures
         .values()
@@ -1886,7 +1987,13 @@ fn draw_primitive_up(s: &mut Session) -> ApiResult {
     }
     let bytes = s.mem.read_vec(ptr, len)?;
     let owner = s.this_obj()?;
-    let d = device(s)?;
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    if d.in_scene {
+        match residency::prepare_draw(&s.mem, d)? {
+            ApiRet::Ret(S_OK) => (),
+            failure => return Ok(failure),
+        }
+    }
     let previous = d.streams[0].map(|binding| binding.id);
     let r = &mut d.renderer;
     let result = (|| {
@@ -1953,7 +2060,12 @@ fn draw_indexed_primitive_up(s: &mut Session) -> ApiResult {
     }
     let indices = s.mem.read_vec(index_ptr, index_len)?;
     let vertices = s.mem.read_vec(vertex_start, vertex_len)?;
-    let renderer = &mut device(s)?.renderer;
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    match residency::prepare_draw(&s.mem, d)? {
+        ApiRet::Ret(S_OK) => (),
+        failure => return Ok(failure),
+    }
+    let renderer = &mut d.renderer;
     let result = (|| {
         let vertex_buffer = renderer.create_vertex_buffer(u64::from(vertex_len))?;
         let index_buffer = renderer.create_index_buffer(index_len, format)?;
@@ -2027,7 +2139,9 @@ fn process_vertices(s: &mut Session) -> ApiResult {
             output.extend_from_slice(&component.to_le_bytes());
         }
     }
-    if let Err(err) = d.renderer.write_vertex_buffer(buffer, u64::from(dst_offset), &output) {
+    if let Some(buffer) = buffer
+        && let Err(err) = d.renderer.write_vertex_buffer(buffer, u64::from(dst_offset), &output)
+    {
         return status(Err(err));
     }
     s.mem.write(dest.guest + dst_offset, &output)?;
@@ -2130,7 +2244,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("Release", 1, release),
         export!("TestCooperativeLevel", 1, cooperative_level),
         export!("GetAvailableTextureMem", 1, available_texture_memory),
-        export!("EvictManagedResources", 1, unsupported),
+        export!("EvictManagedResources", 1, residency::evict_managed_resources),
         export!("GetDirect3D", 2, get_d3d),
         export!("GetDeviceCaps", 2, device_caps),
         export!("GetDisplayMode", 3, unsupported),
@@ -2189,7 +2303,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("EndStateBlock", 2, unsupported),
         export!("SetClipStatus", 2, unsupported),
         export!("GetClipStatus", 2, unsupported),
-        export!("GetTexture", 3, unsupported),
+        export!("GetTexture", 3, get_texture),
         export!("SetTexture", 3, set_texture),
         export!("GetTextureStageState", 4, fragment_state::get_texture_stage_state),
         export!("SetTextureStageState", 4, fragment_state::set_texture_stage_state),

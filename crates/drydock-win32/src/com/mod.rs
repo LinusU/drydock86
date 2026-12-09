@@ -256,6 +256,7 @@ impl Session {
         };
         let owner = match o.kind {
             ComKind::D3D9Buffer { device, .. }
+            | ComKind::D3D9Texture { device }
             | ComKind::D3D9Surface { device, implicit: true, .. } if o.refs == 0 => Some(device),
             _ => None,
         };
@@ -282,6 +283,11 @@ impl Session {
             // Device bindings keep the buffer alive internally, without
             // keeping an application reference or retaining its owner.
             if !d3d9::buffer_is_bound(self, device, id) {
+                self.com_destroy(id);
+            }
+            self.com_release(device);
+        } else if let ComKind::D3D9Texture { device } = o.kind {
+            if !d3d9::texture_is_bound(self, device, id) {
                 self.com_destroy(id);
             }
             self.com_release(device);
