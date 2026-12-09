@@ -87,6 +87,7 @@ impl Gpu {
             label: Some("drydock"),
             required_features: adapter.features()
                 & (wgpu::Features::DEPTH_CLIP_CONTROL
+                    | wgpu::Features::TIMESTAMP_QUERY
                     | wgpu::Features::DEPTH32FLOAT_STENCIL8
                     | wgpu::Features::FLOAT32_FILTERABLE
                     | wgpu::Features::FLOAT32_BLENDABLE

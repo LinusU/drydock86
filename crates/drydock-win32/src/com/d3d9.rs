@@ -96,6 +96,7 @@ pub struct Device {
     shader_bindings: [Option<shader::Binding>; 2],
     fragment_state: fragment_state::State,
     queries: BTreeMap<u32, query::Query>,
+    query_generation: u64,
     state_blocks: BTreeMap<u32, state_block::StateBlock>,
 }
 
@@ -823,6 +824,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             shader_bindings: [None, None],
             fragment_state: fragment_state::State::default(),
             queries: BTreeMap::new(),
+            query_generation: 0,
             state_blocks: BTreeMap::new(),
         },
     );
@@ -868,6 +870,7 @@ fn reset(s: &mut Session) -> ApiResult {
     d.presentation_parameters = presentation.parameters;
     d.auto_depth = d.renderer.depth_surface();
     d.reset_required = false;
+    d.query_generation = d.query_generation.wrapping_add(1);
     d.clipping = 1;
     d.nvdb_states = DEFAULT_NVDB_STATES;
     d.adaptive_tess_y = 0;

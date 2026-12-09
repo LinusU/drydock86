@@ -1,4 +1,6 @@
-//! Asynchronous D3D9 event and occlusion queries.
+//! Asynchronous D3D9 GPU queries.
+
+mod timestamp;
 
 use super::*;
 use drydock_gfx::wgpu;
@@ -19,6 +21,7 @@ const S_FALSE: u32 = 1;
 pub(super) enum Query {
     Event(EventQuery),
     Occlusion(d3d9_wgpu::OcclusionQuery),
+    Timestamp(timestamp::TimestampQuery),
 }
 
 impl Query {
@@ -26,6 +29,14 @@ impl Query {
         match self {
             Self::Event(_) => EVENT,
             Self::Occlusion(_) => OCCLUSION,
+            Self::Timestamp(query) => query.kind as u32,
+        }
+    }
+
+    fn data_size(&self) -> u32 {
+        match self {
+            Self::Event(_) | Self::Occlusion(_) => DATA_SIZE,
+            Self::Timestamp(query) => query.kind.data_size(),
         }
     }
 }
@@ -50,6 +61,20 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
             Ok(query) => Query::Occlusion(query),
             Err(_) => return ret(NOT_AVAILABLE),
         },
+        10..=12 => {
+            let Some(renderer) = &s.host.renderer else {
+                return ret(DEVICE_LOST);
+            };
+            if !timestamp::TimestampQuery::supported(&renderer.gpu.device, &renderer.gpu.queue) {
+                return ret(NOT_AVAILABLE);
+            }
+            let kind = match kind {
+                10 => timestamp::Kind::Counter,
+                11 => timestamp::Kind::Disjoint,
+                _ => timestamp::Kind::Frequency,
+            };
+            Query::Timestamp(timestamp::TimestampQuery::new(kind))
+        }
         _ => return ret(NOT_AVAILABLE),
     };
     if out == 0 {
@@ -92,38 +117,26 @@ fn get_type(s: &mut Session) -> ApiResult {
     ret(s.host.d3d9_devices[&device].queries[&id].kind())
 }
 
+fn get_data_size(s: &mut Session) -> ApiResult {
+    let (device, id) = this_query(s)?;
+    ret(s.host.d3d9_devices[&device].queries[&id].data_size())
+}
+
 fn issue(s: &mut Session) -> ApiResult {
     let [_, flags] = s.args::<2>()?;
     let (device, id) = this_query(s)?;
-    let d = s.host.d3d9_devices.get_mut(&device).unwrap();
-    if let Query::Occlusion(query) = d.queries.get_mut(&id).unwrap() {
-        return match flags {
-            ISSUE_BEGIN => status(d.renderer.begin_occlusion_query(query)),
-            ISSUE_END => status(d.renderer.end_occlusion_query(query)),
-            _ => ret(INVALID_CALL),
-        };
-    }
-    if flags != ISSUE_END {
-        return ret(INVALID_CALL);
-    }
-    let Ok(renderer) = s.renderer() else {
+    let Some(renderer) = &s.host.renderer else {
         return ret(DEVICE_LOST);
     };
-    let finished = Arc::new(AtomicBool::new(false));
-    let callback = finished.clone();
-    // Seal pending queue writes so that they also precede the event.
-    let submission = renderer.gpu.queue.submit([]);
-    renderer
-        .gpu
-        .queue
-        .on_submitted_work_done(move || callback.store(true, Ordering::Release));
-    // Give each issue its own flag so an earlier callback cannot signal a reissued query.
-    s.host.d3d9_devices.get_mut(&device).unwrap().queries.insert(
-        id,
-        Query::Event(EventQuery {
-            pending: Some(PendingEvent { submission, finished }),
-        }),
-    );
+    let d = s.host.d3d9_devices.get_mut(&device).unwrap();
+    match (d.queries.get_mut(&id).unwrap(), flags) {
+        (Query::Occlusion(query), ISSUE_BEGIN) => return status(d.renderer.begin_occlusion_query(query)),
+        (Query::Occlusion(query), ISSUE_END) => return status(d.renderer.end_occlusion_query(query)),
+        (Query::Event(event), ISSUE_END) => event.pending = Some(PendingEvent::submit(&renderer.gpu.queue)),
+        (Query::Timestamp(query), ISSUE_BEGIN) => query.begin(d.query_generation),
+        (Query::Timestamp(query), ISSUE_END) => query.end(&renderer.gpu.device, &renderer.gpu.queue, d.query_generation),
+        _ => return ret(INVALID_CALL),
+    };
     ret(S_OK)
 }
 
@@ -137,53 +150,73 @@ fn get_data(s: &mut Session) -> ApiResult {
     if d.reset_required && flags == GETDATA_FLUSH {
         return ret(DEVICE_LOST);
     }
-    let value = match &d.queries[&id] {
-        Query::Event(event) => match poll_event(s, event, flags == GETDATA_FLUSH) {
-            Ok(true) => 1,
-            Ok(false) => return ret(S_FALSE),
-            Err(code) => return ret(code),
-        },
-        Query::Occlusion(query) => match d.renderer.occlusion_query_result(query, flags == GETDATA_FLUSH) {
-            Ok(Some(samples)) => samples,
+    let Some(renderer) = &s.host.renderer else {
+        return ret(DEVICE_LOST);
+    };
+    let gpu = &renderer.gpu.device;
+    let flush = flags == GETDATA_FLUSH;
+    let query = &d.queries[&id];
+    let (value, limit) = match query {
+        Query::Event(event) => {
+            if let Some(event) = &event.pending {
+                match event.ready(gpu, flush) {
+                    Ok(true) => (),
+                    Ok(false) => return ret(S_FALSE),
+                    Err(code) => return ret(code),
+                }
+            }
+            (1, DATA_SIZE)
+        }
+        Query::Occlusion(query) => match d.renderer.occlusion_query_result(query, flush) {
+            Ok(Some(samples)) if size > DATA_SIZE => (samples, 8),
+            Ok(Some(samples)) => (samples.min(u64::from(u32::MAX)), DATA_SIZE),
             Ok(None) => return ret(S_FALSE),
             Err(_) => return ret(DEVICE_LOST),
         },
+        Query::Timestamp(timestamp) => match timestamp.result(gpu, flush) {
+            Ok(Some(value)) => (value, query.data_size()),
+            Ok(None) => return ret(S_FALSE),
+            Err(code) => return ret(code),
+        },
     };
     if size != 0 {
-        if size > DATA_SIZE && matches!(d.queries[&id], Query::Occlusion(_)) {
-            s.mem.write(out, &value.to_le_bytes()[..size.min(8) as usize])?;
-        } else {
-            let value = u32::try_from(value).unwrap_or(u32::MAX);
-            s.mem.write(out, &value.to_le_bytes()[..size.min(DATA_SIZE) as usize])?;
-        }
+        s.mem.write(out, &value.to_le_bytes()[..size.min(limit) as usize])?;
     }
     ret(S_OK)
 }
 
-fn poll_event(s: &Session, query: &EventQuery, flush: bool) -> Result<bool, u32> {
-    if let Some(event) = &query.pending
-        && !event.finished.load(Ordering::Acquire)
-    {
-        let Some(renderer) = &s.host.renderer else {
-            return Err(DEVICE_LOST);
-        };
-        // Guest timers can advance much faster than the GPU in headless mode.
-        // A flush gives this submission a bounded chance to complete.
-        let poll = if flush {
-            wgpu::PollType::Wait {
-                submission_index: Some(event.submission.clone()),
-                timeout: Some(Duration::from_millis(1)),
-            }
-        } else {
-            wgpu::PollType::Poll
-        };
-        match renderer.gpu.device.poll(poll) {
-            Ok(_) | Err(wgpu::PollError::Timeout) => (),
-            Err(_) => return Err(DEVICE_LOST),
-        }
-        return Ok(event.finished.load(Ordering::Acquire));
+impl PendingEvent {
+    fn submit(queue: &wgpu::Queue) -> Self {
+        let finished = Arc::new(AtomicBool::new(false));
+        let callback = finished.clone();
+        // Seal pending queue writes so that they also precede the event.
+        let submission = queue.submit([]);
+        queue.on_submitted_work_done(move || callback.store(true, Ordering::Release));
+        Self { submission, finished }
     }
-    Ok(true)
+
+    fn ready(&self, device: &wgpu::Device, flush: bool) -> Result<bool, u32> {
+        if !self.finished.load(Ordering::Acquire) {
+            poll_submission(device, &self.submission, flush)?;
+        }
+        Ok(self.finished.load(Ordering::Acquire))
+    }
+}
+
+fn poll_submission(device: &wgpu::Device, submission: &wgpu::SubmissionIndex, flush: bool) -> Result<(), u32> {
+    // Guest timers can advance much faster than the GPU in headless mode.
+    let poll = if flush {
+        wgpu::PollType::Wait {
+            submission_index: Some(submission.clone()),
+            timeout: Some(Duration::from_millis(1)),
+        }
+    } else {
+        wgpu::PollType::Poll
+    };
+    match device.poll(poll) {
+        Ok(_) | Err(wgpu::PollError::Timeout) => Ok(()),
+        Err(_) => Err(DEVICE_LOST),
+    }
 }
 
 pub static IDIRECT3DQUERY9: IfaceDef = IfaceDef {
@@ -196,7 +229,7 @@ pub static IDIRECT3DQUERY9: IfaceDef = IfaceDef {
         export!("Release", 1, release),
         export!("GetDevice", 2, get_device),
         export!("GetType", 1, get_type),
-        export!("GetDataSize", 1, |_: &mut Session| ret(DATA_SIZE)),
+        export!("GetDataSize", 1, get_data_size),
         export!("Issue", 2, issue),
         export!("GetData", 4, get_data),
     ],
