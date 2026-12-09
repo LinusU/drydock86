@@ -34,12 +34,15 @@ const MAX_VERTEX_STREAMS: usize = 16;
 const SOFTWARE_VERTEX_PROCESSING: u32 = 0x20;
 const CLIPPING: u32 = 136;
 const CLIP_PLANE_ENABLE: u32 = 152;
+const MULTISAMPLE_MASK: u32 = 162;
 const SCISSOR_ENABLE: u32 = 174;
 const SRGB_WRITE: u32 = 194;
 
 pub struct Device {
     renderer: d3d9_wgpu::Device,
     front: Option<u32>,
+    swap_chain: Option<u32>,
+    presentation_parameters: [u32; 14],
     presentation_window: u32,
     focus_window: u32,
     creator_thread: u32,
@@ -262,6 +265,43 @@ fn check_device_type(s: &mut Session) -> ApiResult {
     ret(S_OK)
 }
 
+fn sample_count(kind: u32) -> Option<u32> {
+    match kind {
+        0 => Some(1),
+        2 | 4 | 8 | 16 => Some(kind),
+        _ => None,
+    }
+}
+
+fn check_device_multisample_type(s: &mut Session) -> ApiResult {
+    let [_, adapter, kind, format, _, samples, quality_levels] = s.args::<7>()?;
+    if adapter != 0 || kind != 1 {
+        return ret(INVALID_CALL);
+    }
+    let Some(count) = sample_count(samples) else {
+        return ret(NOT_AVAILABLE);
+    };
+    let Ok(renderer) = s.renderer() else {
+        return ret(NOT_AVAILABLE);
+    };
+    let gpu = &renderer.gpu;
+    let factory = Direct3D9::new_on_adapter(gpu.device.clone(), gpu.queue.clone(), gpu.adapter.clone());
+    let supported = if let Ok(format) = ColorFormat::try_from(format) {
+        factory.supports_color_sample_count(format, count)
+    } else if let Ok(format) = DepthFormat::try_from(format) {
+        factory.supports_depth_sample_count(format, count)
+    } else {
+        false
+    };
+    if !supported {
+        return ret(NOT_AVAILABLE);
+    }
+    if quality_levels != 0 {
+        s.mem.write_u32(quality_levels, 1)?;
+    }
+    ret(S_OK)
+}
+
 const RENDER_TARGET: u32 = 1;
 const DEPTH_STENCIL: u32 = 2;
 const TEXTURE: u32 = 3;
@@ -417,6 +457,8 @@ fn device_caps(s: &mut Session) -> ApiResult {
 struct Presentation {
     color: RenderTargetDesc,
     auto_depth: Option<DepthFormat>,
+    sample_count: u32,
+    parameters: [u32; 14],
     window: u32,
 }
 
@@ -449,7 +491,7 @@ fn read_presentation(s: &Session, params: u32, focus: u32) -> Result<Result<Pres
     const DISCARD_DEPTHSTENCIL: u32 = 2;
     if windowed == 0
         || buffers > 1
-        || samples != 0
+        || sample_count(samples).is_none()
         || quality != 0
         || swap != 1
         || flags & !DISCARD_DEPTHSTENCIL != 0
@@ -495,7 +537,15 @@ fn read_presentation(s: &Session, params: u32, focus: u32) -> Result<Result<Pres
     } else {
         None
     };
-    Ok(Ok(Presentation { color: RenderTargetDesc { width, height, format }, auto_depth, window: hwnd }))
+    p[0..4].copy_from_slice(&[width, height, format as u32, 1]);
+    p[7] = hwnd;
+    Ok(Ok(Presentation {
+        color: RenderTargetDesc { width, height, format },
+        auto_depth,
+        sample_count: sample_count(samples).unwrap(),
+        parameters: p,
+        window: hwnd,
+    }))
 }
 
 fn write_presentation(s: &mut Session, params: u32, color: RenderTargetDesc) -> Result<(), ApiError> {
@@ -524,18 +574,21 @@ fn create_device(s: &mut Session) -> ApiResult {
     let Ok(gpu) = s.renderer().map(|r| r.gpu.clone()) else {
         return ret(NOT_AVAILABLE);
     };
-    let factory = Direct3D9::new(gpu.device.clone(), gpu.queue.clone());
-    let mut device = match factory.create_device(presentation.color) {
+    let factory = Direct3D9::new_on_adapter(gpu.device.clone(), gpu.queue.clone(), gpu.adapter.clone());
+    let mut device = match factory.create_device_with_samples(presentation.color, presentation.sample_count) {
         Ok(device) => device,
         Err(err) => return status(Err(err)),
     };
     if let Some(format) = presentation.auto_depth {
         let result = device
-            .create_depth_surface(DepthSurfaceDesc {
-                width: presentation.color.width,
-                height: presentation.color.height,
-                format,
-            })
+            .create_depth_surface_with_samples(
+                DepthSurfaceDesc {
+                    width: presentation.color.width,
+                    height: presentation.color.height,
+                    format,
+                },
+                presentation.sample_count,
+            )
             .and_then(|surface| device.set_depth_surface(Some(&surface)));
         if let Err(err) = result {
             return status(Err(err));
@@ -559,6 +612,8 @@ fn create_device(s: &mut Session) -> ApiResult {
             software_vertex_processing: behavior & SOFTWARE_VERTEX_PROCESSING != 0,
             clipping: 1,
             front: None,
+            swap_chain: None,
+            presentation_parameters: presentation.parameters,
             presentation_window: presentation.window,
             focus_window: focus,
             creator_thread,
@@ -599,7 +654,9 @@ fn reset(s: &mut Session) -> ApiResult {
     }
     let retired_surfaces = implicit_surfaces(s, d);
     let d = device(s)?;
-    if let Err(err) = d.renderer.reset_back_buffer(presentation.color, presentation.auto_depth) {
+    if let Err(err) = d.renderer.reset_back_buffer_with_samples(
+        presentation.color, presentation.auto_depth, presentation.sample_count,
+    ) {
         d.reset_required = true;
         return status(Err(err));
     }
@@ -610,6 +667,7 @@ fn reset(s: &mut Session) -> ApiResult {
     d.managed_bindings_evicted = false;
     let indices = d.index_id.take();
     d.presentation_window = presentation.window;
+    d.presentation_parameters = presentation.parameters;
     d.auto_depth = d.renderer.depth_surface();
     d.reset_required = false;
     d.clipping = 1;
@@ -1011,8 +1069,14 @@ fn create_render_target(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     s.mem.write_u32(out, 0)?;
-    if samples != 0 || quality != 0 || shared != 0 {
+    let Some(count) = sample_count(samples) else {
         return ret(NOT_AVAILABLE);
+    };
+    if quality != 0 || shared != 0 {
+        return ret(NOT_AVAILABLE);
+    }
+    if lockable != 0 && count != 1 {
+        return ret(INVALID_CALL);
     }
     let Ok(format) = ColorFormat::try_from(format) else {
         return ret(NOT_AVAILABLE);
@@ -1022,12 +1086,106 @@ fn create_render_target(s: &mut Session) -> ApiResult {
     let surface = match if lockable != 0 {
         renderer.create_lockable_render_target(desc)
     } else {
-        renderer.create_render_target(desc)
+        renderer.create_render_target_with_samples(desc, count)
     } {
         Ok(surface) => surface,
         Err(err) => return status(Err(err)),
     };
     out_surface(s, out, s.this_obj()?, Surface::Color(surface))
+}
+
+fn get_swap_chain(s: &mut Session) -> ApiResult {
+    let [_, index, out] = s.args::<3>()?;
+    if out == 0 || index != 0 {
+        return ret(INVALID_CALL);
+    }
+    let owner = s.this_obj()?;
+    if let Some(id) = s.host.d3d9_devices[&owner].swap_chain {
+        return out_resource(s, out, id, &IDIRECT3DSWAPCHAIN9);
+    }
+    let id = s.com_new(ComKind::D3D9SwapChain { device: owner });
+    s.com_addref(owner);
+    if let Err(err) = s.out_iface(out, id, &IDIRECT3DSWAPCHAIN9) {
+        s.com_release(id);
+        return Err(err);
+    }
+    device(s)?.swap_chain = Some(id);
+    ret(S_OK)
+}
+
+pub fn destroy_swap_chain(s: &mut Session, id: u32, owner: u32) {
+    if let Some(device) = s.host.d3d9_devices.get_mut(&owner)
+        && device.swap_chain == Some(id)
+    {
+        device.swap_chain = None;
+    }
+    s.com_release(owner);
+}
+
+fn swap_chain_owner(s: &Session) -> Result<u32, ApiError> {
+    match s.com_obj(s.this_obj()?).map(|object| &object.kind) {
+        Some(ComKind::D3D9SwapChain { device }) => Ok(*device),
+        _ => Err(ApiError::Fatal("invalid D3D9 swap chain".into())),
+    }
+}
+
+fn swap_chain_parameters(s: &mut Session) -> ApiResult {
+    let out = s.arg(1)?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    let owner = swap_chain_owner(s)?;
+    let parameters = s.host.d3d9_devices[&owner].presentation_parameters;
+    s.mem.write(out, parameters.map(u32::to_le_bytes).as_flattened())?;
+    ret(S_OK)
+}
+
+fn swap_chain_device(s: &mut Session) -> ApiResult {
+    let out = s.arg(1)?;
+    if out == 0 {
+        return ret(INVALID_CALL);
+    }
+    let owner = swap_chain_owner(s)?;
+    out_resource(s, out, owner, &IDIRECT3DDEVICE9)
+}
+
+fn swap_chain_back_buffer(s: &mut Session) -> ApiResult {
+    let [_, index, kind, out] = s.args::<4>()?;
+    if out == 0 || index != 0 || kind != 0 {
+        return ret(INVALID_CALL);
+    }
+    let owner = swap_chain_owner(s)?;
+    let surface = s.host.d3d9_devices[&owner].renderer.back_buffer();
+    out_surface(s, out, owner, Surface::Color(surface))
+}
+
+fn swap_chain_display_mode(s: &mut Session) -> ApiResult {
+    let out = s.arg(1)?;
+    write_display_mode(s, out, s.user.mode)
+}
+
+fn swap_chain_present(s: &mut Session) -> ApiResult {
+    let [_, src, dst, window, dirty, flags] = s.args::<6>()?;
+    if src != 0 || dst != 0 || window != 0 || dirty != 0 || flags != 0 {
+        return ret(NOT_AVAILABLE);
+    }
+    let owner = swap_chain_owner(s)?;
+    present_device(s, owner)
+}
+
+fn swap_chain_front_buffer_data(s: &mut Session) -> ApiResult {
+    let out = s.arg(1)?;
+    let owner = swap_chain_owner(s)?;
+    surface_readback::front_buffer_data(s, owner, out)
+}
+
+fn get_front_buffer_data(s: &mut Session) -> ApiResult {
+    let [_, chain, out] = s.args::<3>()?;
+    if chain != 0 {
+        return ret(INVALID_CALL);
+    }
+    let owner = s.this_obj()?;
+    surface_readback::front_buffer_data(s, owner, out)
 }
 
 fn get_back_buffer(s: &mut Session) -> ApiResult {
@@ -1064,7 +1222,10 @@ fn create_depth_surface(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     s.mem.write_u32(out, 0)?;
-    if samples != 0 || quality != 0 || shared != 0 {
+    let Some(count) = sample_count(samples) else {
+        return ret(NOT_AVAILABLE);
+    };
+    if (count != 1 && quality != 0) || shared != 0 {
         return ret(NOT_AVAILABLE);
     }
     let Ok(format) = DepthFormat::try_from(format) else {
@@ -1074,7 +1235,7 @@ fn create_depth_surface(s: &mut Session) -> ApiResult {
         return ret(INVALID_CALL);
     }
     let desc = DepthSurfaceDesc { width, height, format };
-    let surface = match device(s)?.renderer.create_depth_surface(desc) {
+    let surface = match device(s)?.renderer.create_depth_surface_with_samples(desc, count) {
         Ok(surface) => surface,
         Err(err) => return status(Err(err)),
     };
@@ -1166,11 +1327,11 @@ fn resource_get_device(s: &mut Session) -> ApiResult {
     out_resource(s, out, *device, &IDIRECT3DDEVICE9)
 }
 
-fn surface_desc(s: &mut Session, out: u32, format: u32, usage: u32, pool: u32, width: u32, height: u32) -> ApiResult {
+fn surface_desc(s: &mut Session, out: u32, format: u32, usage: u32, pool: u32, width: u32, height: u32, samples: u32) -> ApiResult {
     if out == 0 {
         return ret(INVALID_CALL);
     }
-    for (i, value) in [format, SURFACE, usage, pool, 0, 0, width, height]
+    for (i, value) in [format, SURFACE, usage, pool, if samples == 1 { 0 } else { samples }, 0, width, height]
         .into_iter()
         .enumerate()
     {
@@ -1191,7 +1352,7 @@ fn write_texture_desc(s: &mut Session, owner: u32, id: u32, level: u32, out: u32
         return ret(INVALID_CALL);
     }
     let desc = t.desc().mip_level(level);
-    surface_desc(s, out, desc.format as u32, t.usage, t.pool, desc.width, desc.height)
+    surface_desc(s, out, desc.format as u32, t.usage, t.pool, desc.width, desc.height, 1)
 }
 
 fn get_surface_desc(s: &mut Session) -> ApiResult {
@@ -1204,19 +1365,19 @@ fn get_surface_desc(s: &mut Session) -> ApiResult {
     let Some(surface) = s.host.d3d9_devices.get(&owner).and_then(|d| d.surfaces.get(&id)) else {
         return Err(ApiError::Fatal("missing host D3D9 surface".into()));
     };
-    let (format, usage, width, height) = match surface {
+    let (format, usage, width, height, samples) = match surface {
         Surface::Color(surface) => {
             let desc = surface.desc();
-            (desc.format as u32, RENDER_TARGET, desc.width, desc.height)
+            (desc.format as u32, RENDER_TARGET, desc.width, desc.height, surface.sample_count())
         }
         Surface::Depth(surface) => {
             let desc = surface.desc();
-            (desc.format as u32, DEPTH_STENCIL, desc.width, desc.height)
+            (desc.format as u32, DEPTH_STENCIL, desc.width, desc.height, surface.sample_count())
         }
         Surface::TextureLevel(texture, level) => return write_texture_desc(s, owner, *texture, *level, out),
         Surface::PlanarYuv(surface) => {
             let desc = surface.desc;
-            return surface_desc(s, out, desc.format as u32, 0, surface.pool, desc.width, desc.height);
+            return surface_desc(s, out, desc.format as u32, 0, surface.pool, desc.width, desc.height, 1);
         }
         Surface::Plain(surface) => {
             let desc = surface.desc;
@@ -1228,10 +1389,11 @@ fn get_surface_desc(s: &mut Session) -> ApiResult {
                 surface.pool,
                 desc.width,
                 desc.height,
+                1,
             );
         }
     };
-    surface_desc(s, out, format, usage, 0, width, height)
+    surface_desc(s, out, format, usage, 0, width, height, samples)
 }
 
 const RESOURCE_IID: Guid = guid("05eec05d-8f7d-4362-b999-d1baf357c704");
@@ -2081,6 +2243,7 @@ fn set_render_state(s: &mut Session) -> ApiResult {
             d.clipping = value;
         }
         (CLIP_PLANE_ENABLE, _) => return status(r.set_clip_plane_mask(value)),
+        (MULTISAMPLE_MASK, _) => r.set_sample_mask(value),
         (SCISSOR_ENABLE, _) => r.set_scissor_enable(value != 0),
         (SRGB_WRITE, _) => r.set_srgb_write(value != 0),
         (137, _) => r.set_lighting(value != 0),
@@ -2291,7 +2454,12 @@ fn present(s: &mut Session) -> ApiResult {
     if src != 0 || dst != 0 || window != 0 || dirty != 0 {
         return ret(NOT_AVAILABLE);
     }
-    let d = device(s)?;
+    let owner = s.this_obj()?;
+    present_device(s, owner)
+}
+
+fn present_device(s: &mut Session, owner: u32) -> ApiResult {
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
     if d.in_scene {
         return ret(INVALID_CALL);
     }
@@ -2310,7 +2478,7 @@ fn present(s: &mut Session) -> ApiResult {
             let Ok(front) = s.alloc_surface(desc.width, desc.height, Fmt::Xrgb8888, false, 0) else {
                 return ret(super::E_OUTOFMEMORY);
             };
-            device(s)?.front = Some(front);
+            s.host.d3d9_devices.get_mut(&owner).unwrap().front = Some(front);
             front
         }
     };
@@ -2358,12 +2526,30 @@ pub static IDIRECT3D9: IfaceDef = IfaceDef {
         export!("GetAdapterDisplayMode", 3, adapter_display_mode),
         export!("CheckDeviceType", 6, check_device_type),
         export!("CheckDeviceFormat", 7, check_device_format),
-        export!("CheckDeviceMultiSampleType", 7, unsupported),
+        export!("CheckDeviceMultiSampleType", 7, check_device_multisample_type),
         export!("CheckDepthStencilMatch", 6, check_depth_stencil_match),
         export!("CheckDeviceFormatConversion", 5, check_device_format_conversion),
         export!("GetDeviceCaps", 4, adapter_caps),
         unhandled!("GetAdapterMonitor", 2),
         export!("CreateDevice", 7, create_device),
+    ],
+};
+
+pub static IDIRECT3DSWAPCHAIN9: IfaceDef = IfaceDef {
+    name: "IDirect3DSwapChain9",
+    iid: guid("794950f2-adfc-458a-905e-10a10b0b503b"),
+    module: "D3D9.DLL",
+    methods: &[
+        export!("QueryInterface", 3, query_interface),
+        export!("AddRef", 1, add_ref),
+        export!("Release", 1, release),
+        export!("Present", 6, swap_chain_present),
+        export!("GetFrontBufferData", 2, swap_chain_front_buffer_data),
+        export!("GetBackBuffer", 4, swap_chain_back_buffer),
+        export!("GetRasterStatus", 2, unsupported),
+        export!("GetDisplayMode", 2, swap_chain_display_mode),
+        export!("GetDevice", 2, swap_chain_device),
+        export!("GetPresentParameters", 2, swap_chain_parameters),
     ],
 };
 
@@ -2386,8 +2572,8 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         unhandled!("SetCursorPosition", 4),
         unhandled!("ShowCursor", 2),
         export!("CreateAdditionalSwapChain", 3, unsupported),
-        export!("GetSwapChain", 3, unsupported),
-        unhandled!("GetNumberOfSwapChains", 1),
+        export!("GetSwapChain", 3, get_swap_chain),
+        export!("GetNumberOfSwapChains", 1, |_: &mut Session| ret(1)),
         export!("Reset", 2, reset),
         export!("Present", 5, present),
         export!("GetBackBuffer", 5, get_back_buffer),
@@ -2405,7 +2591,7 @@ pub static IDIRECT3DDEVICE9: IfaceDef = IfaceDef {
         export!("UpdateSurface", 5, texture_transfer::update_surface),
         export!("UpdateTexture", 3, texture_transfer::update_texture),
         export!("GetRenderTargetData", 3, surface_readback::get_render_target_data),
-        export!("GetFrontBufferData", 3, unsupported),
+        export!("GetFrontBufferData", 3, get_front_buffer_data),
         export!("StretchRect", 6, texture_transfer::stretch_rect),
         export!("ColorFill", 4, surface_readback::color_fill),
         export!("CreateOffscreenPlainSurface", 7, surface_readback::create),

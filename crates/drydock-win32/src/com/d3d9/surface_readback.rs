@@ -275,6 +275,55 @@ pub(super) fn color_fill(s: &mut Session) -> ApiResult {
     }
 }
 
+struct ReadbackDestination {
+    desc: TextureDesc<TextureFormat>,
+    guest: u32,
+    texture: Option<(u32, u32)>,
+}
+
+fn readback_destination(d: &Device, destination: u32) -> Option<ReadbackDestination> {
+    let (desc, guest, texture) = match d.surfaces.get(&destination) {
+        Some(Surface::Plain(surface)) if surface.pool == SYSTEM_MEMORY_POOL && !surface.locked => {
+            (surface.desc, surface.guest, None)
+        }
+        Some(Surface::TextureLevel(texture, level)) => {
+            let resource = &d.textures[texture];
+            let TextureStorage::SystemMemory(desc) = resource.storage else {
+                return None;
+            };
+            if resource.pool != SYSTEM_MEMORY_POOL || resource.locks.contains_key(level) {
+                return None;
+            }
+            (desc.mip_level(*level), resource.guest_level(*level)?, Some((*texture, *level)))
+        }
+        _ => return None,
+    };
+    Some(ReadbackDestination { desc, guest, texture })
+}
+
+pub(super) fn front_buffer_data(s: &mut Session, owner: u32, out: u32) -> ApiResult {
+    let Some(destination) = s.obj_of(out) else {
+        return ret(INVALID_CALL);
+    };
+    let d = &s.host.d3d9_devices[&owner];
+    let (Some(front), Some(destination)) = (d.front, readback_destination(d, destination)) else {
+        return ret(INVALID_CALL);
+    };
+    let front = &s.display.surfaces[&front];
+    let desc = destination.desc;
+    if (desc.width, desc.height) != (front.w, front.h)
+        || !matches!(desc.format, TextureFormat::A8R8G8B8 | TextureFormat::X8R8G8B8)
+    {
+        return ret(INVALID_CALL);
+    }
+    let row = front.w * 4;
+    let mut bytes = Vec::with_capacity((row * front.h) as usize);
+    for y in 0..front.h {
+        bytes.extend_from_slice(s.mem.slice(front.row_addr(y), row)?);
+    }
+    store_readback(s, owner, destination, &bytes)
+}
+
 pub(super) fn get_render_target_data(s: &mut Session) -> ApiResult {
     let [_, source, destination] = s.args::<3>()?;
     let (Some(source), Some(destination)) = (s.obj_of(source), s.obj_of(destination)) else {
@@ -285,25 +334,13 @@ pub(super) fn get_render_target_data(s: &mut Session) -> ApiResult {
     let Some(Surface::Color(target)) = d.surfaces.get(&source) else {
         return ret(INVALID_CALL);
     };
-    if d.target_locks.contains_key(&source) {
+    if target.sample_count() != 1 || d.target_locks.contains_key(&source) {
         return ret(INVALID_CALL);
     }
-    let (desc, guest, texture) = match d.surfaces.get(&destination) {
-        Some(Surface::Plain(surface)) if surface.pool == SYSTEM_MEMORY_POOL && !surface.locked => {
-            (surface.desc, surface.guest, None)
-        }
-        Some(Surface::TextureLevel(texture, level)) => {
-            let resource = &d.textures[texture];
-            let TextureStorage::SystemMemory(desc) = resource.storage else {
-                return ret(INVALID_CALL);
-            };
-            if resource.pool != SYSTEM_MEMORY_POOL || resource.locks.contains_key(level) {
-                return ret(INVALID_CALL);
-            }
-            (desc.mip_level(*level), resource.guest_level(*level).unwrap(), Some((*texture, *level)))
-        }
-        _ => return ret(INVALID_CALL),
+    let Some(destination) = readback_destination(d, destination) else {
+        return ret(INVALID_CALL);
     };
+    let desc = destination.desc;
     let source_desc = target.desc();
     if (source_desc.width, source_desc.height, source_desc.format as u32)
         != (desc.width, desc.height, desc.format as u32)
@@ -314,7 +351,12 @@ pub(super) fn get_render_target_data(s: &mut Session) -> ApiResult {
         Ok(data) => data,
         Err(err) => return status(Err(err)),
     };
-    s.mem.write(guest, &data)?;
+    store_readback(s, owner, destination, &data)
+}
+
+fn store_readback(s: &mut Session, owner: u32, destination: ReadbackDestination, data: &[u8]) -> ApiResult {
+    let ReadbackDestination { desc, guest, texture } = destination;
+    s.mem.write(guest, data)?;
     if let Some((texture, level)) = texture {
         let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
         let resource = d.textures.get_mut(&texture).unwrap();

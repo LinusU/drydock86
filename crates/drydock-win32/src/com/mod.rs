@@ -151,6 +151,9 @@ pub enum ComKind {
         elements: Vec<[u8; 8]>,
         fvf: u32,
     },
+    D3D9SwapChain {
+        device: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +316,7 @@ impl Session {
         }
         match o.kind {
             ComKind::D3D9Device { parent } => d3d9::destroy_device(self, id, parent),
+            ComKind::D3D9SwapChain { device } => d3d9::destroy_swap_chain(self, id, device),
             ComKind::D3D9Texture { device } => d3d9::destroy_texture(self, id, device),
             ComKind::D3D9Surface { device, texture, implicit } => d3d9::destroy_surface(self, id, device, texture, implicit),
             ComKind::D3D9Buffer { device, .. } => d3d9::destroy_buffer(self, id, device),
@@ -430,6 +434,7 @@ fn supported(kind: &ComKind) -> Vec<&'static IfaceDef> {
     match kind {
         ComKind::D3D9 => vec![&d3d9::IDIRECT3D9],
         ComKind::D3D9Device { .. } => vec![&d3d9::IDIRECT3DDEVICE9],
+        ComKind::D3D9SwapChain { .. } => vec![&d3d9::IDIRECT3DSWAPCHAIN9],
         ComKind::D3D9Texture { .. } => vec![&d3d9::IDIRECT3DTEXTURE9],
         ComKind::D3D9Surface { .. } => vec![&d3d9::IDIRECT3DSURFACE9],
         ComKind::D3D9Buffer { index, .. } => vec![d3d9::buffer_interface(*index)],

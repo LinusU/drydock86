@@ -88,7 +88,8 @@ impl Gpu {
             required_features: adapter.features()
                 & (wgpu::Features::DEPTH_CLIP_CONTROL
                     | wgpu::Features::FLOAT32_FILTERABLE
-                    | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+                    | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+                    | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
             required_limits: wgpu::Limits::default(),
             ..Default::default()
         }))
