@@ -677,7 +677,7 @@ fn read_presentation(s: &Session, params: u32, focus: u32) -> Result<Result<Pres
         let Ok(format) = DepthFormat::try_from(depth_format) else {
             return Ok(Err(NOT_AVAILABLE));
         };
-        if format == DepthFormat::D16Lockable && flags & DISCARD_DEPTHSTENCIL != 0 {
+        if format.lockable_bytes().is_some() && flags & DISCARD_DEPTHSTENCIL != 0 {
             return Ok(Err(INVALID_CALL));
         }
         Some(format)
@@ -1444,7 +1444,7 @@ fn create_depth_surface(s: &mut Session) -> ApiResult {
     let Ok(format) = DepthFormat::try_from(format) else {
         return ret(NOT_AVAILABLE);
     };
-    if format == DepthFormat::D16Lockable && discard != 0 {
+    if format.lockable_bytes().is_some() && discard != 0 {
         return ret(INVALID_CALL);
     }
     let desc = DepthSurfaceDesc { width, height, format };

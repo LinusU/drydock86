@@ -181,9 +181,12 @@ fn lock_target(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, flags:
             let desc = color_desc(target);
             (desc.width, desc.height, desc.format.bytes_per_block())
         }
-        Some(Surface::Depth(target)) if target.desc().format == DepthFormat::D16Lockable => {
+        Some(Surface::Depth(target)) => {
             let desc = target.desc();
-            (desc.width, desc.height, 2)
+            let Some(bytes) = desc.format.lockable_bytes() else {
+                return ret(INVALID_CALL);
+            };
+            (desc.width, desc.height, bytes)
         }
         _ => return ret(INVALID_CALL),
     };
@@ -196,7 +199,7 @@ fn lock_target(s: &mut Session, owner: u32, id: u32, out: u32, rect: u32, flags:
     };
     let data = match surface.unwrap() {
         Surface::Color(target) => d.renderer.read_render_target_raw(target),
-        Surface::Depth(target) => d.renderer.read_depth16(target),
+        Surface::Depth(target) => d.renderer.read_locked_depth(target),
         _ => unreachable!("only color and depth targets can reach this lock"),
     };
     let data = match data {
@@ -227,7 +230,7 @@ fn unlock_target(s: &mut Session, owner: u32, id: u32) -> ApiResult {
         let data = s.mem.slice(lock.guest + lock.offset, lock.size - lock.offset)?;
         let result = match target {
             Surface::Color(target) => d.renderer.write_locked_target_raw(target, lock.rect, lock.pitch, data),
-            Surface::Depth(target) => d.renderer.write_depth16(target, lock.rect, lock.pitch, data),
+            Surface::Depth(target) => d.renderer.write_locked_depth(target, lock.rect, lock.pitch, data),
             _ => return ret(INVALID_CALL),
         };
         if let Err(err) = result {
