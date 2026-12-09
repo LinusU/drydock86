@@ -311,7 +311,7 @@ fn check_device_format_conversion(s: &mut Session) -> ApiResult {
     };
     use TextureFormat::*;
     let supported = matches!((source, destination),
-        (A8R8G8B8 | X8R8G8B8 | R5G6B5 | Yuy2, A8R8G8B8 | X8R8G8B8) | (Yuy2, R5G6B5)
+        (A8R8G8B8 | X8R8G8B8 | R5G6B5 | Yuy2 | Uyvy, A8R8G8B8 | X8R8G8B8) | (Yuy2 | Uyvy, R5G6B5)
     );
     ret(if supported { S_OK } else { NOT_AVAILABLE })
 }

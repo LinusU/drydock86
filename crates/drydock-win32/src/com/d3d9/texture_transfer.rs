@@ -685,14 +685,16 @@ pub(super) fn stretch_rect(s: &mut Session) -> ApiResult {
         if source_desc.format == dest_desc.format {
             return copy_plain_rect(&mut s.mem, source_guest, &src_layout, src, dest_guest, &dst_layout, dst);
         }
-        if source_desc.format != TextureFormat::Yuy2 || dest_desc.format != TextureFormat::R5G6B5 {
+        if !matches!(source_desc.format, TextureFormat::Yuy2 | TextureFormat::Uyvy)
+            || dest_desc.format != TextureFormat::R5G6B5
+        {
             return ret(INVALID_CALL);
         }
         let width = (src.right - src.left) as u32;
         let height = (src.bottom - src.top) as u32;
         let offset = src_layout.offset(src.left, src.top);
         let data = s.mem.slice(source_guest + offset, src_layout.size().unwrap() - offset)?;
-        let decoded = match d3d9_wgpu::decode_yuy2_bgra(width, height, src_layout.pitch, data) {
+        let decoded = match d3d9_wgpu::decode_packed_yuv_bgra(source_desc.format, width, height, src_layout.pitch, data) {
             Ok(decoded) => decoded,
             Err(err) => return status(Err(err)),
         };

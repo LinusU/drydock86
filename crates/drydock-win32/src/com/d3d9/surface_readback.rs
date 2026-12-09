@@ -33,7 +33,7 @@ fn color_desc(target: &RenderTarget) -> TextureDesc<TextureFormat> {
 pub(super) fn plain_format(format: u32) -> Option<TextureFormat> {
     let format = TextureFormat::try_from(format).ok()?;
     matches!(format, TextureFormat::A8R8G8B8 | TextureFormat::X8R8G8B8
-        | TextureFormat::A32B32G32R32F | TextureFormat::R5G6B5 | TextureFormat::Yuy2).then_some(format)
+        | TextureFormat::A32B32G32R32F | TextureFormat::R5G6B5 | TextureFormat::Yuy2 | TextureFormat::Uyvy).then_some(format)
 }
 
 pub(super) fn create(s: &mut Session) -> ApiResult {
@@ -51,7 +51,7 @@ pub(super) fn create(s: &mut Session) -> ApiResult {
     let Some(format) = plain_format(format) else {
         return ret(NOT_AVAILABLE);
     };
-    if format == TextureFormat::Yuy2 && !width.is_multiple_of(2) {
+    if matches!(format, TextureFormat::Yuy2 | TextureFormat::Uyvy) && !width.is_multiple_of(2) {
         return ret(INVALID_CALL);
     }
     let desc = TextureDesc { width, height, format };
@@ -193,7 +193,7 @@ pub(super) fn color_fill(s: &mut Session) -> ApiResult {
                     let [_, red, green, blue] = color.to_be_bytes();
                     texture_transfer::rgb565(red, green, blue).to_le_bytes().repeat(width)
                 }
-                TextureFormat::Yuy2 => return ret(INVALID_CALL),
+                TextureFormat::Yuy2 | TextureFormat::Uyvy => return ret(INVALID_CALL),
                 TextureFormat::X8R8G8B8 => (color | 0xff00_0000).to_le_bytes().repeat(width),
                 _ => color.to_le_bytes().repeat(width),
             };
