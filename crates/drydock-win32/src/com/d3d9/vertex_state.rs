@@ -146,6 +146,7 @@ pub(super) fn set_render_state(
                 _ => lighting.sources.emissive = source,
             }
         }
+        151 => return Some(renderer.set_vertex_blend_weights(value)),
         _ => return None,
     }
     renderer.set_lighting_state(lighting);
@@ -164,6 +165,7 @@ pub(super) fn render_state(renderer: &d3d9_wgpu::Device, state: u32) -> Option<u
         146 => Some(lighting.sources.specular as u32),
         147 => Some(lighting.sources.ambient as u32),
         148 => Some(lighting.sources.emissive as u32),
+        151 => Some(renderer.vertex_blend_weights()),
         _ => None,
     }
 }

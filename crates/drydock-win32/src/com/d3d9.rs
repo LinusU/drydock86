@@ -506,6 +506,9 @@ fn write_caps(s: &mut Session, out: u32) -> ApiResult {
             caps[18] = caps[16]; // VolumeTextureFilterCaps
             caps[20] = caps[19]; // VolumeTextureAddressCaps
         }
+        if limits.max_vertex_attributes >= (MAX_TEXTURE_STAGES + 5) as u32 {
+            caps[42] = 4; // MaxVertexBlendMatrices
+        }
         caps[26] = texture_size; // MaxTextureAspectRatio
         // Conservative bounds based on the capacity of an unindexed XYZ triangle list.
         caps[45] = (buffer_size / (3 * xyz_stride)) as u32; // MaxPrimitiveCount
@@ -2387,6 +2390,9 @@ fn set_transform(s: &mut Session) -> ApiResult {
         3 => Some(Transform::Projection),
         16..=23 => None,
         256 => Some(Transform::World),
+        257 => Some(Transform::World1),
+        258 => Some(Transform::World2),
+        259 => Some(Transform::World3),
         _ => return ret(NOT_AVAILABLE),
     };
     if ptr == 0 {
