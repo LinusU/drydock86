@@ -22,7 +22,7 @@ use drydock_core::mem::AddressSpace;
 use d3d9_wgpu::{
     Color, ColorFormat, CompareFunc, CullMode, DepthFormat, DepthSurface, DepthSurfaceDesc, Direct3D9, Fvf,
     IndexBuffer, IndexFormat, Matrix, PlanarYuvFormat, PrimitiveType, Rect, RenderTarget, RenderTargetDesc, Texture, TextureDesc, TextureFormat,
-    Transform, VertexBuffer, Viewport, MAX_RENDER_TARGETS, MAX_SHADER_SAMPLERS, MAX_TEXTURE_SAMPLERS, MAX_TEXTURE_STAGES,
+    Transform, VertexBuffer, Viewport, MAX_BACK_BUFFERS, MAX_RENDER_TARGETS, MAX_SHADER_SAMPLERS, MAX_TEXTURE_SAMPLERS, MAX_TEXTURE_STAGES,
     MAX_VERTEX_TEXTURE_SAMPLERS,
 };
 
@@ -55,6 +55,7 @@ const SRGB_WRITE: u32 = 194;
 pub struct Device {
     renderer: d3d9_wgpu::Device,
     front: Option<u32>,
+    saved_display_mode: Option<user32::DisplayMode>,
     swap_chain: Option<u32>,
     presentation_parameters: [u32; 14],
     presentation_window: u32,
@@ -314,7 +315,10 @@ fn check_device_type(s: &mut Session) -> ApiResult {
     if adapter != 0 || kind != 1 {
         return ret(INVALID_CALL);
     }
-    if windowed == 0 || display_format(display).is_none() || (back != 0 && display_format(back).is_none()) {
+    if display_format(display).is_none()
+        || (back == 0 && windowed == 0)
+        || (back != 0 && display_format(back).is_none())
+    {
         return ret(NOT_AVAILABLE);
     }
     ret(S_OK)
@@ -557,6 +561,8 @@ fn device_caps(s: &mut Session) -> ApiResult {
 
 struct Presentation {
     color: RenderTargetDesc,
+    fullscreen_mode: Option<user32::DisplayMode>,
+    lockable: bool,
     auto_depth: Option<DepthFormat>,
     sample_count: u32,
     parameters: [u32; 14],
@@ -589,18 +595,35 @@ fn read_presentation(s: &Session, params: u32, focus: u32) -> Result<Result<Pres
     ] = p;
     // DISCARD_DEPTHSTENCIL makes contents undefined after presenting or switching
     // depth surfaces. Keeping the GPU allocation and its contents is permitted.
+    const LOCKABLE_BACKBUFFER: u32 = 1;
     const DISCARD_DEPTHSTENCIL: u32 = 2;
-    if windowed == 0
-        || buffers > 1
+    let lockable = flags & LOCKABLE_BACKBUFFER != 0;
+    if buffers > MAX_BACK_BUFFERS
         || sample_count(samples).is_none()
         || quality != 0
         || swap != 1
-        || flags & !DISCARD_DEPTHSTENCIL != 0
-        || refresh != 0
+        || flags & !(DISCARD_DEPTHSTENCIL | LOCKABLE_BACKBUFFER) != 0
+        || (windowed != 0 && refresh != 0)
         || !matches!(interval, 0 | 0x8000_0000)
     {
         return Ok(Err(NOT_AVAILABLE));
     }
+    if lockable && samples != 0 {
+        return Ok(Err(INVALID_CALL));
+    }
+    let fullscreen_mode = if windowed == 0 {
+        if width == 0 || height == 0 || format == 0 || focus == 0 || s.window(focus).is_none() {
+            return Ok(Err(INVALID_CALL));
+        }
+        let Some(mode) = adapter_modes(s, 0, ColorFormat::X8R8G8B8 as u32).into_iter().find(|mode| {
+            mode.width == width && mode.height == height && (refresh == 0 || refresh == mode.refresh)
+        }) else {
+            return Ok(Err(NOT_AVAILABLE));
+        };
+        Some(mode)
+    } else {
+        None
+    };
     let hwnd = match (hwnd, focus) {
         (0, 0) => HWND_DESKTOP,
         (0, focus) => focus,
@@ -638,10 +661,12 @@ fn read_presentation(s: &Session, params: u32, focus: u32) -> Result<Result<Pres
     } else {
         None
     };
-    p[0..4].copy_from_slice(&[width, height, format as u32, 1]);
+    p[0..4].copy_from_slice(&[width, height, format as u32, buffers.max(1)]);
     p[7] = hwnd;
     Ok(Ok(Presentation {
         color: RenderTargetDesc { width, height, format },
+        fullscreen_mode,
+        lockable,
         auto_depth,
         sample_count: sample_count(samples).unwrap(),
         parameters: p,
@@ -649,11 +674,27 @@ fn read_presentation(s: &Session, params: u32, focus: u32) -> Result<Result<Pres
     }))
 }
 
-fn write_presentation(s: &mut Session, params: u32, color: RenderTargetDesc) -> Result<(), ApiError> {
-    for (i, value) in [color.width, color.height, color.format as u32, 1].into_iter().enumerate() {
+fn write_presentation(s: &mut Session, params: u32, presentation: &Presentation) -> Result<(), ApiError> {
+    for (i, &value) in presentation.parameters[..4].iter().enumerate() {
         s.mem.write_u32(params + i as u32 * 4, value)?;
     }
     Ok(())
+}
+
+fn fullscreen_available(s: &Session, owner: Option<u32>) -> bool {
+    !s.host.d3d9_devices.iter().any(|(&id, device)| {
+        Some(id) != owner && device.saved_display_mode.is_some()
+    })
+}
+
+fn update_fullscreen_mode(s: &mut Session, owner: u32, mode: Option<user32::DisplayMode>) {
+    let saved = &mut s.host.d3d9_devices.get_mut(&owner).unwrap().saved_display_mode;
+    if let Some(mode) = mode {
+        saved.get_or_insert(s.user.mode);
+        s.user.mode = mode;
+    } else if let Some(previous) = saved.take() {
+        s.user.mode = previous;
+    }
 }
 
 fn create_device(s: &mut Session) -> ApiResult {
@@ -672,11 +713,16 @@ fn create_device(s: &mut Session) -> ApiResult {
         Ok(presentation) => presentation,
         Err(hr) => return ret(hr),
     };
+    if presentation.fullscreen_mode.is_some() && !fullscreen_available(s, None) {
+        return ret(NOT_AVAILABLE);
+    }
     let Ok(gpu) = s.renderer().map(|r| r.gpu.clone()) else {
         return ret(NOT_AVAILABLE);
     };
     let factory = Direct3D9::new_on_adapter(gpu.device.clone(), gpu.queue.clone(), gpu.adapter.clone());
-    let mut device = match factory.create_device_with_samples(presentation.color, presentation.sample_count) {
+    let mut device = match factory.create_device_with_back_buffers(
+        presentation.color, presentation.sample_count, presentation.parameters[3], presentation.lockable,
+    ) {
         Ok(device) => device,
         Err(err) => return status(Err(err)),
     };
@@ -715,6 +761,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             point_size: 1.0f32.to_bits(),
             nvdb_states: DEFAULT_NVDB_STATES,
             front: None,
+            saved_display_mode: None,
             swap_chain: None,
             presentation_parameters: presentation.parameters,
             presentation_window: presentation.window,
@@ -737,7 +784,8 @@ fn create_device(s: &mut Session) -> ApiResult {
             event_queries: BTreeMap::new(),
         },
     );
-    write_presentation(s, params, presentation.color)?;
+    update_fullscreen_mode(s, id, presentation.fullscreen_mode);
+    write_presentation(s, params, &presentation)?;
     ret(S_OK)
 }
 
@@ -752,14 +800,18 @@ fn reset(s: &mut Session) -> ApiResult {
         Ok(presentation) => presentation,
         Err(hr) => return ret(hr),
     };
+    if presentation.fullscreen_mode.is_some() && !fullscreen_available(s, Some(owner)) {
+        return ret(NOT_AVAILABLE);
+    }
     if has_default_pool_references(s, d) {
         device(s)?.reset_required = true;
         return ret(INVALID_CALL);
     }
     let retired_surfaces = implicit_surfaces(s, d);
     let d = device(s)?;
-    if let Err(err) = d.renderer.reset_back_buffer_with_samples(
+    if let Err(err) = d.renderer.reset_back_buffers(
         presentation.color, presentation.auto_depth, presentation.sample_count,
+        presentation.parameters[3], presentation.lockable,
     ) {
         d.reset_required = true;
         return status(Err(err));
@@ -792,7 +844,8 @@ fn reset(s: &mut Session) -> ApiResult {
         reap_unbound_texture(s, owner, Some(id));
     }
     free_front(s, front);
-    write_presentation(s, params, presentation.color)?;
+    update_fullscreen_mode(s, owner, presentation.fullscreen_mode);
+    write_presentation(s, params, &presentation)?;
     ret(S_OK)
 }
 
@@ -836,8 +889,12 @@ pub fn destroy_device(s: &mut Session, id: u32, parent: u32) {
             s.com_destroy(buffer);
         }
     }
-    let front = s.host.d3d9_devices.remove(&id).and_then(|d| d.front);
-    free_front(s, front);
+    if let Some(device) = s.host.d3d9_devices.remove(&id) {
+        if let Some(mode) = device.saved_display_mode {
+            s.user.mode = mode;
+        }
+        free_front(s, device.front);
+    }
     s.com_release(parent);
 }
 
@@ -851,7 +908,7 @@ fn device(s: &mut Session) -> Result<&mut Device, ApiError> {
 
 pub(crate) fn presented_client_rect(s: &Session) -> Option<[i32; 4]> {
     let device = s.host.d3d9_devices.values().find(|d| d.front == Some(s.display.front))?;
-    let rect = if device.presentation_window == HWND_DESKTOP {
+    let rect = if device.saved_display_mode.is_some() || device.presentation_window == HWND_DESKTOP {
         user32::desktop_rect(s)
     } else {
         s.window(device.presentation_window)?.client
@@ -1075,7 +1132,7 @@ fn out_surface(s: &mut Session, out: u32, owner: u32, surface: Surface) -> ApiRe
         Surface::TextureLevel(texture, _) => Some(*texture),
     };
     let implicit = match &surface {
-        Surface::Color(_) => surface.same_surface(&Surface::Color(d.renderer.back_buffer())),
+        Surface::Color(color) => d.renderer.is_back_buffer(color),
         Surface::Depth(depth) => d.auto_depth.as_ref().is_some_and(|auto| auto.same_surface(depth)),
         _ => false,
     };
@@ -1253,11 +1310,13 @@ fn swap_chain_device(s: &mut Session) -> ApiResult {
 
 fn swap_chain_back_buffer(s: &mut Session) -> ApiResult {
     let [_, index, kind, out] = s.args::<4>()?;
-    if out == 0 || index != 0 || kind != 0 {
+    if out == 0 || kind != 0 {
         return ret(INVALID_CALL);
     }
     let owner = swap_chain_owner(s)?;
-    let surface = s.host.d3d9_devices[&owner].renderer.back_buffer();
+    let Some(surface) = s.host.d3d9_devices[&owner].renderer.back_buffer_at(index) else {
+        return ret(INVALID_CALL);
+    };
     out_surface(s, out, owner, Surface::Color(surface))
 }
 
@@ -1292,10 +1351,12 @@ fn get_front_buffer_data(s: &mut Session) -> ApiResult {
 
 fn get_back_buffer(s: &mut Session) -> ApiResult {
     let [_, chain, index, kind, out] = s.args::<5>()?;
-    if out == 0 || chain != 0 || index != 0 || kind != 0 {
+    if out == 0 || chain != 0 || kind != 0 {
         return ret(INVALID_CALL);
     }
-    let surface = device(s)?.renderer.back_buffer();
+    let Some(surface) = device(s)?.renderer.back_buffer_at(index) else {
+        return ret(INVALID_CALL);
+    };
     out_surface(s, out, s.this_obj()?, Surface::Color(surface))
 }
 
@@ -2651,6 +2712,11 @@ fn present_device(s: &mut Session, owner: u32) -> ApiResult {
     if d.reset_required {
         return ret(DEVICE_LOST);
     }
+    if d.target_locks.keys().any(|id| {
+        matches!(d.surfaces.get(id), Some(Surface::Color(color)) if d.renderer.is_back_buffer(color))
+    }) {
+        return ret(INVALID_CALL);
+    }
     let target = d.renderer.back_buffer();
     let desc = target.desc();
     let pixels = match d.renderer.read_render_target_bgra(&target) {
@@ -2675,6 +2741,9 @@ fn present_device(s: &mut Session, owner: u32) -> ApiResult {
         for (y, bytes) in pixels.chunks_exact(row).enumerate() {
             s.mem.write(sf.row_addr(y as u32), bytes)?;
         }
+    }
+    if let Err(err) = s.host.d3d9_devices[&owner].renderer.advance_back_buffers() {
+        return status(Err(err));
     }
     s.surface_cpu_access(front, true);
     s.display.front = front;
