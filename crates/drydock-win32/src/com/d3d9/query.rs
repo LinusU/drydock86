@@ -6,6 +6,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 const EVENT: u32 = 8;
 const ISSUE_END: u32 = 1;
@@ -15,7 +16,13 @@ const S_FALSE: u32 = 1;
 
 #[derive(Default)]
 pub(super) struct EventQuery {
-    finished: Option<Arc<AtomicBool>>,
+    pending: Option<PendingEvent>,
+}
+
+#[derive(Clone)]
+struct PendingEvent {
+    submission: wgpu::SubmissionIndex,
+    finished: Arc<AtomicBool>,
 }
 
 pub(super) fn create(s: &mut Session) -> ApiResult {
@@ -71,11 +78,11 @@ fn issue(s: &mut Session) -> ApiResult {
     let finished = Arc::new(AtomicBool::new(false));
     let callback = finished.clone();
     // Seal pending queue writes so that they also precede the event.
-    renderer.gpu.queue.submit([]);
+    let submission = renderer.gpu.queue.submit([]);
     renderer.gpu.queue.on_submitted_work_done(move || callback.store(true, Ordering::Release));
     // Give each issue its own flag so an earlier callback cannot signal a reissued query.
     s.host.d3d9_devices.get_mut(&device).unwrap().event_queries.get_mut(&id).unwrap()
-        .finished = Some(finished);
+        .pending = Some(PendingEvent { submission, finished });
     ret(S_OK)
 }
 
@@ -89,15 +96,27 @@ fn get_data(s: &mut Session) -> ApiResult {
     if d.reset_required && flags == GETDATA_FLUSH {
         return ret(DEVICE_LOST);
     }
-    if let Some(finished) = d.event_queries[&id].finished.clone() {
+    if let Some(event) = d.event_queries[&id].pending.clone()
+        && !event.finished.load(Ordering::Acquire)
+    {
         let Ok(renderer) = s.renderer() else {
             return ret(DEVICE_LOST);
         };
-        // Issue has already submitted the work. Poll drives completion callbacks without waiting.
-        if renderer.gpu.device.poll(wgpu::PollType::Poll).is_err() {
-            return ret(DEVICE_LOST);
+        // Guest timers can advance much faster than the GPU in headless mode.
+        // A flush gives this submission a bounded chance to complete.
+        let poll = if flags == GETDATA_FLUSH {
+            wgpu::PollType::Wait {
+                submission_index: Some(event.submission),
+                timeout: Some(Duration::from_millis(1)),
+            }
+        } else {
+            wgpu::PollType::Poll
+        };
+        match renderer.gpu.device.poll(poll) {
+            Ok(_) | Err(wgpu::PollError::Timeout) => (),
+            Err(_) => return ret(DEVICE_LOST),
         }
-        if !finished.load(Ordering::Acquire) {
+        if !event.finished.load(Ordering::Acquire) {
             return ret(S_FALSE);
         }
     }
