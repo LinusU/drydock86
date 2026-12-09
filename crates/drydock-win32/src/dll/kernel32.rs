@@ -1426,6 +1426,8 @@ fn global_flags(_s: &mut Session) -> ApiResult {
 
 // ---------------------------------------------------------------- modules
 
+const PINNED_MODULE_REFS: u32 = u32::MAX;
+
 fn get_module_handle_a(s: &mut Session) -> ApiResult {
     let [p] = s.args::<1>()?;
     if p == 0 {
@@ -1450,6 +1452,67 @@ fn get_module_handle_common(s: &mut Session, name: &str) -> ApiResult {
             Ok(ApiRet::Ret(0))
         }
     }
+}
+
+fn get_module_handle_ex_a(s: &mut Session) -> ApiResult {
+    get_module_handle_ex(s, false)
+}
+
+fn get_module_handle_ex_w(s: &mut Session) -> ApiResult {
+    get_module_handle_ex(s, true)
+}
+
+fn get_module_handle_ex(s: &mut Session, wide: bool) -> ApiResult {
+    const PIN: u32 = 1;
+    const UNCHANGED_REFCOUNT: u32 = 2;
+    const FROM_ADDRESS: u32 = 4;
+    let [flags, name_or_addr, out] = s.args::<3>()?;
+    if out == 0 {
+        s.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiRet::Ret(0));
+    }
+    s.mem.write_u32(out, 0)?;
+    if flags & !(PIN | UNCHANGED_REFCOUNT | FROM_ADDRESS) != 0
+        || flags & (PIN | UNCHANGED_REFCOUNT) == (PIN | UNCHANGED_REFCOUNT)
+    {
+        s.set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok(ApiRet::Ret(0));
+    }
+    let module = if flags & FROM_ADDRESS != 0 {
+        s.modules.containing(name_or_addr)
+    } else if name_or_addr == 0 {
+        s.modules.get(s.process.image_base)
+    } else {
+        let name = if wide {
+            s.read_wstr(name_or_addr)?
+        } else {
+            s.read_str(name_or_addr)?
+        };
+        if name.contains(['\\', '/', ':']) {
+            let path = s.guest_path(&name).map(|p| p.key());
+            s.modules.list.values().find(|module| {
+                path.as_ref()
+                    .is_some_and(|path| s.guest_path(&module.path).is_some_and(|p| p.key() == *path))
+            })
+        } else {
+            s.modules.by_name(&name)
+        }
+    };
+    let Some(base) = module.map(|m| m.base) else {
+        s.set_last_error(ERROR_MOD_NOT_FOUND);
+        return Ok(ApiRet::Ret(0));
+    };
+    s.mem.write_u32(out, base)?;
+    if flags & UNCHANGED_REFCOUNT == 0
+        && let Some(module) = s.modules.list.get_mut(&base)
+    {
+        module.refs = if flags & PIN != 0 {
+            PINNED_MODULE_REFS
+        } else {
+            module.refs.saturating_add(1)
+        };
+    }
+    Ok(ApiRet::Ret(1))
 }
 
 fn module_path(s: &Session, handle: u32) -> Option<&str> {
@@ -1510,7 +1573,7 @@ fn load_library_common(s: &mut Session, name: &str) -> ApiResult {
             if already.is_some()
                 && let Some(m) = s.modules.list.get_mut(&base)
             {
-                m.refs += 1;
+                m.refs = m.refs.saturating_add(1);
             }
             let mut calls = Vec::new();
             for d in inits {
@@ -1579,7 +1642,9 @@ fn free_library(s: &mut Session) -> ApiResult {
     match s.modules.list.get_mut(&h) {
         Some(m) => {
             // Modules stay mapped; the reference count is tracked for GetModuleHandle.
-            m.refs = m.refs.saturating_sub(1);
+            if m.refs != PINNED_MODULE_REFS {
+                m.refs = m.refs.saturating_sub(1);
+            }
             Ok(ApiRet::Ret(1))
         }
         None => {
@@ -1999,6 +2064,8 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("GetModuleFileNameW", 3, get_module_file_name_w),
     export!("GetModuleHandleA", 1, get_module_handle_a),
     export!("GetModuleHandleW", 1, get_module_handle_w),
+    export!("GetModuleHandleExA", 3, get_module_handle_ex_a),
+    export!("GetModuleHandleExW", 3, get_module_handle_ex_w),
     export!("GetOEMCP", 0, get_oemcp),
     export!("GetPriorityClass", 1, get_priority_class),
     export!("GetProcAddress", 2, get_proc_address),
