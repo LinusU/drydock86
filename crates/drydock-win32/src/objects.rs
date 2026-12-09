@@ -50,6 +50,7 @@ pub enum KObj {
         file: Option<ObjId>,
         size: u32,
     },
+    MmioMemory(crate::dll::mmio::MmioMemory),
 }
 
 impl KObj {
@@ -64,6 +65,7 @@ impl KObj {
             KObj::Find(_) => "FindFile",
             KObj::Console { .. } => "Console",
             KObj::FileMapping { .. } => "FileMapping",
+            KObj::MmioMemory(_) => "MmioMemory",
         }
     }
 }

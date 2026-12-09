@@ -1,10 +1,7 @@
-//! winmm: multimedia file I/O (mmio) on disk files, with RIFF chunk navigation.
+//! winmm: multimedia file I/O (mmio) with RIFF chunk navigation.
 //!
-//! An HMMIO is the handle of an ordinary kernel file object, so reads and writes go
-//! through the virtual file system like ReadFile and WriteFile. I/O is unbuffered:
-//! mmioSetBuffer is accepted, and mmioGetInfo reports no buffer, which tells callers
-//! that use the buffer directly that the file is unbuffered. Memory files and custom
-//! I/O procedures are not supported.
+//! Disk files use the virtual file system with unbuffered I/O. Memory files use
+//! caller-provided guest buffers. Custom I/O procedures are unsupported.
 
 use crate::api::*;
 use crate::export;
@@ -39,6 +36,7 @@ const fn fourcc(s: &[u8; 4]) -> u32 {
 }
 const FOURCC_RIFF: u32 = fourcc(b"RIFF");
 const FOURCC_LIST: u32 = fourcc(b"LIST");
+const FOURCC_MEM: u32 = fourcc(b"MEM ");
 
 /// An open mmio file: the open flags, keyed by its handle.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -46,19 +44,61 @@ pub struct MmioFile {
     pub flags: u32,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MmioMemory {
+    base: u32,
+    capacity: u32,
+    len: u32,
+    pos: u32,
+}
+
+fn memory_file(s: &Session, h: u32) -> Option<MmioMemory> {
+    match s.objects.by_handle(h)? {
+        KObj::MmioMemory(m) => Some(*m),
+        _ => None,
+    }
+}
+
+fn memory_file_mut(s: &mut Session, h: u32) -> Option<&mut MmioMemory> {
+    let id = s.objects.lookup(h)?;
+    match s.objects.get_mut(id)? {
+        KObj::MmioMemory(m) => Some(m),
+        _ => None,
+    }
+}
+
 fn is_mmio(s: &Session, h: u32) -> bool {
     s.winmm.mmio.contains_key(&h)
 }
 
 fn file_pos(s: &mut Session, h: u32) -> Option<u64> {
+    if let Some(m) = memory_file(s, h) {
+        return Some(m.pos.into());
+    }
     super::kernel32_file::with_file(s, h, |_, f| f.pos)
 }
 
 fn seek_to(s: &mut Session, h: u32, pos: u64) -> Option<()> {
+    if let Some(m) = memory_file_mut(s, h) {
+        if pos > u64::from(m.capacity) {
+            return None;
+        }
+        m.pos = pos as u32;
+        return Some(());
+    }
     super::kernel32_file::with_file(s, h, |_, f| f.pos = pos)
 }
 
 fn read_bytes(s: &mut Session, h: u32, n: usize) -> Option<Vec<u8>> {
+    if let Some(m) = memory_file(s, h) {
+        let count = n.min(m.len.saturating_sub(m.pos) as usize) as u32;
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let data = s.mem.read_vec(m.base + m.pos, count).ok()?;
+        memory_file_mut(s, h)?.pos += count;
+        return Some(data);
+    }
     super::kernel32_file::with_file(s, h, |s, f| {
         let mut b = vec![0u8; n];
         let mut done = 0;
@@ -74,6 +114,16 @@ fn read_bytes(s: &mut Session, h: u32, n: usize) -> Option<Vec<u8>> {
 }
 
 fn write_bytes(s: &mut Session, h: u32, data: &[u8]) -> Option<bool> {
+    if let Some(m) = memory_file(s, h) {
+        if s.winmm.mmio.get(&h)?.flags & MMIO_RWMODE == 0 || data.len() > (m.capacity - m.pos) as usize {
+            return Some(false);
+        }
+        s.mem.write(m.base + m.pos, data).ok()?;
+        let file = memory_file_mut(s, h)?;
+        file.pos += data.len() as u32;
+        file.len = file.len.max(file.pos);
+        return Some(true);
+    }
     let now = s.filetime_now();
     super::kernel32_file::with_file(s, h, |s, f| s.vfs.write(f, data, now).is_ok_and(|n| n == data.len()))
 }
@@ -90,12 +140,35 @@ fn mmio_open(s: &mut Session, wide: bool) -> ApiResult {
     let [name_p, info, flags] = s.args::<3>()?;
     let set_err = |s: &mut Session, e: u32| -> Result<(), ApiError> {
         if info != 0 {
-            s.mem.write_u16(info + 12, e as u16)?; // wErrorRet
+            s.mem.write_u32(info + 12, e)?; // wErrorRet
         }
         Ok(())
     };
     if info != 0 {
         let (fcc, proc_) = (s.mem.read_u32(info + 4)?, s.mem.read_u32(info + 8)?);
+        if proc_ == 0 && fcc == FOURCC_MEM {
+            let capacity = s.mem.read_u32(info + 20)?;
+            let base = s.mem.read_u32(info + 24)?;
+            let valid = base != 0 && (capacity as i32) > 0 && base.checked_add(capacity).is_some();
+            let accessible = valid
+                && (flags & MMIO_RWMODE == 1 || s.mem.is_readable(base, capacity))
+                && (flags & MMIO_RWMODE == 0 || s.mem.is_writable(base, capacity));
+            if name_p != 0 || !accessible || flags & (MMIO_DELETE | MMIO_EXIST | MMIO_PARSE) != 0 {
+                set_err(s, MMIOERR_CANNOTOPEN)?;
+                return Ok(ApiRet::Ret(0));
+            }
+            let len = if flags & MMIO_CREATE != 0 { 0 } else { capacity };
+            let memory = MmioMemory {
+                base,
+                capacity,
+                len,
+                pos: 0,
+            };
+            let (h, _) = s.objects.create_handle(KObj::MmioMemory(memory), None);
+            s.winmm.mmio.insert(h, MmioFile { flags });
+            write_memory_info(s, info, h, flags, memory)?;
+            return Ok(ApiRet::Ret(h));
+        }
         if proc_ != 0 || (fcc != 0 && fcc != fourcc(b"DOS ")) {
             s.missing("mmioOpen", format!("I/O procedure {fcc:#x} / {proc_:#x}"));
             set_err(s, MMIOERR_CANNOTOPEN)?;
@@ -146,7 +219,7 @@ fn mmio_open(s: &mut Session, wide: bool) -> ApiResult {
             let (h, _) = s.objects.create_handle(KObj::File(f), None);
             s.winmm.mmio.insert(h, MmioFile { flags });
             if info != 0 {
-                s.mem.write_u16(info + 12, 0)?;
+                s.mem.write_u32(info + 12, 0)?;
                 s.mem.write_u32(info + 68, h)?; // hmmio
             }
             Ok(ApiRet::Ret(h))
@@ -175,10 +248,10 @@ fn mmio_close(s: &mut Session) -> ApiResult {
 
 fn mmio_read(s: &mut Session) -> ApiResult {
     let [h, buf, n] = s.args::<3>()?;
-    if !is_mmio(s, h) {
+    if !is_mmio(s, h) || (n as i32) < 0 {
         return Ok(ApiRet::Ret(u32::MAX));
     }
-    let Some(data) = read_bytes(s, h, n as i32 as usize) else {
+    let Some(data) = read_bytes(s, h, n as usize) else {
         return Ok(ApiRet::Ret(u32::MAX));
     };
     s.mem.write(buf, &data)?;
@@ -187,7 +260,7 @@ fn mmio_read(s: &mut Session) -> ApiResult {
 
 fn mmio_write(s: &mut Session) -> ApiResult {
     let [h, buf, n] = s.args::<3>()?;
-    if !is_mmio(s, h) {
+    if !is_mmio(s, h) || (n as i32) < 0 {
         return Ok(ApiRet::Ret(u32::MAX));
     }
     let data = s.mem.read_vec(buf, n)?;
@@ -203,7 +276,11 @@ fn mmio_seek(s: &mut Session) -> ApiResult {
         return Ok(ApiRet::Ret(u32::MAX));
     }
     let cur = file_pos(s, h).unwrap_or(0) as i64;
-    let size = super::kernel32_file::with_file(s, h, |s, f| s.vfs.file_size(f)).unwrap_or(0) as i64;
+    let size = if let Some(m) = memory_file(s, h) {
+        i64::from(m.len)
+    } else {
+        super::kernel32_file::with_file(s, h, |s, f| s.vfs.file_size(f)).unwrap_or(0) as i64
+    };
     let base = match origin {
         0 => 0,
         1 => cur,
@@ -211,10 +288,9 @@ fn mmio_seek(s: &mut Session) -> ApiResult {
         _ => return Ok(ApiRet::Ret(u32::MAX)),
     };
     let new = base + off as i32 as i64;
-    if new < 0 {
+    if new < 0 || seek_to(s, h, new as u64).is_none() {
         return Ok(ApiRet::Ret(u32::MAX));
     }
-    seek_to(s, h, new as u64);
     Ok(ApiRet::Ret(new as u32))
 }
 
@@ -223,12 +299,33 @@ fn mmio_set_buffer(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(if is_mmio(s, h) { 0 } else { MMSYSERR_INVALHANDLE }))
 }
 
-/// MMIOINFO of an unbuffered file: no buffer, the disk offset is the file position.
+fn write_memory_info(s: &mut Session, info: u32, h: u32, flags: u32, m: MmioMemory) -> Result<(), ApiError> {
+    let mut b = [0; 72];
+    for (offset, value) in [
+        (0, flags),
+        (4, FOURCC_MEM),
+        (20, m.capacity),
+        (24, m.base),
+        (28, m.base + m.pos),
+        (32, m.base + m.len),
+        (36, m.base + m.capacity),
+        (68, h),
+    ] {
+        b[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(s.mem.write(info, &b)?)
+}
+
 fn mmio_get_info(s: &mut Session) -> ApiResult {
     let [h, info, _flags] = s.args::<3>()?;
     let Some(f) = s.winmm.mmio.get(&h).cloned() else {
         return Ok(ApiRet::Ret(MMSYSERR_INVALHANDLE));
     };
+    if let Some(m) = memory_file(s, h) {
+        write_memory_info(s, info, h, f.flags, m)?;
+        return Ok(ApiRet::Ret(0));
+    }
+    // Unbuffered disk file: there is no buffer and the disk offset is the file position.
     let pos = file_pos(s, h).unwrap_or(0) as u32;
     let mut b = vec![0u8; 72];
     b[0..4].copy_from_slice(&f.flags.to_le_bytes());
@@ -240,7 +337,16 @@ fn mmio_get_info(s: &mut Session) -> ApiResult {
 }
 
 fn mmio_set_info(s: &mut Session) -> ApiResult {
-    let [h, _info, _flags] = s.args::<3>()?;
+    let [h, info, _flags] = s.args::<3>()?;
+    if let Some(m) = memory_file(s, h) {
+        let next = s.mem.read_u32(info + 28)?;
+        let Some(pos) = next.checked_sub(m.base).filter(|&p| p <= m.capacity) else {
+            return Ok(ApiRet::Ret(MMIOERR_CANNOTSEEK));
+        };
+        if let Some(file) = memory_file_mut(s, h) {
+            file.pos = pos;
+        }
+    }
     Ok(ApiRet::Ret(if is_mmio(s, h) { 0 } else { MMSYSERR_INVALHANDLE }))
 }
 
@@ -277,7 +383,9 @@ fn mmio_descend(s: &mut Session) -> ApiResult {
         if end.is_some_and(|e| pos + 8 > e) {
             return Ok(ApiRet::Ret(MMIOERR_CHUNKNOTFOUND));
         }
-        seek_to(s, h, pos);
+        if seek_to(s, h, pos).is_none() {
+            return Ok(ApiRet::Ret(MMIOERR_CHUNKNOTFOUND));
+        }
         let hdr = read_bytes(s, h, 8).unwrap_or_default();
         if hdr.len() < 8 {
             return Ok(ApiRet::Ret(MMIOERR_CHUNKNOTFOUND));
@@ -412,6 +520,56 @@ mod tests {
     use crate::session::{RunLimit, RunStop};
     use drydock_fixtures::PeBuilder;
     use iced_x86::code_asm::*;
+
+    #[test]
+    fn reads_riff_chunks_from_guest_memory() {
+        let wave = b"RIFF\x0e\0\0\0WAVEdata\x02\0\0\0\x34\x12";
+        let pe = PeBuilder::new()
+            .import("WINMM.DLL", &["mmioOpenA", "mmioDescend", "mmioRead", "mmioClose"])
+            .import("KERNEL32.DLL", &["ExitProcess"])
+            .data(wave)
+            .bss(144)
+            .build(|a, l| {
+                let info = l.data + 32;
+                let chunk = l.data + 104;
+                let out = l.data + 124;
+                a.mov(dword_ptr(info + 4), super::FOURCC_MEM)?;
+                a.mov(dword_ptr(info + 20), wave.len() as u32)?;
+                a.mov(dword_ptr(info + 24), l.data)?;
+                for arg in [0, info, 0] {
+                    a.push(arg as i32)?;
+                }
+                a.call(dword_ptr(l.import("WINMM.DLL", "mmioOpenA")))?;
+                a.mov(ebx, eax)?;
+                // Enter the RIFF container, then locate its first child.
+                for _ in 0..2 {
+                    for arg in [0, 0, chunk] {
+                        a.push(arg as i32)?;
+                    }
+                    a.push(ebx)?;
+                    a.call(dword_ptr(l.import("WINMM.DLL", "mmioDescend")))?;
+                }
+                a.push(2)?;
+                a.push(out as i32)?;
+                a.push(ebx)?;
+                a.call(dword_ptr(l.import("WINMM.DLL", "mmioRead")))?;
+                a.push(0)?;
+                a.push(ebx)?;
+                a.call(dword_ptr(l.import("WINMM.DLL", "mmioClose")))?;
+                a.push(dword_ptr(out))?;
+                a.call(dword_ptr(l.import("KERNEL32.DLL", "ExitProcess")))
+            });
+        let mut s = crate::testutil::session_with(&pe);
+        assert_eq!(
+            s.run(RunLimit {
+                until_ns: 1_000_000_000,
+                max_insns: None,
+                stop_on_present: false,
+                jump_idle: true,
+            }),
+            RunStop::Exited { code: 0x1234 }
+        );
+    }
 
     /// A RIFF file written with mmioCreateChunk/mmioAscend is found again with
     /// mmioDescend; the sizes are patched in and the odd chunk is padded.
