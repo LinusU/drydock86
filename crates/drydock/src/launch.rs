@@ -49,6 +49,9 @@ pub struct RunArgs {
     /// Guest computer name. Use distinct names for peers on a LAN.
     #[arg(long, value_parser = parse_computer_name)]
     pub computer_name: Option<String>,
+    /// Guest video memory budget in MiB for a new session.
+    #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(32..=256))]
+    pub video_memory_mib: u32,
     /// Stop after this much virtual time (seconds).
     #[arg(long, default_value_t = 30.0)]
     pub seconds: f64,
@@ -225,6 +228,7 @@ pub fn build_session(a: &RunArgs) -> Result<Session> {
         env: Vec::new(),
     };
     let mut s = Session::new(config, vfs, registry).map_err(anyhow::Error::msg)?;
+    s.display.vram_size = a.video_memory_mib << 20;
     if let Some(p) = &a.restore {
         let cp = drydock_win32::checkpoint::Checkpoint::read_from(p).map_err(anyhow::Error::msg)?;
         let sha = s.modules.get(s.process.exe_module).and_then(|m| m.sha256.clone());
@@ -319,6 +323,7 @@ pub fn provenance(s: &Session, a: &RunArgs) -> serde_json::Value {
         "cpu_profile": s.config.cpu,
         "pacing": a.pacing,
         "network_address": a.network_address,
+        "video_memory_mib": s.vram_capacity() >> 20,
         "audio": a.audio_spec(),
         "gpu": s.host.renderer.as_ref().map(|r| serde_json::to_value(&r.gpu.report).unwrap()),
         "gpu_error": s.host.gpu_error,

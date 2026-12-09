@@ -2246,11 +2246,7 @@ fn get_d3d(s: &mut Session) -> ApiResult {
 fn available_texture_memory(s: &mut Session) -> ApiResult {
     const MIB: u64 = 1 << 20;
     // Use the virtual adapter's budget. wgpu does not expose a portable VRAM budget.
-    let free = if s.display.vram_heap == 0 {
-        crate::surface::VRAM_SIZE
-    } else {
-        s.vram_free()
-    };
+    let free = s.vram_free();
     let d = device(s)?;
     let color_bytes = |target: &RenderTarget| {
         let desc = target.desc();

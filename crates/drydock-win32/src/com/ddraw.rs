@@ -540,7 +540,7 @@ fn write_ddcaps(s: &mut Session, p: u32, hel: bool) -> Result<(), ApiError> {
     // dwPalCaps: 8BIT | PRIMARYSURFACE
     put(&mut b, 24, 0x4 | 0x10);
     if !hel {
-        put(&mut b, 60, s.display.vram_size.max(crate::surface::VRAM_SIZE));
+        put(&mut b, 60, s.vram_capacity());
         put(&mut b, 64, s.vram_free().max(1));
     }
     // ddsCaps (DDSCAPS at offset 104 in the DX6/7 layout's legacy field).
@@ -648,15 +648,10 @@ fn dd_get_caps(s: &mut Session) -> ApiResult {
 fn dd_get_available_vid_mem(s: &mut Session) -> ApiResult {
     let [_this, _caps, total, free] = s.args::<4>()?;
     if total != 0 {
-        s.mem.write_u32(total, crate::surface::VRAM_SIZE)?;
+        s.mem.write_u32(total, s.vram_capacity())?;
     }
     if free != 0 {
-        let f = if s.display.vram_heap == 0 {
-            crate::surface::VRAM_SIZE
-        } else {
-            s.vram_free()
-        };
-        s.mem.write_u32(free, f)?;
+        s.mem.write_u32(free, s.vram_free())?;
     }
     Ok(ApiRet::Ret(DD_OK))
 }
@@ -1022,7 +1017,12 @@ fn dd_create_surface(s: &mut Session) -> ApiResult {
         }
         match mk(s, w, h, c, caps2, false, root) {
             Ok(b) => chain.push(b),
-            Err(e) => return Ok(ApiRet::Ret(e)),
+            Err(e) => {
+                for surface in chain {
+                    s.com_release(surface);
+                }
+                return Ok(ApiRet::Ret(e));
+            }
         }
     }
     if backbuffers > 0
@@ -1038,7 +1038,10 @@ fn dd_create_surface(s: &mut Session) -> ApiResult {
         mh = (mh / 2).max(1);
         let lvl = match mk(s, mw, mh, caps, caps2 | DDSCAPS2_MIPMAPSUBLEVEL, false, root) {
             Ok(l) => l,
-            Err(e) => return Ok(ApiRet::Ret(e)),
+            Err(e) => {
+                s.com_release(root);
+                return Ok(ApiRet::Ret(e));
+            }
         };
         if let Some(p) = s.surf_mut(prev) {
             p.attached.push(lvl);

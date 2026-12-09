@@ -448,11 +448,12 @@ pub const VRAM_SIZE: u32 = 32 << 20;
 impl Session {
     pub fn alloc_surface(&mut self, w: u32, h: u32, fmt: Fmt, vram: bool, caps: u32) -> Result<u32, String> {
         if self.display.vram_heap == 0 {
+            let size = self.vram_capacity();
             self.display.vram_heap = self
                 .heaps
-                .create(&mut self.mem, 0, VRAM_SIZE, VRAM_SIZE)
+                .create(&mut self.mem, 0, size, size)
                 .map_err(|e| e.to_string())?;
-            self.display.vram_size = VRAM_SIZE;
+            self.display.vram_size = size;
             if self.display.next_id == 0 {
                 self.display.next_id = 1;
             }
@@ -512,6 +513,10 @@ impl Session {
         }
     }
 
+    pub fn vram_capacity(&self) -> u32 {
+        if self.display.vram_size == 0 { VRAM_SIZE } else { self.display.vram_size }
+    }
+
     pub fn vram_free(&self) -> u32 {
         let used: u64 = self
             .heaps
@@ -519,7 +524,7 @@ impl Session {
             .get(&self.display.vram_heap)
             .map(|h| h.total_allocated())
             .unwrap_or(0);
-        self.display.vram_size.saturating_sub(used as u32)
+        self.vram_capacity().saturating_sub(used as u32)
     }
 
     /// Make guest memory authoritative before the CPU reads or writes a surface.
