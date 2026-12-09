@@ -2032,6 +2032,7 @@ pub static KERNEL32_EXPORTS: &[ExportDef] = &[
     export!("GetCPInfo", 2, get_cp_info),
     export!("GetCommandLineA", 0, get_command_line_a),
     export!("GetCommandLineW", 0, get_command_line_w),
+    export!("GetConsoleMode", 2, get_console_mode),
     export!("GetComputerNameA", 2, get_computer_name_a),
     export!("GetCurrentDirectoryW", 2, get_current_directory_w),
     export!("GetCurrentDirectoryA", 2, get_current_directory_a),

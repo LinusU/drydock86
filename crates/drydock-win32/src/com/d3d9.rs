@@ -40,6 +40,8 @@ const SOFTWARE_VERTEX_PROCESSING: u32 = 0x20;
 const HARDWARE_VERTEX_PROCESSING: u32 = 0x40;
 const MIXED_VERTEX_PROCESSING: u32 = 0x80;
 const SOFTWARE_PROCESSING_USAGE: u32 = 0x10;
+const FILL_MODE: u32 = 8;
+const FILL_SOLID: u32 = 3;
 const CLIPPING: u32 = 136;
 const CLIP_PLANE_ENABLE: u32 = 152;
 const POINT_SIZE: u32 = 154;
@@ -2561,6 +2563,9 @@ fn set_render_state(s: &mut Session) -> ApiResult {
     }
     let r = &mut d.renderer;
     match (state, value) {
+        (FILL_MODE, FILL_SOLID) => (),
+        (FILL_MODE, 1 | 2) => return ret(NOT_AVAILABLE),
+        (FILL_MODE, _) => return ret(INVALID_CALL),
         (22, 1) => r.set_cull_mode(CullMode::None),
         (22, 2) => r.set_cull_mode(CullMode::Clockwise),
         (22, 3) => r.set_cull_mode(CullMode::CounterClockwise),

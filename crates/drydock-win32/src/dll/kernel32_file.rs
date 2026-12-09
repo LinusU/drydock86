@@ -345,6 +345,19 @@ pub fn get_file_type(s: &mut Session) -> ApiResult {
     }
 }
 
+pub fn get_console_mode(s: &mut Session) -> ApiResult {
+    let [handle, out] = s.args::<2>()?;
+    let Some(KObj::Console { which }) = s.objects.by_handle(handle) else {
+        s.set_last_error(ERROR_INVALID_HANDLE);
+        return Ok(ApiRet::Ret(0));
+    };
+    const DEFAULT_INPUT_MODE: u32 = 0x00f7;
+    const DEFAULT_OUTPUT_MODE: u32 = 0x0003;
+    let mode = if *which == 0 { DEFAULT_INPUT_MODE } else { DEFAULT_OUTPUT_MODE };
+    s.mem.write_u32(out, mode)?;
+    Ok(ApiRet::Ret(1))
+}
+
 /// GUI processes started without a console have no standard handles.
 pub fn get_std_handle(s: &mut Session) -> ApiResult {
     let [which] = s.args::<1>()?;

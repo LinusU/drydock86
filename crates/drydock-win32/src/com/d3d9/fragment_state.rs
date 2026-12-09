@@ -313,6 +313,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
     let state_data = &d.fragment_state;
     let point = d.renderer.point_state();
     let value = match state {
+        super::FILL_MODE => super::FILL_SOLID,
         9 => state_data.shade_mode,
         15 => u32::from(state_data.alpha_enabled),
         19 => state_data.blend.source as u32,
