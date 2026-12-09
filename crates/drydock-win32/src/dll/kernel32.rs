@@ -389,6 +389,10 @@ fn terminate_thread(s: &mut Session) -> ApiResult {
         t.state = ThreadState::Terminated;
         t.exit_code = Some(code);
         t.frames.clear();
+        let winsock_buffer = std::mem::take(&mut t.winsock_buffer);
+        if winsock_buffer != 0 {
+            s.heaps.free(s.process.sys_heap, winsock_buffer);
+        }
     }
     // The thread object is now signaled.
     s.objects.touch();

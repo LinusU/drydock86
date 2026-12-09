@@ -1,18 +1,24 @@
 //! wsock32 and ws2_32: Winsock 1.1 and 2.2 for a machine with no network adapter,
 //! plus the small network-adjacent DLLs (url).
 //!
-//! The emulated machine is offline: the stack starts up, byte-order helpers work, names
-//! do not resolve, and no socket can be created (WSAENETDOWN).
+//! The emulated machine is offline. Local name lookups and IPv4 address conversions
+//! work, but no socket can be created (WSAENETDOWN).
 
 use crate::api::*;
 use crate::export;
 use crate::session::Session;
+use std::net::Ipv4Addr;
 
+const WSAEFAULT: u32 = 10014;
+const WSAENOBUFS: u32 = 10055;
+const WSAEAFNOSUPPORT: u32 = 10047;
 const WSAENETDOWN: u32 = 10050;
 const WSAHOST_NOT_FOUND: u32 = 11001;
 const INVALID_SOCKET: u32 = !0;
 const SOCKET_ERROR: u32 = !0;
+const AF_INET: u16 = 2;
 const HOST_NAME: &str = "DRYDOCK";
+const HOSTENT_SIZE: u32 = 48;
 
 fn fail(s: &mut Session, err: u32, ret: u32) -> ApiResult {
     s.process.wsa_error = err;
@@ -77,6 +83,51 @@ fn htonl(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(v.swap_bytes()))
 }
 
+fn parse_ipv4(text: &str) -> Option<Ipv4Addr> {
+    let text = text.trim();
+    let parts = text.split('.');
+    let count = parts.clone().count();
+    if count > 4 {
+        return None;
+    }
+    let mut address = 0u32;
+    for (index, part) in parts.enumerate() {
+        let (digits, radix) = match part.as_bytes() {
+            [b'0', b'x' | b'X', ..] => (&part[2..], 16),
+            [b'0', ..] => (part, 8),
+            _ => (part, 10),
+        };
+        if digits.starts_with('+') {
+            return None;
+        }
+        let value = u32::from_str_radix(digits, radix).ok()?;
+        // The last component occupies all remaining octets.
+        if index + 1 == count {
+            return (value <= u32::MAX >> (index * 8)).then(|| Ipv4Addr::from(address | value));
+        }
+        address |= u32::from(u8::try_from(value).ok()?) << ((3 - index) * 8);
+    }
+    None
+}
+
+fn inet_addr(s: &mut Session) -> ApiResult {
+    let [text] = s.args::<1>()?;
+    let address = s.read_str_opt(text)?.as_deref().and_then(parse_ipv4);
+    Ok(ApiRet::Ret(
+        address.map_or(!0, |addr| u32::from_le_bytes(addr.octets())),
+    ))
+}
+
+fn inet_ntoa(s: &mut Session) -> ApiResult {
+    let [addr] = s.args::<1>()?;
+    let Some(base) = winsock_buffer(s) else {
+        return fail(s, WSAENOBUFS, 0);
+    };
+    let text = Ipv4Addr::from(addr.to_le_bytes()).to_string();
+    s.write_str_trunc(base + HOSTENT_SIZE, 16, &text)?;
+    Ok(ApiRet::Ret(base + HOSTENT_SIZE))
+}
+
 fn socket(s: &mut Session) -> ApiResult {
     fail(s, WSAENETDOWN, INVALID_SOCKET)
 }
@@ -95,11 +146,72 @@ fn gethostname(s: &mut Session) -> ApiResult {
     let [buf, cap] = s.args::<2>()?;
     match s.write_str_buf(buf, cap, HOST_NAME)? {
         Ok(_) => Ok(ApiRet::Ret(0)),
-        Err(_) => fail(s, 10014, SOCKET_ERROR), // WSAEFAULT
+        Err(_) => fail(s, WSAEFAULT, SOCKET_ERROR),
     }
 }
+
+fn winsock_buffer(s: &mut Session) -> Option<u32> {
+    let base = s.sched.cur().winsock_buffer;
+    if base != 0 {
+        return Some(base);
+    }
+    let base = s.heaps.alloc(&mut s.mem, s.process.sys_heap, HOSTENT_SIZE + 16, true)?;
+    s.sched.cur_mut().winsock_buffer = base;
+    Some(base)
+}
+
+/// HOSTENT followed by its empty alias list, address list, address and name.
+fn hostent(s: &mut Session, name: &str, address: Ipv4Addr) -> ApiResult {
+    let Some(base) = winsock_buffer(s) else {
+        return fail(s, WSAENOBUFS, 0);
+    };
+    let aliases = base + 16;
+    let addresses = base + 20;
+    let ip = base + 28;
+    let name_ptr = base + 32;
+    s.mem.write_u32(base, name_ptr)?;
+    s.mem.write_u32(base + 4, aliases)?;
+    s.mem.write_u16(base + 8, AF_INET)?;
+    s.mem.write_u16(base + 10, 4)?;
+    s.mem.write_u32(base + 12, addresses)?;
+    s.mem.write_u32(aliases, 0)?;
+    s.mem.write_u32(addresses, ip)?;
+    s.mem.write_u32(addresses + 4, 0)?;
+    s.mem.write(ip, &address.octets())?;
+    s.write_str_trunc(name_ptr, 16, name)?;
+    Ok(ApiRet::Ret(base))
+}
+
 fn gethostbyname(s: &mut Session) -> ApiResult {
-    fail(s, WSAHOST_NOT_FOUND, 0)
+    let [name] = s.args::<1>()?;
+    let name = s.read_str_opt(name)?.unwrap_or_default();
+    if name.is_empty() || name.eq_ignore_ascii_case(HOST_NAME) {
+        return hostent(s, HOST_NAME, Ipv4Addr::LOCALHOST);
+    }
+    if name.eq_ignore_ascii_case("localhost") {
+        return hostent(s, "localhost", Ipv4Addr::LOCALHOST);
+    }
+    match name.parse::<Ipv4Addr>() {
+        Ok(addr) => hostent(s, &addr.to_string(), addr),
+        Err(_) => fail(s, WSAHOST_NOT_FOUND, 0),
+    }
+}
+
+fn gethostbyaddr(s: &mut Session) -> ApiResult {
+    let [addr, len, family] = s.args::<3>()?;
+    if family != AF_INET as u32 {
+        return fail(s, WSAEAFNOSUPPORT, 0);
+    }
+    let mut octets = [0; 4];
+    if len != 4 || addr == 0 || s.mem.read(addr, &mut octets).is_err() {
+        return fail(s, WSAEFAULT, 0);
+    }
+    let addr = Ipv4Addr::from(octets);
+    if addr == Ipv4Addr::LOCALHOST {
+        hostent(s, "localhost", addr)
+    } else {
+        fail(s, WSAHOST_NOT_FOUND, 0)
+    }
 }
 
 pub static WSOCK32_EXPORTS: &[ExportDef] = &[
@@ -110,13 +222,15 @@ pub static WSOCK32_EXPORTS: &[ExportDef] = &[
     export!("getsockname" @ 6, 3, net_down),
     export!("htonl" @ 8, 1, htonl),
     export!("htons" @ 9, 1, htons),
+    export!("inet_addr" @ 11, 1, inet_addr),
+    export!("inet_ntoa" @ 12, 1, inet_ntoa),
     export!("listen" @ 13, 2, net_down),
     export!("ntohl" @ 14, 1, htonl),
     export!("ntohs" @ 15, 1, htons),
     export!("recv" @ 16, 4, net_down),
     export!("send" @ 19, 4, net_down),
     export!("socket" @ 23, 3, socket),
-    export!("gethostbyaddr" @ 51, 3, gethostbyname),
+    export!("gethostbyaddr" @ 51, 3, gethostbyaddr),
     export!("gethostbyname" @ 52, 1, gethostbyname),
     export!("gethostname" @ 57, 2, gethostname),
     export!("WSAGetLastError" @ 111, 0, wsa_get_last_error),
@@ -139,13 +253,15 @@ pub static WS2_32_EXPORTS: &[ExportDef] = &[
     export!("getsockname" @ 6, 3, net_down),
     export!("htonl" @ 8, 1, htonl),
     export!("htons" @ 9, 1, htons),
+    export!("inet_addr" @ 11, 1, inet_addr),
+    export!("inet_ntoa" @ 12, 1, inet_ntoa),
     export!("listen" @ 13, 2, net_down),
     export!("ntohl" @ 14, 1, htonl),
     export!("ntohs" @ 15, 1, htons),
     export!("recv" @ 16, 4, net_down),
     export!("send" @ 19, 4, net_down),
     export!("socket" @ 23, 3, socket),
-    export!("gethostbyaddr" @ 51, 3, gethostbyname),
+    export!("gethostbyaddr" @ 51, 3, gethostbyaddr),
     export!("gethostbyname" @ 52, 1, gethostbyname),
     export!("gethostname" @ 57, 2, gethostname),
     export!("WSAGetLastError" @ 111, 0, wsa_get_last_error),
@@ -167,3 +283,63 @@ pub static WININET_EXPORTS: &[ExportDef] = &[
     export!("InternetOpenA", 5, internet_open),
     export!("InternetOpenW", 5, internet_open),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ipv4;
+    use crate::session::{RunLimit, RunStop};
+    use drydock_fixtures::PeBuilder;
+    use iced_x86::code_asm::*;
+
+    #[test]
+    fn legacy_address_notation() {
+        for text in ["127.0.0.1", "127.1", "0177.0.0x1", "0x7f000001"] {
+            assert_eq!(parse_ipv4(text), Some(std::net::Ipv4Addr::LOCALHOST), "{text}");
+        }
+        for text in ["", "+127.0.0.1", "127.256.0.1", "127.0.0.1.1", "127.0x", "127.0.65536"] {
+            assert_eq!(parse_ipv4(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn resolves_the_guest_computer_name() {
+        let mut result = 0;
+        let pe = PeBuilder::new()
+            .import("WS2_32.DLL", &["gethostname", "gethostbyname"])
+            .import("KERNEL32.DLL", &["ExitProcess"])
+            .bss(32)
+            .build(|a, l| {
+                let name = l.data;
+                result = name + 16;
+                a.push(16)?;
+                a.push(name as i32)?;
+                a.call(dword_ptr(l.import("WS2_32.DLL", "gethostname")))?;
+                a.mov(dword_ptr(result), eax)?;
+                a.push(name as i32)?;
+                a.call(dword_ptr(l.import("WS2_32.DLL", "gethostbyname")))?;
+                let mut done = a.create_label();
+                a.test(eax, eax)?;
+                a.jz(done)?;
+                a.mov(edx, dword_ptr(eax + 8))?;
+                a.mov(dword_ptr(result + 4), edx)?;
+                a.mov(edx, dword_ptr(eax + 12))?;
+                a.mov(edx, dword_ptr(edx))?;
+                a.mov(edx, dword_ptr(edx))?;
+                a.mov(dword_ptr(result + 8), edx)?;
+                a.set_label(&mut done)?;
+                a.push(0)?;
+                a.call(dword_ptr(l.import("KERNEL32.DLL", "ExitProcess")))
+            });
+        let mut s = crate::testutil::session_with(&pe);
+        let stop = s.run(RunLimit {
+            until_ns: 1_000_000_000,
+            max_insns: None,
+            stop_on_present: false,
+            jump_idle: true,
+        });
+        assert_eq!(stop, RunStop::Exited { code: 0 });
+        assert_eq!(s.mem.read_u32(result).unwrap(), 0);
+        assert_eq!(s.mem.read_u32(result + 4).unwrap(), 0x0004_0002);
+        assert_eq!(s.mem.read_vec(result + 8, 4).unwrap(), [127, 0, 0, 1]);
+    }
+}

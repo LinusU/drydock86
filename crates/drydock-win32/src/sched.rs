@@ -51,6 +51,9 @@ pub struct Thread {
     pub quantum_end: u64,
     /// Runtime-internal helper thread (e.g. multimedia timer thread).
     pub internal: bool,
+    /// Thread-local storage for legacy Winsock name and address results.
+    #[serde(default)]
+    pub(crate) winsock_buffer: u32,
     /// Object generation at which this thread's wait on objects was last found
     /// unsatisfied (it need not be checked again until an object changes).
     #[serde(skip)]

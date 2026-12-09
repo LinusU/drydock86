@@ -805,6 +805,10 @@ impl Session {
         t.exit_code = Some(code);
         t.frames.clear();
         let region = t.stack_region;
+        let winsock_buffer = std::mem::take(&mut t.winsock_buffer);
+        if winsock_buffer != 0 {
+            self.heaps.free(self.process.sys_heap, winsock_buffer);
+        }
         // The thread object is now signaled.
         self.objects.touch();
         if self.sched.live_count() == 0 {

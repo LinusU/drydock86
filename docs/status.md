@@ -164,8 +164,9 @@ verified: completing a level, two-player mode, preferences, saved scores, music.
   timed on virtual time and mixed with the other sources; window, event and thread
   completion callbacks, not function callbacks; device capabilities), no recording
   device.
-- **wsock32, ws2_32:** the stack starts, byte-order and name functions work, and the machine
-  has no network: names do not resolve and no socket can be created (WSAENETDOWN).
+- **wsock32, ws2_32:** the stack starts, byte-order and IPv4 address conversions work, and
+  the guest name resolves to loopback. External names and socket creation fail on the
+  offline machine.
   `InetIsOffline` reports offline.
 - **comctl32:** `InitCommonControls` and the progress bar class; other common controls
   are not implemented.

@@ -929,6 +929,7 @@ pub fn create_thread(
             start_addr: start,
             quantum_end: 0,
             internal,
+            winsock_buffer: 0,
             wait_checked: None,
         },
     );
