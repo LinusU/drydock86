@@ -116,6 +116,76 @@ fn reg_query_value_ex_a(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(0))
 }
 
+fn reg_query_info_key_a(s: &mut Session) -> ApiResult {
+    let [
+        hkey,
+        class,
+        class_len,
+        reserved,
+        subkeys,
+        max_subkey,
+        max_class,
+        values,
+        max_value_name,
+        max_data,
+        security,
+        last_write,
+    ] = s.args::<12>()?;
+    if reserved != 0 || (class != 0 && class_len == 0) {
+        return Ok(ApiRet::Ret(ERROR_INVALID_PARAMETER));
+    }
+    let Some(key) = s
+        .registry
+        .resolve(hkey, "")
+        .and_then(|(root, path)| s.registry.key(root, &path))
+    else {
+        return Ok(ApiRet::Ret(ERROR_INVALID_HANDLE));
+    };
+    let class_fits = class == 0 || s.mem.read_u32(class_len)? != 0;
+    for (out, len) in [
+        (subkeys, key.subkeys.len()),
+        (
+            max_subkey,
+            key.subkeys
+                .values()
+                .map(|child| crate::strings::encode_ansi(&child.name).len())
+                .max()
+                .unwrap_or(0),
+        ),
+        (values, key.values.len()),
+        (
+            max_value_name,
+            key.values
+                .values()
+                .map(|value| crate::strings::encode_ansi(&value.name).len())
+                .max()
+                .unwrap_or(0),
+        ),
+        (
+            max_data,
+            key.values.values().map(|value| value.data.len()).max().unwrap_or(0),
+        ),
+        // The emulated registry stores no class or security descriptor.
+        (class_len, 0),
+        (max_class, 0),
+        (security, 0),
+    ] {
+        if out != 0 {
+            s.mem.write_u32(out, len as u32)?;
+        }
+    }
+    if last_write != 0 {
+        s.mem.write_u64(last_write, 0)?;
+    }
+    if !class_fits {
+        return Ok(ApiRet::Ret(ERROR_MORE_DATA));
+    }
+    if class != 0 {
+        s.mem.write_u8(class, 0)?;
+    }
+    Ok(ApiRet::Ret(0))
+}
+
 fn reg_set_value_ex_a(s: &mut Session) -> ApiResult {
     let [hkey, name, _r, ty, data, cb] = s.args::<6>()?;
     let name = s.read_str_opt(name)?.unwrap_or_default();
@@ -143,18 +213,34 @@ fn reg_delete_value_a(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(if removed.is_some() { 0 } else { ERROR_FILE_NOT_FOUND }))
 }
 
-fn reg_enum_key_ex_a(s: &mut Session) -> ApiResult {
-    let [hkey, idx, name, pcch] = s.args::<4>()?;
+fn registry_subkey_name(s: &Session, hkey: u32, index: u32) -> Result<&str, u32> {
     let Some((root, path)) = s.registry.resolve(hkey, "") else {
-        return Ok(ApiRet::Ret(ERROR_INVALID_HANDLE));
+        return Err(ERROR_INVALID_HANDLE);
     };
-    let Some(sub) = s
-        .registry
+    s.registry
         .key(root, &path)
-        .and_then(|k| k.subkeys.values().nth(idx as usize))
-        .map(|k| k.name.clone())
-    else {
-        return Ok(ApiRet::Ret(ERROR_NO_MORE_ITEMS));
+        .and_then(|key| key.subkeys.values().nth(index as usize))
+        .map(|key| key.name.as_str())
+        .ok_or(ERROR_NO_MORE_ITEMS)
+}
+
+fn reg_enum_key_a(s: &mut Session) -> ApiResult {
+    let [hkey, index, name, capacity] = s.args::<4>()?;
+    let subkey = match registry_subkey_name(s, hkey, index) {
+        Ok(subkey) => subkey.to_owned(),
+        Err(code) => return Ok(ApiRet::Ret(code)),
+    };
+    Ok(ApiRet::Ret(match s.write_str_buf(name, capacity, &subkey)? {
+        Ok(_) => 0,
+        Err(_) => ERROR_MORE_DATA,
+    }))
+}
+
+fn reg_enum_key_ex_a(s: &mut Session) -> ApiResult {
+    let [hkey, index, name, pcch] = s.args::<4>()?;
+    let sub = match registry_subkey_name(s, hkey, index) {
+        Ok(subkey) => subkey.to_owned(),
+        Err(code) => return Ok(ApiRet::Ret(code)),
     };
     let cap = s.mem.read_u32(pcch)?;
     match s.write_str_buf(name, cap, &sub)? {
@@ -232,11 +318,13 @@ pub static ADVAPI32_EXPORTS: &[ExportDef] = &[
     export!("RegCreateKeyA", 3, reg_create_key_a),
     export!("RegCreateKeyExA", 9, reg_create_key_ex_a),
     export!("RegDeleteValueA", 2, reg_delete_value_a),
+    export!("RegEnumKeyA", 4, reg_enum_key_a),
     export!("RegEnumKeyExA", 8, reg_enum_key_ex_a),
     export!("RegEnumValueA", 8, reg_enum_value_a),
     export!("RegFlushKey", 1, reg_flush_key),
     export!("RegOpenKeyA", 3, reg_open_key_a),
     export!("RegOpenKeyExA", 5, reg_open_key_ex_a),
+    export!("RegQueryInfoKeyA", 12, reg_query_info_key_a),
     export!("RegQueryValueExA", 6, reg_query_value_ex_a),
     export!("RegSetValueExA", 6, reg_set_value_ex_a),
 ];
