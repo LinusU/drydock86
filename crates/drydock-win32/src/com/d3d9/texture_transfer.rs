@@ -110,15 +110,28 @@ pub(super) fn lock_texture_level(s: &mut Session, owner: u32, id: u32, level: u3
         || !(dynamic || matches!(resource.pool, MANAGED_POOL | SYSTEM_MEMORY_POOL | SCRATCH_POOL))
         || resource.locks.contains_key(&level)
         || flags & !(LOCK_READ_ONLY | NO_SYS_LOCK | NO_DIRTY_UPDATE | LOCK_DISCARD) != 0
-        || (flags & NO_DIRTY_UPDATE != 0 && resource.pool != SYSTEM_MEMORY_POOL)
         || (flags & LOCK_DISCARD != 0 && (!can_discard || level != 0 || rect != 0 || flags & LOCK_READ_ONLY != 0))
     {
         return ret(INVALID_CALL);
     }
     let desc = resource.desc().mip_level(level);
     let layout = layout(desc);
-    let Some(rect) = read_rect(&s.mem, rect, desc)? else {
-        return ret(INVALID_CALL);
+    let rect = if resource.pool == SYSTEM_MEMORY_POOL && rect != 0 && desc.format.block_extent() == [1, 1] {
+        // System-memory locks tolerate out-of-bounds requests. Keep the
+        // guest pointer within the level and the dirty area within its extent.
+        let rect = read_rect_fields(&s.mem, rect)?;
+        let area = full_rect(desc);
+        Rect {
+            left: rect.left.clamp(0, area.right),
+            top: rect.top.clamp(0, area.bottom),
+            right: rect.right.clamp(0, area.right),
+            bottom: rect.bottom.clamp(0, area.bottom),
+        }
+    } else {
+        let Some(rect) = read_rect(&s.mem, rect, desc)? else {
+            return ret(INVALID_CALL);
+        };
+        rect
     };
     if !layout.aligned(rect, desc) {
         return ret(INVALID_CALL);
@@ -131,8 +144,10 @@ pub(super) fn lock_texture_level(s: &mut Session, owner: u32, id: u32, level: u3
         resource.guest = Some(ptr);
     }
     let guest = resource.guest_level(level).unwrap();
+    let x = rect.left.min(desc.width as i32 - 1);
+    let y = rect.top.min(desc.height as i32 - 1);
     s.mem.write_u32(out, layout.pitch)?;
-    s.mem.write_u32(out + 4, guest + layout.offset(rect.left, rect.top))?;
+    s.mem.write_u32(out + 4, guest + layout.offset(x, y))?;
     resource.locks.insert(level, TextureLock { rect, flags });
     ret(S_OK)
 }
@@ -195,8 +210,10 @@ pub(super) fn unlock_texture_level(s: &mut Session, owner: u32, id: u32, level: 
     let Some(&TextureLock { flags, rect }) = resource.locks.get(&level) else {
         return ret(INVALID_CALL);
     };
-    if flags & LOCK_READ_ONLY == 0 {
-        if let Some(texture) = resource.gpu() {
+    if flags & LOCK_READ_ONLY == 0 && rect.left < rect.right && rect.top < rect.bottom {
+        if let Some(texture) = resource.gpu()
+            .filter(|_| resource.pool != MANAGED_POOL || flags & NO_DIRTY_UPDATE == 0)
+        {
             let desc = resource.desc();
             // The whole chain is contiguous in guest memory. Some D3D9
             // applications update it through a single full level-zero lock.
@@ -227,6 +244,34 @@ pub(super) fn unlock_texture_level(s: &mut Session, owner: u32, id: u32, level: 
         }
     }
     resource.locks.remove(&level);
+    flush_managed_dirty(&s.mem, &d.renderer, resource)
+}
+
+fn flush_managed_dirty(
+    mem: &AddressSpace,
+    renderer: &d3d9_wgpu::Device,
+    resource: &mut TextureResource,
+) -> ApiResult {
+    if resource.pool != MANAGED_POOL || !resource.locks.is_empty() || resource.dirty.is_empty() {
+        return ret(S_OK);
+    }
+    if let Some(texture) = resource.gpu()
+        && resource.guest.is_some()
+    {
+        for mip in 0..resource.level_count() {
+            let level = texture.level(mip).unwrap();
+            for &rect in &resource.dirty {
+                let rect = scale_dirty(rect, mip, level.desc());
+                if rect.left < rect.right && rect.top < rect.bottom {
+                    match upload_level(mem, renderer, resource, mip, &level, rect)? {
+                        ApiRet::Ret(S_OK) => (),
+                        failure => return Ok(failure),
+                    }
+                }
+            }
+        }
+    }
+    resource.dirty.clear();
     ret(S_OK)
 }
 
@@ -243,34 +288,25 @@ pub(super) fn mark_dirty(resource: &mut TextureResource, rect: Rect) {
 pub(super) fn add_dirty_rect(s: &mut Session) -> ApiResult {
     let [_, ptr] = s.args::<2>()?;
     let (owner, id) = this_texture(s)?;
-    let resource = &s.host.d3d9_devices[&owner].textures[&id];
-    if !matches!(resource.pool, MANAGED_POOL | SYSTEM_MEMORY_POOL) {
-        return ret(INVALID_CALL);
-    }
+    let d = s.host.d3d9_devices.get_mut(&owner).unwrap();
+    let resource = d.textures.get_mut(&id).unwrap();
     let desc = resource.desc();
-    let Some(mut rect) = read_rect(&s.mem, ptr, desc)? else {
+    let Some(rect) = read_rect(&s.mem, ptr, desc)? else {
         return ret(INVALID_CALL);
     };
-    // GPU-managed levels are uploaded at unlock. System-memory levels are
-    // copied on demand and need to accumulate changes between updates.
-    if resource.pool == SYSTEM_MEMORY_POOL {
-        let [w, h] = desc.format.block_extent();
-        rect.left = (rect.left as u32 / w * w) as i32;
-        rect.top = (rect.top as u32 / h * h) as i32;
-        rect.right = ((rect.right as u32).next_multiple_of(w).min(desc.width)) as i32;
-        rect.bottom = ((rect.bottom as u32).next_multiple_of(h).min(desc.height)) as i32;
-        mark_dirty(
-            s.host
-                .d3d9_devices
-                .get_mut(&owner)
-                .unwrap()
-                .textures
-                .get_mut(&id)
-                .unwrap(),
-            rect,
-        );
+    if matches!(resource.pool, SYSTEM_MEMORY_POOL | MANAGED_POOL) {
+        mark_dirty(resource, scale_dirty(rect, 0, desc));
+        flush_managed_dirty(&s.mem, &d.renderer, resource)
+    } else {
+        // A default-pool texture has no dirty-region tracking.
+        ret(S_OK)
     }
-    ret(S_OK)
+}
+
+fn update_formats_compatible(source: TextureFormat, destination: TextureFormat) -> bool {
+    use TextureFormat::*;
+    source == destination || matches!((source, destination),
+        (A8R8G8B8 | X8R8G8B8, A8R8G8B8 | X8R8G8B8 | R5G6B5))
 }
 
 fn transfer_pair(device: &Device, source: u32, destination: u32) -> Option<(&TextureResource, &Texture)> {
@@ -280,7 +316,7 @@ fn transfer_pair(device: &Device, source: u32, destination: u32) -> Option<(&Tex
         || to.pool != DEFAULT_POOL
         || !from.locks.is_empty()
         || !to.locks.is_empty()
-        || from.desc().format != to.desc().format
+        || !update_formats_compatible(from.desc().format, to.desc().format)
     {
         return None;
     }
@@ -298,6 +334,43 @@ fn scale_dirty(rect: Rect, level: u32, desc: TextureDesc<TextureFormat>) -> Rect
     }
 }
 
+fn transfer_level(
+    mem: &AddressSpace,
+    renderer: &d3d9_wgpu::Device,
+    from: &TextureResource,
+    mip: u32,
+    to: &Texture,
+    rect: Rect,
+) -> ApiResult {
+    use TextureFormat::*;
+    let src = from.desc().mip_level(mip);
+    let dst = to.desc();
+    if src.format == dst.format || dst.format == X8R8G8B8 {
+        return upload_level(mem, renderer, from, mip, to, rect);
+    }
+
+    let layout = layout(src);
+    let width = (rect.right - rect.left) as u32;
+    let height = (rect.bottom - rect.top) as u32;
+    let pitch = width * dst.format.bytes_per_block();
+    let mut converted = Vec::with_capacity(pitch as usize * height as usize);
+    let base = from.guest_level(mip).unwrap();
+    for y in rect.top..rect.bottom {
+        let row = mem.slice(base + layout.offset(rect.left, y), width * 4)?;
+        for &[blue, green, red, _] in row.as_chunks::<4>().0 {
+            if dst.format == R5G6B5 {
+                let pixel = (u16::from(red >> 3) << 11)
+                    | (u16::from(green >> 2) << 5)
+                    | u16::from(blue >> 3);
+                converted.extend_from_slice(&pixel.to_le_bytes());
+            } else {
+                converted.extend_from_slice(&[blue, green, red, 255]);
+            }
+        }
+    }
+    status(renderer.write_texture_region(to, rect, pitch, &converted))
+}
+
 pub(super) fn update_texture(s: &mut Session) -> ApiResult {
     let [_, source, destination] = s.args::<3>()?;
     let (Some(source), Some(destination)) = (s.obj_of(source), s.obj_of(destination)) else {
@@ -308,20 +381,33 @@ pub(super) fn update_texture(s: &mut Session) -> ApiResult {
     let Some((from, to)) = transfer_pair(device, source, destination) else {
         return ret(INVALID_CALL);
     };
-    let Some(first) = (0..from.level_count()).find(|&level| from.desc().mip_level(level) == to.desc()) else {
+    let max_dimension = |desc: TextureDesc<TextureFormat>| desc.width.max(desc.height);
+    let destination_desc = to.desc();
+    let first = (0..from.level_count())
+        .find(|&level| max_dimension(from.desc().mip_level(level)) <= max_dimension(destination_desc));
+    let Some(first) = first else {
         return ret(INVALID_CALL);
     };
     let destination_levels = device.textures[&destination].level_count();
-    if from.level_count() - first < destination_levels {
-        return ret(INVALID_CALL);
+    let levels = destination_levels.min(from.level_count() - first);
+    for mip in 0..levels {
+        let src = from.desc().mip_level(first + mip);
+        let dst = to.desc().mip_level(mip);
+        if src.format.block_extent() != [1, 1] && (src.width, src.height) != (dst.width, dst.height) {
+            return ret(INVALID_CALL);
+        }
     }
-    for level in 0..destination_levels {
-        let destination = to.level(level).unwrap();
-        let source_level = first + level;
+    for mip in 0..levels {
+        let destination = to.level(mip).unwrap();
+        let source_level = first + mip;
+        let src = from.desc().mip_level(source_level);
+        let dst = destination.desc();
         for &rect in &from.dirty {
-            let rect = scale_dirty(rect, source_level, destination.desc());
+            let mut rect = scale_dirty(rect, source_level, src);
+            rect.right = rect.right.min(dst.width as i32);
+            rect.bottom = rect.bottom.min(dst.height as i32);
             if rect.left < rect.right && rect.top < rect.bottom {
-                match upload_level(&s.mem, &device.renderer, from, source_level, &destination, rect)? {
+                match transfer_level(&s.mem, &device.renderer, from, source_level, &destination, rect)? {
                     ApiRet::Ret(S_OK) => (),
                     failure => return Ok(failure),
                 }
