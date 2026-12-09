@@ -35,6 +35,9 @@ const MAX_VERTEX_STREAMS: usize = 16;
 const SOFTWARE_VERTEX_PROCESSING: u32 = 0x20;
 const CLIPPING: u32 = 136;
 const CLIP_PLANE_ENABLE: u32 = 152;
+const POINT_SIZE: u32 = 154;
+const RESZ_FORMAT: u32 = u32::from_le_bytes(*b"RESZ");
+const RESZ_TRIGGER: u32 = 0x7fa0_5000;
 const MULTISAMPLE_MASK: u32 = 162;
 const SCISSOR_ENABLE: u32 = 174;
 const SRGB_WRITE: u32 = 194;
@@ -52,6 +55,7 @@ pub struct Device {
     in_scene: bool,
     software_vertex_processing: bool,
     clipping: u32,
+    point_size: u32,
     textures: BTreeMap<u32, TextureResource>,
     texture_bindings: [Option<u32>; MAX_TEXTURE_SAMPLERS],
     managed_bindings_evicted: bool,
@@ -327,6 +331,7 @@ fn check_device_format(s: &mut Session) -> ApiResult {
     }
     let features = s.renderer().map(|renderer| renderer.gpu.device.features()).unwrap_or_default();
     let supported = match (base_usage, resource) {
+        (RENDER_TARGET, SURFACE) if format == RESZ_FORMAT => s.renderer().is_ok(),
         (RENDER_TARGET, TEXTURE) if format == ColorFormat::Null as u32 => false,
         (RENDER_TARGET | 0x80000, TEXTURE | SURFACE) => ColorFormat::try_from(format).is_ok_and(|format| {
             let Ok(renderer) = s.renderer() else { return false; };
@@ -626,6 +631,7 @@ fn create_device(s: &mut Session) -> ApiResult {
             in_scene: false,
             software_vertex_processing: behavior & SOFTWARE_VERTEX_PROCESSING != 0,
             clipping: 1,
+            point_size: 1.0f32.to_bits(),
             front: None,
             swap_chain: None,
             presentation_parameters: presentation.parameters,
@@ -687,6 +693,7 @@ fn reset(s: &mut Session) -> ApiResult {
     d.auto_depth = d.renderer.depth_surface();
     d.reset_required = false;
     d.clipping = 1;
+    d.point_size = 1.0f32.to_bits();
     d.declaration = None;
     d.shader_bindings = [None, None];
     d.fragment_state = fragment_state::State::default();
@@ -2243,6 +2250,21 @@ fn set_render_state(s: &mut Session) -> ApiResult {
     }
     if let Some(result) = vertex_state::set_render_state(&mut d.renderer, state, value) {
         return status(result);
+    }
+    if state == POINT_SIZE {
+        d.point_size = value;
+        if value == RESZ_TRIGGER && !surface_readback::bound_depth_locked(d) {
+            let source = d.renderer.depth_surface();
+            let target = d.texture_bindings[0].and_then(|id| d.textures[&id].depth_target.as_ref());
+            if let (Some(source), Some(target)) = (source, target)
+                && !source.same_surface(target)
+                && source.desc().width == target.desc().width
+                && source.desc().height == target.desc().height
+            {
+                return status(d.renderer.resolve_depth_to_intz(&source, target));
+            }
+        }
+        return ret(S_OK);
     }
     let r = &mut d.renderer;
     match (state, value) {

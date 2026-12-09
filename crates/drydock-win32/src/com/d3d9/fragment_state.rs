@@ -287,6 +287,7 @@ pub(super) fn get_render_state(s: &mut Session) -> ApiResult {
         CLIPPING => d.clipping,
         super::CLIP_PLANE_ENABLE => d.renderer.clip_plane_mask(),
         super::MULTISAMPLE_MASK => d.renderer.sample_mask(),
+        super::POINT_SIZE => d.point_size,
         SCISSOR_ENABLE => u32::from(d.renderer.scissor_enabled()),
         SRGB_WRITE => u32::from(d.renderer.srgb_write()),
         171 => state_data.blend.operation as u32,
