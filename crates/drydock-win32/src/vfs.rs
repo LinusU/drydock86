@@ -10,7 +10,7 @@
 //!   of host filesystem order or copy times.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -261,6 +261,9 @@ pub struct Vfs {
     pub base_file_time: u64,
     #[serde(skip)]
     pub persist_dir: Option<PathBuf>,
+    /// Overlay keys changed since they were last written to `persist_dir`.
+    #[serde(skip)]
+    dirty: BTreeSet<String>,
     #[serde(skip)]
     cache: HostCacheCell,
 }
@@ -294,6 +297,7 @@ impl Vfs {
             // 2001-01-01 00:00:00 UTC
             base_file_time: 126_227_808_000_000_000,
             persist_dir: None,
+            dirty: BTreeSet::new(),
             cache: HostCacheCell::default(),
         }
     }
@@ -549,6 +553,7 @@ impl Vfs {
                     mtime: now,
                 },
             );
+            self.dirty.insert(key.clone());
             Backing::Overlay(key)
         } else {
             match node {
@@ -632,6 +637,7 @@ impl Vfs {
             }
             _ => return Err(VfsError::NotFound),
         }
+        self.dirty.insert(k.clone());
         f.pos += data_in.len() as u64;
         Ok(data_in.len())
     }
@@ -642,6 +648,7 @@ impl Vfs {
         };
         if let Some(OverlayNode::File { data, .. }) = self.overlay.get_mut(k) {
             data.resize(len as usize, 0);
+            self.dirty.insert(k.clone());
         }
         Ok(())
     }
@@ -650,6 +657,7 @@ impl Vfs {
         match self.node(p) {
             Some(Node::HostFile(..) | Node::OverlayFile(_)) => {
                 self.overlay.insert(p.key(), OverlayNode::Deleted);
+                self.dirty.insert(p.key());
                 Ok(())
             }
             Some(_) => Err(VfsError::AccessDenied),
@@ -672,6 +680,7 @@ impl Vfs {
                 mtime: now,
             },
         );
+        self.dirty.insert(p.key());
         Ok(())
     }
 
@@ -683,6 +692,7 @@ impl Vfs {
             return Err(VfsError::NotEmpty);
         }
         self.overlay.insert(p.key(), OverlayNode::Deleted);
+        self.dirty.insert(p.key());
         Ok(())
     }
 
@@ -705,6 +715,8 @@ impl Vfs {
             },
         );
         self.overlay.insert(from.key(), OverlayNode::Deleted);
+        self.dirty.insert(from.key());
+        self.dirty.insert(to.key());
         Ok(())
     }
 
@@ -853,33 +865,68 @@ impl Vfs {
         };
         let files = dir.join("files");
         std::fs::create_dir_all(&files)?;
-        let mut manifest = BTreeMap::new();
         for (k, n) in &self.overlay {
-            let entry = match n {
-                OverlayNode::File {
-                    name,
-                    data,
-                    attrs,
-                    mtime,
-                } => {
-                    std::fs::write(files.join(hex::encode(k)), data)?;
-                    OverlayNode::File {
+            if let OverlayNode::File { data, .. } = n {
+                std::fs::write(files.join(hex::encode(k)), data)?;
+            }
+        }
+        self.write_manifest(dir)?;
+        self.invalidate_host_cache();
+        Ok(())
+    }
+
+    /// Write only what changed since the last write to the persistence directory,
+    /// so guest saves reach the host as they happen rather than at exit. Cheap when
+    /// nothing changed.
+    pub fn persist_changes(&mut self) -> std::io::Result<()> {
+        let Some(dir) = self.persist_dir.clone() else {
+            self.dirty.clear();
+            return Ok(());
+        };
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files)?;
+        for k in std::mem::take(&mut self.dirty) {
+            let path = files.join(hex::encode(&k));
+            match self.overlay.get(&k) {
+                Some(OverlayNode::File { data, .. }) => std::fs::write(&path, data)?,
+                _ => match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                },
+            }
+        }
+        self.write_manifest(&dir)?;
+        self.invalidate_host_cache();
+        Ok(())
+    }
+
+    fn write_manifest(&self, dir: &Path) -> std::io::Result<()> {
+        let manifest: BTreeMap<String, OverlayNode> = self
+            .overlay
+            .iter()
+            .map(|(k, n)| {
+                let entry = match n {
+                    OverlayNode::File { name, attrs, mtime, .. } => OverlayNode::File {
                         name: name.clone(),
                         data: Vec::new(),
                         attrs: *attrs,
                         mtime: *mtime,
-                    }
-                }
-                other => other.clone(),
-            };
-            manifest.insert(k.clone(), entry);
-        }
+                    },
+                    other => other.clone(),
+                };
+                (k.clone(), entry)
+            })
+            .collect();
+        // Through a temporary file, so a crash mid-write cannot lose the manifest.
+        let tmp = dir.join("overlay.json.tmp");
         std::fs::write(
-            dir.join("overlay.json"),
+            &tmp,
             serde_json::to_vec_pretty(&manifest).map_err(|e| std::io::Error::other(e.to_string()))?,
         )?;
-        self.invalidate_host_cache();
-        Ok(())
+        std::fs::rename(tmp, dir.join("overlay.json"))
     }
 }
 
@@ -940,6 +987,32 @@ mod tests {
         assert!(wildcard_match("a?c", "abc"));
         assert!(wildcard_match("*.*", "noext"));
         assert!(wildcard_match("player*.cfg", "Player0.cfg"));
+    }
+
+    #[test]
+    fn changes_persist_without_a_full_write() {
+        let root = std::env::temp_dir().join(format!("drydock-vfs-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (game, store) = (root.join("game"), root.join("overlay"));
+        std::fs::create_dir_all(&game).unwrap();
+        let mut v = Vfs::new();
+        v.mount(normalize("C:\\Game", &cwd()).unwrap(), game);
+        v.load_persisted(&store).unwrap();
+        let p = normalize("C:\\GAME\\save.sav", &cwd()).unwrap();
+        let (mut f, _) = v.open(&p, false, true, Disposition::CreateAlways, 0).unwrap();
+        v.write(&mut f, b"slot 1", 1).unwrap();
+        v.persist_changes().unwrap();
+
+        // A fresh VFS sees it, as the next run would.
+        let mut again = Vfs::new();
+        again.load_persisted(&store).unwrap();
+        assert!(matches!(again.overlay.get(&p.key()), Some(OverlayNode::File { data, .. }) if data == b"slot 1"));
+
+        // Deleting removes the stored copy too.
+        v.delete(&p).unwrap();
+        v.persist_changes().unwrap();
+        assert!(!store.join("files").join(hex::encode(p.key())).exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

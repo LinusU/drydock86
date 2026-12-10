@@ -761,6 +761,11 @@ pub(crate) fn destroy_object(s: &mut Session, obj: KObj) {
             if f.delete_on_close {
                 let _ = s.vfs.delete(&f.path);
             }
+            // Closing a file is when a save is complete: write it to the host now,
+            // so it survives the process being killed rather than only a clean exit.
+            if let Err(e) = s.vfs.persist_changes() {
+                s.event(crate::diag::Severity::Error, "persist", format!("overlay persist failed: {e}"));
+            }
         }
         // A section holds a reference to the file it maps.
         KObj::FileMapping { file: Some(id), .. } => {
