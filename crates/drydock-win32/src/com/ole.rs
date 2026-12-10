@@ -19,6 +19,12 @@ fn co_uninitialize(s: &mut Session) -> ApiResult {
     Ok(ApiRet::Ret(0))
 }
 
+/// A hint to unload in-process servers nobody uses; ours are built in, so there is
+/// nothing to unload. Games call it on the way out.
+fn co_free_unused_libraries(_s: &mut Session) -> ApiResult {
+    Ok(ApiRet::Ret(0))
+}
+
 /// In-process classes provided by the emulated system.
 fn class_object(clsid: &Guid) -> Option<&'static str> {
     let known: &[(&str, Guid)] = &[
@@ -199,6 +205,7 @@ pub static OLE32_EXPORTS: &[ExportDef] = &[
     export!("CoCreateGuid", 1, co_create_guid),
     export!("CoCreateInstance", 5, co_create_instance),
     export!("CoFileTimeToDosDateTime", 3, crate::dll::kernel32::file_time_to_dos_date_time),
+    export!("CoFreeUnusedLibraries", 0, co_free_unused_libraries),
     export!("CoInitialize", 1, co_initialize),
     export!("CoInitializeEx", 2, co_initialize_ex),
     export!("CoTaskMemAlloc", 1, co_task_mem_alloc),
