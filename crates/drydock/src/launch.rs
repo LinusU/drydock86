@@ -52,6 +52,11 @@ pub struct RunArgs {
     /// Guest video memory budget in MiB for a new session.
     #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(32..=256))]
     pub video_memory_mib: u32,
+    /// Display refresh rate in Hz (default 60). A game that renders once per vertical
+    /// blank draws this many frames a second; lower it to spend less emulation on
+    /// frames nobody looks at. Also applies to a restored checkpoint.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=240))]
+    pub refresh_hz: Option<u32>,
     /// Stop after this much virtual time (seconds).
     #[arg(long, default_value_t = 30.0)]
     pub seconds: f64,
@@ -241,6 +246,10 @@ pub fn build_session(a: &RunArgs) -> Result<Session> {
             );
         }
         s.restore(&cp, true).map_err(anyhow::Error::msg)?;
+    }
+    // After the restore, which brings back the checkpoint's display mode.
+    if let Some(hz) = a.refresh_hz {
+        s.set_refresh_hz(hz);
     }
     if !a.trace.is_empty() {
         s.diag.trace = Some(Default::default());

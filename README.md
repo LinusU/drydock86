@@ -79,6 +79,7 @@ Other useful options (see `drydock run --help`):
 | `--trace <API>` | Record calls of matching APIs (substring match). |
 | `--cpu-mhz N`, `--cpu-mips N` | Guest CPU profile (default 800 MHz, 800 MIPS). |
 | `--software-gpu`, `--gpu-backend <b>` | Choose the wgpu adapter or backend. |
+| `--refresh-hz N` | Display refresh rate (default 60). Games that render once per vertical blank draw N frames a second. Also applies to a restored checkpoint. |
 | `--video-memory-mib <n>` | Set the guest video memory budget for a new session. Defaults to 32 MiB. |
 | `--joystick` | Attach a joystick (a SideWinder Force Feedback 2 with force feedback); in play mode a host game controller drives it. A connected Xbox-style gamepad attaches it without the flag. |
 | `--joystick-device <sel>` | Host controller for the joystick: `045e:001b` (vendor:product) or part of its name; `none` for scripted input only. |

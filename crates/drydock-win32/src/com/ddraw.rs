@@ -190,6 +190,15 @@ impl Session {
             _ => Fmt::Xrgb8888,
         }
     }
+    /// Set the refresh rate the display reports and flips wait for. A program that
+    /// renders once per vertical blank then draws that many frames a second. Applies
+    /// to the current mode too, so it also works after restoring a checkpoint.
+    pub fn set_refresh_hz(&mut self, hz: u32) {
+        let hz = hz.max(1);
+        self.config.windows.refresh_hz = hz;
+        self.user.mode.refresh = hz;
+        self.user.desktop_mode.refresh = hz;
+    }
     fn vblank_period_ns(&self) -> u64 {
         1_000_000_000 / self.user.mode.refresh.max(1) as u64
     }
@@ -2668,6 +2677,19 @@ pub static DDRAW_EXPORTS: &[ExportDef] = &[
 mod tests {
     use super::*;
     use crate::surface::Fmt;
+
+    #[test]
+    fn refresh_rate_sets_the_vblank_period() {
+        let mut s = crate::testutil::session_with(&drydock_fixtures::exit_with(0));
+        s.set_refresh_hz(20);
+        assert_eq!(s.user.mode.refresh, 20);
+        assert_eq!(s.vblank_period_ns(), 50_000_000);
+        assert!(
+            crate::dll::user32::supported_modes(s.config.windows.refresh_hz)
+                .iter()
+                .all(|m| m.refresh == 20)
+        );
+    }
 
     #[test]
     fn blit_decompresses_dxt3_to_argb4444() {
