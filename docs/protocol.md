@@ -123,7 +123,8 @@ open option.
 
 `memory.write` and `regs.set` are debugger mutations: each is logged with its virtual
 time and listed in the report's provenance, so modified sessions can be excluded from
-claims about unmodified programs.
+claims about unmodified programs. Writes of the same length to the same address share
+one line that counts them, so a client may write every frame of a long session.
 
 ### State
 

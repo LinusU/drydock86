@@ -72,6 +72,29 @@ struct Server {
 
 type Out = Arc<Mutex<std::io::Stdout>>;
 
+/// How far back in the log of mutations a write looks for an earlier one like it.
+const WRITE_LOOKBACK: usize = 16;
+
+/// Log a debugger write to memory. A client that writes the same place over and over
+/// (once a frame, say) gets one line that counts them, so the log stays short however
+/// long the session runs.
+fn log_write(mutations: &mut Vec<String>, now_ns: u64, addr: u32, len: usize) {
+    let what = format!(" write {len} bytes at {addr:#x}");
+    let recent = mutations.len().saturating_sub(WRITE_LOOKBACK);
+    for m in mutations[recent..].iter_mut().rev() {
+        let Some((first, rest)) = m.split_once(what.as_str()) else { continue };
+        let again = match rest.strip_prefix(", ").and_then(|r| r.split_once(" more times")) {
+            Some((n, _)) => n.parse::<u64>().unwrap_or(0),
+            None if rest.is_empty() => 0,
+            // Another address that starts with the same digits.
+            None => continue,
+        };
+        *m = format!("{first}{what}, {} more times until t={now_ns}ns", again + 1);
+        return;
+    }
+    mutations.push(format!("t={now_ns}ns{what}"));
+}
+
 fn send(out: &Out, v: &Value) {
     let mut o = out.lock().unwrap();
     let _ = writeln!(o, "{v}");
@@ -318,11 +341,7 @@ impl Server {
                 let data = hex_decode(p["hex"].as_str().ok_or_else(|| anyhow!("missing hex"))?)?;
                 let o = self.session()?;
                 o.d.s.mem.write_force(addr, &data).map_err(|e| anyhow!("{e:?}"))?;
-                o.d.s.diag.mutations.push(format!(
-                    "t={}ns write {} bytes at {addr:#x}",
-                    o.d.s.clock.now_ns(),
-                    data.len()
-                ));
+                log_write(&mut o.d.s.diag.mutations, o.d.s.clock.now_ns(), addr, data.len());
                 Ok(json!({ "written": data.len() }))
             }
             "memory.search" => {
@@ -666,4 +685,27 @@ pub fn serve_stdio() -> Result<()> {
         send(&out, &msg);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_write;
+
+    #[test]
+    fn repeated_writes_to_one_place_share_a_line() {
+        let mut log = Vec::new();
+        log_write(&mut log, 10, 0x12f0, 12);
+        log_write(&mut log, 20, 0x12f, 12);
+        log_write(&mut log, 30, 0x12f0, 12);
+        log_write(&mut log, 40, 0x12f0, 12);
+        log_write(&mut log, 50, 0x12f0, 4);
+        assert_eq!(
+            log,
+            [
+                "t=10ns write 12 bytes at 0x12f0, 2 more times until t=40ns",
+                "t=20ns write 12 bytes at 0x12f",
+                "t=50ns write 4 bytes at 0x12f0",
+            ]
+        );
+    }
 }
