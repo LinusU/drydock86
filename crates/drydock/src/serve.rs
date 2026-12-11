@@ -606,6 +606,7 @@ impl Server {
             "wall_s": t0.elapsed().as_secs_f64(),
             "frames_presented": s.frames_presented,
             "insns": s.cpu.state().insns,
+            "cursor": { "x": s.user.input.mouse_x, "y": s.user.input.mouse_y, "sets": s.user.input.cursor_sets },
         }))
     }
 }

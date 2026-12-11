@@ -90,6 +90,10 @@ pub struct InputState {
     /// Every event ever applied, for recording input timelines.
     pub recorded: Vec<TimedInput>,
     pub host_focus: bool,
+    /// How many times the guest has put the cursor somewhere itself (`SetCursorPos`).
+    /// A host that shows a cursor of its own moves it to `mouse_x`, `mouse_y` then.
+    #[serde(default)]
+    pub cursor_sets: u64,
 }
 
 impl Default for InputState {
@@ -110,6 +114,7 @@ impl Default for InputState {
             log_base: 0,
             recorded: Vec::new(),
             host_focus: true,
+            cursor_sets: 0,
         }
     }
 }

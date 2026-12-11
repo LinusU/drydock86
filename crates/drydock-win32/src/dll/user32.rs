@@ -2852,6 +2852,7 @@ fn set_cursor_pos(s: &mut Session) -> ApiResult {
     y = y.clamp(clip.top, clip.bottom - 1);
     s.user.input.mouse_x = x;
     s.user.input.mouse_y = y;
+    s.user.input.cursor_sets += 1;
     Ok(ApiRet::Ret(1))
 }
 

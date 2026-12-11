@@ -59,7 +59,7 @@ One session is open at a time; `open` replaces it.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `run` | `seconds`, `frames` (stop after N more presentations), `max_insns`, `until_present` (bool); at least one | `stop`, `virtual_s`, `advanced_s`, `wall_s`, `frames_presented`, `insns` |
+| `run` | `seconds`, `frames` (stop after N more presentations), `max_insns`, `until_present` (bool); at least one | `stop`, `virtual_s`, `advanced_s`, `wall_s`, `frames_presented`, `insns`, `cursor` |
 | `cancel` | – | `cancelled` (whether a session was open) |
 | `step` | `step`: one scenario step (see scenarios.md) | `outcome` (`"ok"`, `{"failed": reason}` or `{"stopped": stop}`), `log`, `virtual_s` |
 | `scenario` | `scenario` (inline) or `path` | `ok`, `stop`, `log` |
@@ -67,6 +67,10 @@ One session is open at a time; `open` replaces it.
 Running continues through loading screens and blocked waits: virtual time advances
 whether or not frames are presented. Pause is simply not issuing `run`; the session
 holds its state between requests.
+
+`cursor` is where the guest's cursor is (`x`, `y`) and how many times the guest has
+put it somewhere itself (`sets`, counting `SetCursorPos` calls). A client that shows
+a cursor of its own moves it there when `sets` goes up, as Windows would.
 
 ### Input
 
